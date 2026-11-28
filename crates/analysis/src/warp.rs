@@ -958,13 +958,14 @@ impl Aggregate<'_> {
                 let whole = span.0 <= 0.0 && span.1 >= *turn;
                 !whole && (drop(tl, tr) >= turn / 2.0 || drop(bl, br) >= turn / 2.0)
             }) {
-                // A corner at exactly half a turn moves too when it ends a drop of half the image or more
-                // (the east end of a cell from the seam at column 8 to column 4); one that starts the drop stays.
+                // A corner that ends a drop of half the image or more moves too, wherever the seam falls
+                // (the east end of a cell from the seam at column 8 to column 4, or 8.25 to 4.25 when the
+                // source's origin is not at -180°); one that starts the drop stays.
                 let half = turn / 2.0;
                 let ends = [false, drop(tl, tr) >= half, drop(bl, br) >= half, false];
                 let mut shifted = quad;
                 for (p, end) in shifted.iter_mut().zip(ends) {
-                    if p.0 < half || (p.0 == half && end) {
+                    if p.0 < half || end {
                         p.0 += turn;
                     }
                 }
@@ -1973,5 +1974,19 @@ mod tests {
         assert_eq!(one_cell(&r, -180.0, 0.0, false, &folded), Some(75.25));
         // Columns 4 to 7, from 0° east to 180° (corners at 4 and 0, the seam crossed at the east end).
         assert_eq!(one_cell(&r, 0.0, 180.0, false, &folded), Some(75.75));
+    }
+
+    /// The same half-turn cell over a source whose first column starts at -191.25° (a quarter pixel
+    /// short of the seam each side): the seam is at column 0.25, so the cell from 180° to 360° has corners
+    /// at columns 8.25 and 4.25, and still takes columns 0 to 3, not 4 to 7.
+    #[test]
+    fn a_half_turn_cell_over_a_shifted_origin_takes_the_columns_east_of_the_seam() {
+        let mut r = globe(360.0);
+        r.transform.origin_x = -191.25;
+        let folded = |x: f64, y: f64| Some((((x + 191.25).rem_euclid(360.0)) / 45.0, (90.0 - y) / 90.0));
+        // 180° is kept at the east end of the image (column 8.25); 360° folds to 0° (column 4.25).
+        let at_eight = |x: f64, y: f64| if x == 180.0 { Some((8.25, (90.0 - y) / 90.0)) } else { folded(x, y) };
+        // Columns 0 to 3: (1 + 100 + 100 + 100) / 4.
+        assert_eq!(one_cell(&r, 180.0, 360.0, false, &at_eight), Some(75.25));
     }
 }
