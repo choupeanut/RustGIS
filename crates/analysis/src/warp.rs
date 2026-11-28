@@ -958,7 +958,16 @@ impl Aggregate<'_> {
                 let whole = span.0 <= 0.0 && span.1 >= *turn;
                 !whole && (drop(tl, tr) >= turn / 2.0 || drop(bl, br) >= turn / 2.0)
             }) {
-                let shifted = quad.map(|p| if p.0 < turn / 2.0 { (p.0 + turn, p.1) } else { p });
+                // A corner at exactly half a turn moves too when it ends a drop of half the image or more
+                // (the east end of a cell from the seam at column 8 to column 4); one that starts the drop stays.
+                let half = turn / 2.0;
+                let ends = [false, drop(tl, tr) >= half, drop(bl, br) >= half, false];
+                let mut shifted = quad;
+                for (p, end) in shifted.iter_mut().zip(ends) {
+                    if p.0 < half || (p.0 == half && end) {
+                        p.0 += turn;
+                    }
+                }
                 let moved = shifted.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| (lo.min(p.0), hi.max(p.0)));
                 // (A cell of exactly half the image is as wide either way: an eastward one is read as
                 // across the seam, a westward one, whose corners are the same, as the pixels it starts west over.)
@@ -1948,5 +1957,21 @@ mod tests {
         let r = globe(360.0);
         let folded = |x: f64, y: f64| Some((((x + 180.0).rem_euclid(360.0)) / 360.0 * 8.0, (90.0 - y) / 90.0));
         assert_eq!(one_cell(&r, 135.0, -45.0, false, &folded), Some(100.0));
+    }
+
+    /// An eastward cell from 180° to 360° (corners at columns 8 and 4: a drop of exactly half the image)
+    /// takes columns 0 to 3, the same pixels as the folded cell from -180° to 0°; the corner at column 4
+    /// ends the drop, so it moves a turn east. A cell whose column-4 corner starts the drop (to column 0)
+    /// keeps it, and reads columns 4 to 7.
+    #[test]
+    fn a_half_turn_cell_starting_at_180_takes_the_columns_east_of_the_seam() {
+        let r = globe(360.0);
+        let folded = |x: f64, y: f64| Some((((x + 180.0).rem_euclid(360.0)) / 360.0 * 8.0, (90.0 - y) / 90.0));
+        let at_eight = |x: f64, y: f64| if x == 180.0 { Some((8.0, (90.0 - y) / 90.0)) } else { folded(x, y) };
+        // Columns 0 to 3: (1 + 100 + 100 + 100) / 4.
+        assert_eq!(one_cell(&r, 180.0, 360.0, false, &at_eight), Some(75.25));
+        assert_eq!(one_cell(&r, -180.0, 0.0, false, &folded), Some(75.25));
+        // Columns 4 to 7, from 0° east to 180° (corners at 4 and 0, the seam crossed at the east end).
+        assert_eq!(one_cell(&r, 0.0, 180.0, false, &folded), Some(75.75));
     }
 }
