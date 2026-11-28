@@ -1889,7 +1889,7 @@ mod tests {
     }
 
     /// A cell that takes millions of pixels looks at Cancel as it goes: one cancelled at its second
-    /// look (the row's was the first) is left empty, not computed.
+    /// look (the row's was the first) comes back Cancelled, not computed. The check after the last row is the third.
     #[test]
     fn a_cell_of_millions_of_pixels_looks_at_cancel() {
         let n = 2100;
@@ -1900,13 +1900,13 @@ mod tests {
         let source = |x: f64, y: f64| Some((x, f64::from(n) - y));
         let run = crate::control::Control::cancelled_at_look(2);
         let _installed = crate::control::install(Some(run.clone()));
-        let out = aggregated(Some(1), &r, &g, Canvas::of(&r, false), false, &source, "big".into()).unwrap();
-        assert_eq!(out.value(0, 0, 0), None);
-        assert_eq!(run.looked(), 2);
+        let out = aggregated(Some(1), &r, &g, Canvas::of(&r, false), false, &source, "big".into());
+        assert_eq!(out.unwrap_err(), crate::control::CANCELLED);
+        assert_eq!(run.looked(), 3);
     }
 
     /// A cell of several times the pixels between two looks looks within its rows: cancelled at the
-    /// third look (the row's was the first), it is left empty rather than finished.
+    /// third look (the row's was the first), it comes back Cancelled rather than finished.
     #[test]
     fn a_cell_looks_at_cancel_again_after_its_traversal_starts() {
         let n = 3000;
@@ -1917,14 +1917,14 @@ mod tests {
         let source = |x: f64, y: f64| Some((x, f64::from(n) - y));
         let run = crate::control::Control::cancelled_at_look(3);
         let _installed = crate::control::install(Some(run.clone()));
-        let out = aggregated(Some(1), &r, &g, Canvas::of(&r, false), false, &source, "big".into()).unwrap();
-        assert_eq!(out.value(0, 0, 0), None);
-        assert_eq!(run.looked(), 3);
+        let out = aggregated(Some(1), &r, &g, Canvas::of(&r, false), false, &source, "big".into());
+        assert_eq!(out.unwrap_err(), crate::control::CANCELLED);
+        assert_eq!(run.looked(), 4);
     }
 
     /// A cell of millions of pixels looks at Cancel while its mode is found too (the values are
     /// scanned to drop the see-through ones, then counted): cancelled at the fourth look (the row's
-    /// was the first, the traversal's the second and third), it is left empty, not finished.
+    /// was the first, the traversal's the second and third), it comes back Cancelled, not finished.
     #[test]
     fn a_cell_looks_at_cancel_while_its_mode_is_found() {
         let n = 3000;
@@ -1935,9 +1935,9 @@ mod tests {
         let source = |x: f64, y: f64| Some((x, f64::from(n) - y));
         let run = crate::control::Control::cancelled_at_look(4);
         let _installed = crate::control::install(Some(run.clone()));
-        let out = aggregated(Some(1), &r, &g, Canvas::of(&r, false), true, &source, "big".into()).unwrap();
-        assert_eq!(out.value(0, 0, 0), None);
-        assert_eq!(run.looked(), 4);
+        let out = aggregated(Some(1), &r, &g, Canvas::of(&r, false), true, &source, "big".into());
+        assert_eq!(out.unwrap_err(), crate::control::CANCELLED);
+        assert_eq!(run.looked(), 5);
     }
 
     /// An eastward cell exactly half the globe wide across ±180° (corners at columns 7 and 3 of 8)

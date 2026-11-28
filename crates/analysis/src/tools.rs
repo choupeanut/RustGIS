@@ -12757,8 +12757,9 @@ mod tests {
         let _ = crate::run_with("kriging", &m, &params, &counting);
         // Reading the rows and merging the points, each every 4,096: at least 20 looks before the grid.
         assert!(counting.looked() >= 20, "{}", counting.looked());
-        // The reading's ten looks (rows 0, 4096, … 36864), the merge's ten, then the grid's few.
-        assert!(counting.looked() <= 25, "{}", counting.looked());
+        // The reading's ten looks (rows 0, 4096, … 36864), the merge's ten, then the grid's few
+        // (and the one after its last row).
+        assert!(counting.looked() <= 26, "{}", counting.looked());
         // Cancelled at the merge's fifth look, after 16,384 points merged: it stops there. (A look
         // added to reading the rows would move this.)
         let cancelled = crate::control::Control::cancelled_at_look(15);
@@ -12780,8 +12781,9 @@ mod tests {
         let counting = crate::control::Control::cancelled_at_look(u64::MAX);
         let _ = crate::run_with("kriging", &m, &params, &counting);
         // Ten looks each reading, projecting and merging, then the grid's few: the count is what
-        // shows the projection's ten (without them it is 20 and a few).
-        assert!((30..=35).contains(&counting.looked()), "{}", counting.looked());
+        // shows the projection's ten (without them it is 20 and a few; the grid's include the look
+        // after its last row).
+        assert!((30..=36).contains(&counting.looked()), "{}", counting.looked());
         // Cancelled at its 15th look (the projection's fifth): it stops there.
         let cancelled = crate::control::Control::cancelled_at_look(15);
         let e = crate::run_with("kriging", &m, &params, &cancelled).unwrap_err();
