@@ -4957,6 +4957,27 @@ fn a_legends_title_lines_past_its_box_are_left_out_and_said() {
     let _ = titled(&Map::new("m"), &"x".repeat(200), (1.0, 1.0), (1, LegendFit::Manual), 9.0);
 }
 
+/// A box whose height is a title's two-line block to the pixel keeps the second line wherever it
+/// sits on the page: `Rect` stores edges, so a translated one's height is off by a rounding
+/// (#3129).
+#[test]
+fn a_legends_title_fit_allows_rounding_at_translated_boxes() {
+    let h_mm = 10.4378125;
+    let size = legend_size(9.0);
+    let drawn = |y_mm: f64| {
+        let r = Rect::from_xywh(10.0, (y_mm * PT_PER_MM) as f32, 100.0, (h_mm * PT_PER_MM) as f32).unwrap();
+        legend_title_drawn(2, r.height(), size, 1.0)
+    };
+    assert_eq!(drawn(0.0), 2);
+    assert_eq!(drawn(100.0 / PT_PER_MM), 2, "translated");
+    let block = legend_title_block_mm("A\nB", (100.0 / PT_PER_MM, h_mm), 9.0);
+    assert!(block > legend_title_mm(9.0), "{block}");
+    // A clearly undersized box still leaves the second line out, wherever it is.
+    let short = Rect::from_xywh(10.0, 100.0, 100.0, (h_mm * PT_PER_MM) as f32 - 0.5).unwrap();
+    assert_eq!(legend_title_drawn(2, short.height(), size, 1.0), 1);
+    assert_eq!(legend_title_block_mm("A\nB", (100.0 / PT_PER_MM, h_mm - 0.5 / PT_PER_MM), 9.0), legend_title_mm(9.0));
+}
+
 /// A colorbar's title longer than the element is wide wraps inside it (#2493), every word kept;
 /// the bar goes under its lines.
 #[test]

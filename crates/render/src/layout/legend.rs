@@ -1568,6 +1568,9 @@ pub(super) fn legend_title_drawn(lines: usize, height: f32, size: f32, ppp: f32)
     if most == 0 {
         return 0;
     }
+    // A thousandth of a row's slack, as the rows have: a translated `Rect` stores its edges, so its
+    // height is off by a rounding from the one it was made with.
+    let height = height + LEGEND_ROW * size * ppp * 1e-3;
     1 + (2..=most).take_while(|n| title_block(*n, size, ppp) <= height).count()
 }
 
