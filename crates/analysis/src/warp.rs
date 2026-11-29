@@ -948,14 +948,16 @@ impl Aggregate<'_> {
             // and its east corners near the west end: going east along an edge, the column drops by
             // half the image or more. The pixels between are the far side of the globe. Its
             // corners in the west go on past the east edge instead (by one turn of longitude, not
-            // always the image's width), and the pixels past it are the west's again. A cell wide enough to take in the whole image, or one whose
-            // columns grow eastward as they do in an ordinary cell, is not across the seam. (An
+            // always the image's width), and the pixels past it are the west's again. A westward cell
+            // that takes in the whole image (its span reaches from column 0 to the image's width, not a
+            // turn) is not across the seam, nor is a cell whose columns grow eastward as they do in
+            // an ordinary one. (An
             // output that runs east to west, or a cell over half the globe wide in one, cannot be
             // told from one across it and is read as before.)
             let mut wrapped = false;
             let drop = |from: &(f64, f64), to: &(f64, f64)| from.0 - to.0;
             if let Some(turn) = self.wrap.filter(|turn| {
-                let whole = span.0 <= 0.0 && span.1 >= w as f64;
+                let whole = !self.eastward && span.0 <= 0.0 && span.1 >= w as f64;
                 !whole && (drop(tl, tr) >= turn / 2.0 || drop(bl, br) >= turn / 2.0)
             }) {
                 // A corner that ends a drop of half the image or more moves too, wherever the seam falls
@@ -1960,6 +1962,10 @@ mod tests {
         let plain = |x: f64, y: f64| Some(((x + 180.0) / 40.0, (90.0 - y) / 90.0));
         // Every column: (1 + 6 × 100 + 3) / 8.
         assert_eq!(one_cell(&r, 140.0, -180.0, false, &plain), Some(75.5));
+        // An eastward cell from 140° to 180° has the same corner columns (8 and 0) but is across the seam, in
+        // the part of the globe the source doesn't cover: no value, not every pixel.
+        let folded = |x: f64, y: f64| Some((((x + 180.0).rem_euclid(360.0)) / 40.0, (90.0 - y) / 90.0));
+        assert_eq!(one_cell(&r, 140.0, 180.0, false, &folded), None);
     }
 
     /// A westward cell exactly half the globe wide (min_x 135, cell_x -180) has the same corners as the
