@@ -5482,7 +5482,7 @@ fn parquet_sample_in_the_files_own_box_decodes_only_the_rows_it_takes() {
     let req = Request { extent: Some(lonlat), limit: 1, own: Some((crs, own)) };
     let batch = source.read(&req).unwrap();
     assert_eq!((batch.matched, batch.features.len()), (4, 1));
-    // Three points of 21 bytes are over 64: a box converted from longitude/latitude is still tested
+    // Four points of 21 bytes are over 64 (three are 63): a box converted from longitude/latitude is still tested
     // on every candidate's geometry first.
     let converted = Request { extent: Some(lonlat), limit: 1, own: None };
     let error = source.read(&converted).unwrap_err().to_string();
