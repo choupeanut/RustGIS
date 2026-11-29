@@ -5053,7 +5053,7 @@ fn a_legends_title_breaks_alike_at_every_resolution() {
         let opts = LegendOptions { size: 1.0, text_size: 9.0, ..opts(true) };
         crate::canvas::with_canvas(&mut pm, |c| {
             let r = Rect::from_xywh(0.0, 0.0, 200.0 * ppp, 600.0 * ppp).unwrap();
-            legend_missing(c, r, &map, (LONG_LEGEND_TITLE, 1, LegendFit::Manual), None, opts, INK, f64::from(ppp));
+            legend_missing(c, r, &map, ((LONG_LEGEND_TITLE, ""), 1, LegendFit::Manual), None, opts, INK, f64::from(ppp));
         });
         (ink_bounds(&pm).3 as f32 / ppp, pm)
     };
@@ -5092,6 +5092,7 @@ fn a_legends_title_lines_past_its_box_are_left_out_and_said() {
             fit: LegendFit::Manual,
             show_layer_names: rustgis_map::layout::LayerNames::Shown,
             show_counts: Default::default(),
+            subtitle: String::new(),
         };
         let id = l.add("Legend", (10.0, 10.0, w, h), kind);
         (l, id)
