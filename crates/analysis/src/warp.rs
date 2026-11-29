@@ -955,7 +955,7 @@ impl Aggregate<'_> {
             let mut wrapped = false;
             let drop = |from: &(f64, f64), to: &(f64, f64)| from.0 - to.0;
             if let Some(turn) = self.wrap.filter(|turn| {
-                let whole = span.0 <= 0.0 && span.1 >= *turn;
+                let whole = span.0 <= 0.0 && span.1 >= w as f64;
                 !whole && (drop(tl, tr) >= turn / 2.0 || drop(bl, br) >= turn / 2.0)
             }) {
                 // A corner that ends a drop of half the image or more moves too, wherever the seam falls
@@ -1949,6 +1949,17 @@ mod tests {
         let folded = |x: f64, y: f64| Some((((x + 180.0).rem_euclid(360.0)) / 360.0 * 8.0, (90.0 - y) / 90.0));
         // Columns 7, 0, 1, 2: (3 + 1 + 100 + 100) / 4.
         assert_eq!(one_cell(&r, 135.0, 315.0, false, &folded), Some(51.0));
+    }
+
+    /// A source short of a whole turn (8 columns of 40° end at 140°, one pixel short of 180°, so a turn is
+    /// 9 columns) still takes the whole image for a westward cell from its east edge to -180° (corners at
+    /// columns 8 and 0): the span is compared with the image's width, not the turn.
+    #[test]
+    fn a_westward_cell_over_the_whole_of_a_short_source_takes_every_pixel() {
+        let r = globe(320.0);
+        let plain = |x: f64, y: f64| Some(((x + 180.0) / 40.0, (90.0 - y) / 90.0));
+        // Every column: (1 + 6 × 100 + 3) / 8.
+        assert_eq!(one_cell(&r, 140.0, -180.0, false, &plain), Some(75.5));
     }
 
     /// A westward cell exactly half the globe wide (min_x 135, cell_x -180) has the same corners as the
