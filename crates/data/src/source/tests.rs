@@ -5361,10 +5361,107 @@ fn parquet_sampled_read_skips_a_long_run_in_one_call() {
     write_projected_parquet_fixture(&ds, &p, 30_000, false);
     let source = parquet::ParquetSource::open_path(&p, "pts").unwrap();
     parquet::reset_largest_skip();
-    let one = Request { extent: None, limit: 1, own: None };
+    // The last row alone, which the covering finds.
+    let one = Request { extent: Some(Extent::new(-81.00005, -0.1, -80.9999, 0.1)), limit: 1, own: None };
     assert_eq!(source.read(&one).unwrap().features.len(), 1);
-    // Most of the 30,000 rows aren't taken: one run of well over a batch of 8,192.
+    // Most of the 30,000 rows aren't taken: one run before it of well over a batch of 8,192.
     assert!(parquet::largest_skip() > 8192, "{}", parquet::largest_skip());
+}
+
+/// A read stops at its last wanted row: the run of rows after it is not skipped, so no page past
+/// the last one taken is fetched (#2913).
+#[test]
+fn parquet_selection_read_stops_after_the_last_wanted_row() {
+    let p = dir().join("selection-trailing.parquet");
+    let mut ds = Dataset::new("pts", GeometryType::Point, vec![]);
+    for i in 0..30_000 {
+        ds.push(Some(Geometry::Point(Coord::new(-82.0 + f64::from(i) / 30_000.0, 0.0))), vec![]);
+    }
+    write_projected_parquet_fixture(&ds, &p, 30_000, false);
+    let source = parquet::ParquetSource::open_path(&p, "pts").unwrap();
+    // The first row alone: nothing before it, and everything after it is left unread.
+    parquet::reset_largest_skip();
+    let first = Request { extent: Some(Extent::new(-82.0001, -0.1, -81.99999, 0.1)), limit: 10, own: None };
+    assert_eq!(source.read(&first).unwrap().features.len(), 1);
+    assert_eq!(parquet::largest_skip(), 0, "a run after the last wanted row was skipped");
+}
+
+/// An extent traversal stops when asked in its second pass too, whose rows are handed to the
+/// visitor, as it does in the first (#2913).
+#[test]
+fn parquet_extent_traversal_checks_cancel_in_its_second_pass() {
+    let p = dir().join("traversal-cancel.parquet");
+    let mut ds = Dataset::new("pts", GeometryType::Point, vec![]);
+    for i in 0..4 {
+        ds.push(Some(Geometry::Point(Coord::new(-81.0 + f64::from(i) * 0.01, 0.0))), vec![]);
+    }
+    write_projected_parquet_fixture(&ds, &p, 100, false);
+    let source = parquet::ParquetSource::open_path(&p, "pts").unwrap();
+    let view = Some(Extent::new(-84.0, -1.0, -78.0, 1.0));
+    // Asked once the first pass has counted its 4 rows, with one group, so no later check sees it.
+    let probe = crate::progress::tests::Counted::cancelling_after(4);
+    let _guard = crate::progress::install(Some(probe.clone()));
+    let mut seen = 0;
+    let result = source.visit_chunks(view, 1 << 20, &mut |chunk| {
+        seen += chunk.len();
+        Ok(())
+    });
+    assert!(matches!(result, Err(DataError::Cancelled)), "{result:?}");
+    assert_eq!(seen, 0);
+}
+
+/// A projected file's search rectangle holds points outside the extent; their labels are not
+/// charged, only those of the points the extent holds (#2913).
+#[test]
+fn parquet_projected_extent_read_charges_only_the_points_in_the_extent() {
+    let p = dir().join("rectangle-labels.parquet");
+    let mut ds = Dataset::new("pts", GeometryType::Point, vec![Field::new("label", FieldType::Text)]);
+    // In the extent, and a point in its native rectangle (the box of its converted corners) but
+    // east of the extent's edge at this latitude.
+    ds.push(Some(Geometry::Point(Coord::new(-79.0, 1.0))), vec![Value::Text("a".repeat(600))]);
+    ds.push(Some(Geometry::Point(Coord::new(-76.0, 59.0))), vec![Value::Text("b".repeat(600))]);
+    // A page to each value, so the budget is about what is taken, not what a page holds.
+    write_encoded_parquet_fixture(&ds, &p, 100, false, FixturePages { page_bytes: Some(100), ..FixturePages::default() });
+    let source = parquet::ParquetSource::open_path(&p, "pts").unwrap().with_decoded_bytes(1 << 10);
+    let req = Request { extent: Some(Extent::new(-84.0, 0.0, -78.0, 60.0)), limit: 100, own: None };
+    let batch = source.read(&req).unwrap();
+    assert_eq!(batch.features.len(), 1);
+    assert_eq!(batch.features[0].attrs[0], Value::Text("a".repeat(600)));
+}
+
+/// A time of day read as text is charged what its text takes, as other text is; a null or an
+/// invalid one is not (#2913).
+#[test]
+fn parquet_time_text_is_charged_against_the_budget() {
+    use ::parquet::data_type::{ByteArray, ByteArrayType, Int64Type};
+    use ::parquet::file::writer::SerializedFileWriter;
+    let schema =
+        ::parquet::schema::parser::parse_message_type("message m { REQUIRED BINARY geometry; OPTIONAL INT64 t (TIME(NANOS,true)); }")
+            .unwrap();
+    let mut bytes = Vec::new();
+    let mut w = SerializedFileWriter::new(&mut bytes, Arc::new(schema), Arc::default()).unwrap();
+    let point = wkb::encode(&Geometry::Point(Coord::new(0.0, 0.0)));
+    assert_eq!(point.len(), 21);
+    let mut rg = w.next_row_group().unwrap();
+    let mut col = rg.next_column().unwrap().unwrap();
+    col.typed::<ByteArrayType>()
+        .write_batch(&[ByteArray::from(point.clone()), ByteArray::from(point.clone()), ByteArray::from(point)], None, None)
+        .unwrap();
+    col.close().unwrap();
+    // Zero, a null and minus one (no such time of day): only the zero is text.
+    let mut col = rg.next_column().unwrap().unwrap();
+    col.typed::<Int64Type>().write_batch(&[0, -1], Some(&[1, 0, 1]), None).unwrap();
+    col.close().unwrap();
+    rg.close().unwrap();
+    w.close().unwrap();
+    let whole = Request { extent: None, limit: 100, own: None };
+    // Three points of 21 bytes and "00:00:00.000000000Z" of 19.
+    let fits = parquet::ParquetSource::open_bytes(bytes.clone(), "m").unwrap().with_decoded_bytes(3 * 21 + 19);
+    let batch = fits.read(&whole).unwrap();
+    assert_eq!(batch.features[0].attrs[0], Value::Text("00:00:00.000000000Z".into()));
+    let short = parquet::ParquetSource::open_bytes(bytes, "m").unwrap().with_decoded_bytes(3 * 21 + 18);
+    let error = short.read(&whole).unwrap_err().to_string();
+    assert!(error.contains("decoded-column budget") && error.contains("column 't'"), "{error}");
 }
 
 /// A sampled read of a DELTA_BYTE_ARRAY column passes over the pages it takes no row of without

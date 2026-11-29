@@ -711,7 +711,11 @@ impl FeatureSource for ParquetSource {
         // Without a covering, or with nullable inferred bounds, test geometry before sampling
         // for the whole request. Otherwise the match count is known, and every `step`-th is read.
         // An extent the file's system couldn't bound (`native` is `None`) is tested on every row.
-        let late = req.extent.is_some() && (native.is_none() || groups.iter().any(|&g| self.needs_geometry_filter(md, g)));
+        // So is one whose native rectangle differs from the extent (a projected file): it holds
+        // places the extent doesn't, so the covering alone doesn't say which rows match, and
+        // their attributes aren't read (and charged) before the geometry has.
+        let late =
+            req.extent.is_some() && (native.is_none() || native != req.extent || groups.iter().any(|&g| self.needs_geometry_filter(md, g)));
         let mut sample = if late { Sampler::new(limit) } else { Sampler::with_total(limit, matched) };
         // The rows of each group the sample takes, decided before anything else is read.
         let takes: Vec<Vec<bool>> = groups
@@ -962,6 +966,7 @@ impl FeatureSource for ParquetSource {
                 }
                 // Decoded again for the rows found, so no decoded geometry outlives the first pass.
                 for (n, (k, r)) in found.into_iter().enumerate() {
+                    crate::progress::check()?;
                     let geometry = geoms
                         .get(k)
                         .and_then(|b| b.as_deref())
@@ -1713,6 +1718,27 @@ fn clock_kind(c: &ColumnDescPtr) -> Option<(parquet::basic::TimeUnit, bool)> {
     }
 }
 
+/// The bytes [`clock_value`] makes of `n` as text, counted without building it; `None` for a
+/// value that is no time of day.
+fn clock_len(n: i64, (unit, utc): (parquet::basic::TimeUnit, bool)) -> Option<usize> {
+    use parquet::basic::TimeUnit;
+    let (scale, width): (i128, usize) = match unit {
+        TimeUnit::MILLIS => (1_000_000, 3),
+        TimeUnit::MICROS => (1000, 6),
+        TimeUnit::NANOS => (1, 9),
+    };
+    let ns = i128::from(n) * scale;
+    if !(0..86_400_000_000_000).contains(&ns) {
+        return None;
+    }
+    // "hh:mm:ss", then ".<fraction>Z" at a fixed width, or the fraction without its trailing zeros.
+    Some(match (utc, ns % 1_000_000_000) {
+        (true, _) => 8 + 1 + width + 1,
+        (false, 0) => 8,
+        (false, fraction) => 8 + 1 + format!("{fraction:09}").trim_end_matches('0').len(),
+    })
+}
+
 /// A time without a day is text rather than a date. Its fractional precision is retained.
 fn clock_value(n: i64, (unit, utc): (parquet::basic::TimeUnit, bool)) -> Value {
     use parquet::basic::TimeUnit;
@@ -1817,7 +1843,7 @@ fn read_column_with<T: PqType>(
     let mut defs = Vec::new();
     let mut values = Vec::new();
     let mut i = 0;
-    while i < take.len() {
+    while i < take.len() && out.len() < wanted {
         let on = take.get(i).copied().unwrap_or(false);
         let mut j = i;
         while j < take.len() && take.get(j).copied().unwrap_or(false) == on {
@@ -1932,11 +1958,24 @@ fn read_values(rg: &dyn RowGroupReader, col: usize, take: &[bool], budget: &Budg
     let clock = clock_kind(&desc);
     let temporal = matches!(field_type(&desc), Some(FieldType::Date | FieldType::DateTime));
     let mut flags = Vec::new();
+    // The first refusal of a time's text, which the budget couldn't take.
+    let mut refused: Option<DataError> = None;
+    let name = rg.metadata().column(col).column_path().string();
     let mut int = |v: Option<i64>| {
         flags.push(0u8);
         if let Some(unit) = clock {
             return v
                 .map(|n| {
+                    // Charged by its length before the text is made; a time that is none is not.
+                    if refused.is_some() {
+                        return Value::Null;
+                    }
+                    if let Some(len) = clock_len(n, unit)
+                        && let Err(e) = budget.charge(len, &name)
+                    {
+                        refused = Some(e);
+                        return Value::Null;
+                    }
                     let value = clock_value(n, unit);
                     if value.is_null()
                         && let Some(flag) = flags.last_mut()
@@ -2015,6 +2054,9 @@ fn read_values(rg: &dyn RowGroupReader, col: usize, take: &[bool], budget: &Budg
             _ => Vec::new(),
         }
     };
+    if let Some(e) = refused {
+        return Err(e);
+    }
     Ok(ColumnValues { values, flags })
 }
 
@@ -2925,6 +2967,23 @@ mod tests {
             [&b""[..], b"abc", "h\u{e9}llo \u{4e2d}".as_bytes(), b"\xff", b"a\xffb\xfe\xfec", b"\xe2\x82", b"ok\xe2\x82", b"\xf0\x9f\x98"]
         {
             assert_eq!(text_len(bytes), String::from_utf8_lossy(bytes).len(), "{bytes:?}");
+        }
+    }
+
+    /// The length of a time's text as `clock_value` makes it, and none for one it can't.
+    #[test]
+    fn clock_len_is_the_length_of_the_time_text() {
+        use parquet::basic::TimeUnit;
+        for unit in [TimeUnit::MILLIS, TimeUnit::MICROS, TimeUnit::NANOS] {
+            for utc in [true, false] {
+                for n in [-1, 0, 1, 500, 1000, 1_500, 86_399_999, 3_723_004_005_006, 86_399_999_999_999, 86_400_000_000_000, i64::MAX] {
+                    let want = match clock_value(n, (unit, utc)) {
+                        Value::Text(t) => Some(t.len()),
+                        _ => None,
+                    };
+                    assert_eq!(clock_len(n, (unit, utc)), want, "{n} {utc}");
+                }
+            }
         }
     }
 
