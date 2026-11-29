@@ -1550,7 +1550,7 @@ fn measure_mm(m: Measured, columns: usize) -> (f64, f64) {
 
 /// The columns and text size the legend `asked` of `map` at the renderer's scale denominator
 /// `scale` is drawn at under its `fit` from its `columns`, in a room of `room_mm` (its box less its
-/// title, as [`legend_title_mm`] gives it), and whether it is still wider or taller than that: the
+/// wrapped title block, as [`legend_title_block_mm`] gives it), and whether it is still wider or taller than that: the
 /// drawing's own rule ([`fit_legend`]). `None` when a listed layer's complete source can't be read.
 pub fn legend_fitted_mm(
     map: &mut Map,
@@ -1628,14 +1628,6 @@ pub fn legend_title_block_mm(title: &str, (w, h): (f64, f64), text_size: f64) ->
     let size = legend_size(text_size);
     let drawn = legend_title_drawn(lines, (h * PT_PER_MM) as f32, size, 1.0);
     legend_title_mm(text_size) + drawn.saturating_sub(1) as f64 * line_pitch_mm(f64::from(LEGEND_TITLE_PT * size))
-}
-
-/// The height in mm a title wraps to in a legend `w` mm wide above what [`legend_title_mm`] gives
-/// it, whatever the height of the box: what a box sized for a title of one line is short by
-/// (#3129).
-pub fn legend_title_extra_mm(title: &str, w: f64, text_size: f64) -> f64 {
-    let lines = legend_title_lines(title, w, text_size).len().min(MAX_TEXT_LINES);
-    lines.saturating_sub(1) as f64 * line_pitch_mm(f64::from(LEGEND_TITLE_PT * legend_size(text_size)))
 }
 
 /// The height in mm [`legend`] gives what is above its rows, in a legend whose text is

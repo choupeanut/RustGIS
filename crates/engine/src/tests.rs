@@ -13875,6 +13875,31 @@ fn a_legend_titled_past_its_box_says_the_rows_the_wrapped_title_takes() {
     assert_eq!(legend_said(&s, mark), Vec::<String>::new());
 }
 
+/// A legend title whose wrapped lines its box has no height for says how many are left out, when
+/// the legend is added and when its title is set; a title that fits its box says nothing (#3129).
+#[test]
+fn a_legend_title_whose_lines_leave_its_box_is_said() {
+    let said = |s: &Session, mark: u64| -> Vec<String> {
+        s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|n| n.contains("of the text")).collect()
+    };
+    let mut s = world();
+    s.run("layout.new", &json!({"page": "a4", "orientation": "landscape", "template": "map"})).unwrap();
+    // A box as tall as one line of title, so the lines a long title wraps to past its first are left out.
+    let h = crate::render::layout::legend_title_mm(9.0) + 0.5;
+    let long = "A very long legend title that is much wider than the legend itself";
+    let mark = s.notice_mark();
+    let added = json!({"kind": "legend", "allClasses": true, "columns": 1, "title": long, "x": 10, "y": 10, "w": 30.0, "h": h});
+    let id = s.run("layout.addElement", &added).unwrap()["element"].clone();
+    assert_eq!(said(&s, mark).len(), 1, "{:?}", said(&s, mark));
+    assert!(said(&s, mark)[0].contains("drawn; make the box taller"), "{:?}", said(&s, mark));
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": id, "title": "Key"})).unwrap();
+    assert_eq!(said(&s, mark), Vec::<String>::new());
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": id, "title": long})).unwrap();
+    assert_eq!(said(&s, mark).len(), 1, "{:?}", said(&s, mark));
+}
+
 /// A manual legend that overflows its box says so as it always has; the same legend set to a fit
 /// that makes it fit says nothing, made a little smaller still nothing; given back manual, it says
 /// so again, word for word.
