@@ -66,12 +66,21 @@ impl Budget {
 
     /// Takes `bytes` of the budget for a value of `column`, or refuses the group.
     fn charge(&self, bytes: usize, column: &str) -> Result<()> {
-        let left = self.left.get().checked_sub(u64::try_from(bytes).unwrap_or(u64::MAX)).ok_or_else(|| self.refusal(column))?;
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+        let left = self.left.get().checked_sub(bytes).ok_or_else(|| self.refusal(column, bytes))?;
         self.left.set(left);
         Ok(())
     }
 
-    fn refusal(&self, column: &str) -> DataError {
+    /// The refusal of a charge of `bytes`. One over the whole limit is not met by smaller row groups
+    /// (it is one value), so it says to simplify or split the value instead.
+    fn refusal(&self, column: &str, bytes: u64) -> DataError {
+        if bytes > self.limit {
+            return DataError::Format(format!(
+                "GeoParquet: a value of {bytes} bytes in column '{column}' of row group {} exceeds the {} byte decoded-column budget by itself; simplify or split the value before writing the file",
+                self.group, self.limit
+            ));
+        }
         DataError::Format(format!(
             "GeoParquet: row group {} exceeds the {} byte decoded-column budget in column '{column}'; rewrite the file with smaller row groups",
             self.group, self.limit
@@ -714,8 +723,11 @@ impl FeatureSource for ParquetSource {
         // So is one whose native rectangle differs from the extent (a projected file): it holds
         // places the extent doesn't, so the covering alone doesn't say which rows match, and
         // their attributes aren't read (and charged) before the geometry has.
-        let late =
-            req.extent.is_some() && (native.is_none() || native != req.extent || groups.iter().any(|&g| self.needs_geometry_filter(md, g)));
+        // A box the asker gave in the file's own system is the one `place` tests too, so the
+        // covering is as exact for it as for any native box.
+        let exact = self.reproject.own_box(req).is_some();
+        let late = req.extent.is_some()
+            && (native.is_none() || (native != req.extent && !exact) || groups.iter().any(|&g| self.needs_geometry_filter(md, g)));
         let mut sample = if late { Sampler::new(limit) } else { Sampler::with_total(limit, matched) };
         // The rows of each group the sample takes, decided before anything else is read.
         let takes: Vec<Vec<bool>> = groups
@@ -959,6 +971,9 @@ impl FeatureSource for ParquetSource {
                 if found.is_empty() {
                     continue;
                 }
+                // The last row's step passed before it was counted as cancelled; Cancel comes before
+                // attributes whose decoding might be refused.
+                crate::progress::check()?;
                 let attrs: Vec<ColumnValues> =
                     self.field_cols.iter().map(|&c| read_values(rg.as_ref(), c, &chosen, &budget)).collect::<Result<_>>()?;
                 if attrs.iter().any(|a| a.values.len() != found.len()) {
@@ -1317,6 +1332,34 @@ impl Iterator for CheckedPages {
 }
 
 impl CheckedPages {
+    /// Refuses a dictionary page whose count its bytes can't hold, and a page of more bytes than
+    /// its column chunk says it holds or than the read allows; the page's bytes otherwise.
+    fn check_size(&self, page: &parquet::column::page::Page) -> parquet::errors::Result<u64> {
+        if let parquet::column::page::Page::DictionaryPage { buf, num_values, .. } = page
+            && u64::from(*num_values).saturating_mul(self.bits) > u64::try_from(buf.len()).unwrap_or(u64::MAX).saturating_mul(8)
+        {
+            return Err(parquet::errors::ParquetError::General(format!(
+                "a dictionary page says it holds {num_values} values, more than its {} bytes can",
+                buf.len()
+            )));
+        }
+        let len = u64::try_from(page.buffer().len()).unwrap_or(u64::MAX);
+        if let Some(chunk) = self.chunk_bytes
+            && len > chunk
+        {
+            return Err(parquet::errors::ParquetError::General(format!(
+                "a page holds {len} bytes, more than the {chunk} its column chunk says it holds"
+            )));
+        }
+        if len > self.limit {
+            return Err(parquet::errors::ParquetError::General(format!(
+                "a page holds {len} bytes, more than the {} byte decoded-column budget",
+                self.limit
+            )));
+        }
+        Ok(len)
+    }
+
     /// Refuses a DELTA_BYTE_ARRAY or DELTA_LENGTH_BYTE_ARRAY data page whose streams say they hold
     /// more values than the page or the column chunk does, or whose arrays the decoder would make
     /// for them (4 bytes a value for each stream, `parquet` 60.2.0 `set_data`) are more than the
@@ -1480,29 +1523,8 @@ impl parquet::column::page::PageReader for CheckedPages {
     /// The next page, or an error for a dictionary page whose count its bytes can't hold.
     fn get_next_page(&mut self) -> parquet::errors::Result<Option<parquet::column::page::Page>> {
         let page = self.pages.get_next_page()?;
-        if let Some(parquet::column::page::Page::DictionaryPage { buf, num_values, .. }) = &page
-            && u64::from(*num_values).saturating_mul(self.bits) > u64::try_from(buf.len()).unwrap_or(u64::MAX).saturating_mul(8)
-        {
-            return Err(parquet::errors::ParquetError::General(format!(
-                "a dictionary page says it holds {num_values} values, more than its {} bytes can",
-                buf.len()
-            )));
-        }
         if let Some(page) = &page {
-            let len = u64::try_from(page.buffer().len()).unwrap_or(u64::MAX);
-            if let Some(chunk) = self.chunk_bytes
-                && len > chunk
-            {
-                return Err(parquet::errors::ParquetError::General(format!(
-                    "a page holds {len} bytes, more than the {chunk} its column chunk says it holds"
-                )));
-            }
-            if len > self.limit {
-                return Err(parquet::errors::ParquetError::General(format!(
-                    "a page holds {len} bytes, more than the {} byte decoded-column budget",
-                    self.limit
-                )));
-            }
+            let len = self.check_size(page)?;
             if let parquet::column::page::Page::DataPage { encoding, .. } | parquet::column::page::Page::DataPageV2 { encoding, .. } = page
                 && let Some(at) = [Encoding::DELTA_BYTE_ARRAY, Encoding::DELTA_LENGTH_BYTE_ARRAY].iter().position(|e| e == encoding)
                 && !self.delta_listed.get(at).copied().unwrap_or(false)
@@ -1554,6 +1576,22 @@ impl parquet::column::page::PageReader for CheckedPages {
             self.note.passed.store(self.note.passed.load(Ordering::Relaxed).saturating_add(rows), Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    /// Whether skipped dictionary pages can be recovered later: as the pages beneath say, so a read
+    /// that takes no row of a dictionary-encoded page doesn't load the dictionary.
+    fn supports_deferred_dictionary(&self) -> bool {
+        self.pages.supports_deferred_dictionary()
+    }
+
+    /// The dictionary a skip passed over, checked as a dictionary page read in turn is, now that a
+    /// page needs it.
+    fn take_deferred_dictionary(&mut self) -> parquet::errors::Result<Option<parquet::column::page::Page>> {
+        let page = self.pages.take_deferred_dictionary()?;
+        if let Some(page) = &page {
+            self.check_size(page)?;
+        }
+        Ok(page)
     }
 
     /// Whether the next page starts a record, as the column's own pages say.

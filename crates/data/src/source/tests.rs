@@ -5464,6 +5464,112 @@ fn parquet_time_text_is_charged_against_the_budget() {
     assert!(error.contains("decoded-column budget") && error.contains("column 't'"), "{error}");
 }
 
+/// A map in the file's own system gives its exact box ([`Request::own`]): the covering then says
+/// which rows match, so a one-point sample decodes one point, not every candidate (#2913).
+#[test]
+fn parquet_sample_in_the_files_own_box_decodes_only_the_rows_it_takes() {
+    let p = dir().join("decoded-own-box.parquet");
+    let mut ds = Dataset::new("pts", GeometryType::Point, vec![]);
+    for i in 0..4 {
+        ds.push(Some(Geometry::Point(Coord::new(-81.0 + f64::from(i) * 0.01, 0.0))), vec![]);
+    }
+    // One value to a page, so the pages (25 bytes) are under the budget and the candidates are not.
+    write_encoded_parquet_fixture(&ds, &p, 100, false, FixturePages { page_bytes: Some(1), ..FixturePages::default() });
+    let crs = Crs::from_epsg(32617).unwrap();
+    let source = parquet::ParquetSource::open_path(&p, "pts").unwrap().with_decoded_bytes(64);
+    let lonlat = Extent::new(-82.0, -1.0, -80.0, 1.0);
+    let own = Extent::new(400_000.0, -100_000.0, 600_000.0, 100_000.0);
+    let req = Request { extent: Some(lonlat), limit: 1, own: Some((crs, own)) };
+    let batch = source.read(&req).unwrap();
+    assert_eq!((batch.matched, batch.features.len()), (4, 1));
+    // Three points of 21 bytes are over 64: a box converted from longitude/latitude is still tested
+    // on every candidate's geometry first.
+    let converted = Request { extent: Some(lonlat), limit: 1, own: None };
+    let error = source.read(&converted).unwrap_err().to_string();
+    assert!(error.contains("decoded-column budget"), "{error}");
+}
+
+/// A traversal that is cancelled as its last geometry is counted stops as cancelled, not with the
+/// budget refusal its attribute pass would make (#2913).
+#[test]
+fn parquet_traversal_cancelled_after_its_geometry_pass_is_cancelled_not_refused() {
+    let p = dir().join("decoded-cancel-before-attributes.parquet");
+    let mut ds = Dataset::new("pts", GeometryType::Point, vec![Field::new("label", FieldType::Text)]);
+    for _ in 0..4 {
+        ds.push(Some(Geometry::Point(Coord::new(-81.0, 0.0))), vec![Value::Text("x".repeat(1024))]);
+    }
+    write_unbounded_view_fixture(&ds, &p);
+    // The view's edge can't be bounded in the file's system, so every row's geometry is tested.
+    let view = Extent::new(-120.0, -30.0, 10.0, 30.0);
+    let source = parquet::ParquetSource::open_path(&p, "pts").unwrap().with_decoded_bytes(2 << 10);
+    let error = source.visit_chunks(Some(view), 1 << 20, &mut |_| Ok(())).unwrap_err().to_string();
+    assert!(error.contains("decoded-column budget"), "{error}");
+    let probe = crate::progress::tests::Counted::cancelling_after(4);
+    let _guard = crate::progress::install(Some(probe.clone()));
+    let result = source.visit_chunks(Some(view), 1 << 20, &mut |_| Ok(()));
+    assert!(matches!(result, Err(DataError::Cancelled)), "{result:?}");
+}
+
+/// A text value that is over the whole budget once its invalid bytes are replaced is refused with
+/// a way out that can work: smaller row groups don't shrink it. A refusal of what several values
+/// add up to still says to write smaller row groups (#2913).
+#[test]
+fn parquet_value_over_the_whole_budget_is_not_met_by_smaller_row_groups() {
+    use ::parquet::data_type::{ByteArray, ByteArrayType};
+    use ::parquet::file::writer::SerializedFileWriter;
+    let schema =
+        ::parquet::schema::parser::parse_message_type("message m { REQUIRED BINARY geometry; REQUIRED BINARY label (STRING); }").unwrap();
+    let mut bytes = Vec::new();
+    let mut w = SerializedFileWriter::new(&mut bytes, Arc::new(schema), Arc::default()).unwrap();
+    let point = wkb::encode(&Geometry::Point(Coord::new(0.0, 0.0)));
+    let mut rg = w.next_row_group().unwrap();
+    let mut col = rg.next_column().unwrap().unwrap();
+    col.typed::<ByteArrayType>().write_batch(&[ByteArray::from(point)], None, None).unwrap();
+    col.close().unwrap();
+    // 400 invalid bytes, each text of 3 once replaced: 1,200, in a page of about 400.
+    let mut col = rg.next_column().unwrap().unwrap();
+    col.typed::<ByteArrayType>().write_batch(&[ByteArray::from(vec![0xffu8; 400])], None, None).unwrap();
+    col.close().unwrap();
+    rg.close().unwrap();
+    w.close().unwrap();
+    let whole = Request { extent: None, limit: 100, own: None };
+    let one = parquet::ParquetSource::open_bytes(bytes.clone(), "m").unwrap().with_decoded_bytes(1000);
+    let error = one.read(&whole).unwrap_err().to_string();
+    assert!(error.contains("column 'label'") && error.contains("1200") && error.contains("simplify or split"), "{error}");
+    assert!(!error.contains("smaller row groups"), "{error}");
+    // Fits by itself, not with the geometry before it: the sum is over, so smaller groups are the way out.
+    let sum = parquet::ParquetSource::open_bytes(bytes, "m").unwrap().with_decoded_bytes(1210);
+    let error = sum.read(&whole).unwrap_err().to_string();
+    assert!(error.contains("column 'label'") && error.contains("smaller row groups"), "{error}");
+}
+
+/// A sample that takes only a row from a page after the dictionary fell back to PLAIN doesn't load
+/// the dictionary, so one larger than the budget doesn't stop it; a row that needs it does (#2913).
+#[test]
+fn parquet_sample_of_plain_rows_does_not_load_a_dictionary_it_does_not_use() {
+    let p = dir().join("decoded-deferred-dictionary.parquet");
+    let mut ds = Dataset::new("pts", GeometryType::Point, vec![Field::new("label", FieldType::Text)]);
+    for i in 0..20 {
+        ds.push(
+            Some(Geometry::Point(Coord::new(-81.0 + f64::from(i) * 0.01, 0.0))),
+            vec![Value::Text(format!("{i:02}{}", "x".repeat(1024)))],
+        );
+    }
+    // A dictionary page of about 12 KiB (the first dozen values), then PLAIN page of about 8 KiB.
+    let pages = FixturePages { page_bytes: Some(1 << 10), dictionary_bytes: Some(12 << 10), ..FixturePages::default() };
+    write_encoded_parquet_fixture(&ds, &p, 100, true, pages);
+    let encodings = text_encodings(&p, "label");
+    assert!(encodings.contains(&::parquet::basic::Encoding::RLE_DICTIONARY), "{encodings:?}");
+    let source = parquet::ParquetSource::open_path(&p, "pts").unwrap().with_decoded_bytes(10 << 10);
+    let last = Request { extent: Some(Extent::new(-80.815, -1.0, -80.805, 1.0)), limit: 100, own: None };
+    let batch = source.read(&last).unwrap();
+    assert_eq!(batch.features.len(), 1);
+    assert_eq!(batch.features[0].attrs[0], Value::Text(format!("19{}", "x".repeat(1024))));
+    let first = Request { extent: Some(Extent::new(-81.005, -1.0, -80.995, 1.0)), limit: 100, own: None };
+    let error = source.read(&first).unwrap_err().to_string();
+    assert!(error.contains("more than the 10240 byte decoded-column budget"), "{error}");
+}
+
 /// A sampled read of a DELTA_BYTE_ARRAY column passes over the pages it takes no row of without
 /// fetching them, as it does a column of another encoding, so the crate sets no decoder up for a
 /// page it only skips (its decoder sizes arrays from a count in the page) (#2913).
@@ -5893,6 +5999,8 @@ struct FixturePages {
     v2: bool,
     /// About this many bytes to a data page.
     page_bytes: Option<usize>,
+    /// About this many bytes to a dictionary page, after which values are written PLAIN.
+    dictionary_bytes: Option<usize>,
 }
 
 /// [`write_projected_parquet_fixture`] with the text fields' pages as `pages` says.
@@ -5945,7 +6053,9 @@ fn write_encoded_parquet_fixture(ds: &Dataset, path: &Path, rows: usize, diction
         (false, true) => ::parquet::basic::Encoding::DELTA_LENGTH_BYTE_ARRAY,
         (false, false) => ::parquet::basic::Encoding::PLAIN,
     };
-    for field in ds.fields.iter().filter(|f| f.ty == FieldType::Text) {
+    // A fixed encoding leaves no dictionary: one with a dictionary page size keeps the writer's own,
+    // dictionary first and PLAIN after it.
+    for field in ds.fields.iter().filter(|f| f.ty == FieldType::Text && pages.dictionary_bytes.is_none()) {
         props = props.set_column_encoding(field.name.as_str().into(), encoding);
     }
     if pages.v2 {
@@ -5954,6 +6064,9 @@ fn write_encoded_parquet_fixture(ds: &Dataset, path: &Path, rows: usize, diction
     if let Some(bytes) = pages.page_bytes {
         // Pages close after each value, so one holds about `bytes`.
         props = props.set_write_batch_size(1).set_data_page_size_limit(bytes);
+    }
+    if let Some(bytes) = pages.dictionary_bytes {
+        props = props.set_dictionary_page_size_limit(bytes);
     }
     let props = props.build();
     let mut writer = ::parquet::arrow::ArrowWriter::try_new(std::fs::File::create(path).unwrap(), schema, Some(props)).unwrap();
