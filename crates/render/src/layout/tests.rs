@@ -5123,6 +5123,51 @@ fn a_legends_title_lines_past_its_box_are_left_out_and_said() {
     let _ = titled(&Map::new("m"), &"x".repeat(200), (1.0, 1.0), (1, LegendFit::Manual), 9.0);
 }
 
+/// A subtitle sits under the title's wrapped lines, so the check that it stays on the page measures
+/// it there, not under a title of one line (#3129, #3324).
+#[test]
+fn a_legends_subtitle_is_checked_under_its_wrapped_title() {
+    let info = PageInfo::default();
+    let (w, h) = (30.0, 60.0);
+    let head = legend_title_block_mm(LONG_LEGEND_TITLE, (w, h), 9.0);
+    let row = legend_head_mm("", "Wg", 9.0);
+    assert!(head > 2.0 * legend_title_mm(9.0), "the title wraps: {head}");
+    let losses = |page_h: f64| {
+        let mut l = Layout::new("Page", 120.0, page_h);
+        let frame = l.add(
+            "Frame",
+            (0.0, 0.0, 5.0, 5.0),
+            serde_json::from_value(serde_json::json!({"MapFrame":{"map":"m", "center":{"x":0,"y":0}, "scale":1000000}})).unwrap(),
+        );
+        let kind = ElementKind::Legend {
+            frame,
+            title: LONG_LEGEND_TITLE.into(),
+            all_classes: false,
+            hide_other: false,
+            show_no_data: false,
+            exclude: vec![],
+            columns: 1,
+            layer_order: Default::default(),
+            labels: BTreeMap::new(),
+            class_labels: Default::default(),
+            color: None,
+            text_size: rustgis_map::layout::LEGEND_TEXT_PT,
+            fit: LegendFit::Manual,
+            show_layer_names: rustgis_map::layout::LayerNames::Shown,
+            show_counts: Default::default(),
+            subtitle: "Wg".into(),
+        };
+        l.add("Legend", (0.0, 0.0, w, h), kind);
+        text_losses(&l, &[Map::new("m")], 96.0, &info)
+    };
+    // A page that ends at the middle of the subtitle's row, under the wrapped title: its text
+    // runs off the page, though it would end well inside it under a title of one line.
+    let off = losses(h.min(head + row / 2.0));
+    assert!(off.iter().any(|loss| loss.off_page), "{off:?}");
+    // A page with room for the row under the wrapped title: nothing is lost.
+    assert!(losses(head + 2.0 * row).iter().all(|loss| !loss.off_page));
+}
+
 /// A box whose height is a title's two-line block to the pixel keeps the second line wherever it
 /// sits on the page: `Rect` stores edges, so a translated one's height is off by a rounding
 /// (#3129).

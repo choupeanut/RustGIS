@@ -282,7 +282,14 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
             {
                 let size = legend_size(*text_size);
                 let row = LEGEND_ROW * size * ppp;
-                let cy = r.y() + if title.is_empty() { 0.0 } else { row * LEGEND_TITLE_ROWS } + row / 2.0;
+                // Under the title's lines as it is drawn, wrapped to its box (#3129).
+                let head = if title.is_empty() {
+                    0.0
+                } else {
+                    let lines = legend_title_lines(title, e.w, *text_size);
+                    title_block(legend_title_drawn(lines.len(), r.height(), size, ppp), size, ppp)
+                };
+                let cy = r.y() + head + row / 2.0;
                 let ink = text::styled_bounds(subtitle, LEGEND_LABEL_PT * size * 1.33 * ppp, text::Face::default(), 0.0);
                 off_page |= ink.is_some_and(|ink| {
                     r.x() + ink.left() < 0.0 || r.x() + ink.right() > w as f32 || cy + ink.top() < 0.0 || cy + ink.bottom() > h as f32

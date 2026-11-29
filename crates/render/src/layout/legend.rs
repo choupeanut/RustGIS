@@ -1537,7 +1537,7 @@ fn title_pitch(size: f32, ppp: f32) -> f32 {
 
 /// The room in pixels a title of `lines` lines takes above a legend's rows: [`LEGEND_TITLE_ROWS`]
 /// rows for one, and a line's pitch more for each line past the first (#3129).
-fn title_block(lines: usize, size: f32, ppp: f32) -> f32 {
+pub(super) fn title_block(lines: usize, size: f32, ppp: f32) -> f32 {
     LEGEND_ROW * size * ppp * LEGEND_TITLE_ROWS + lines.saturating_sub(1) as f32 * title_pitch(size, ppp)
 }
 
