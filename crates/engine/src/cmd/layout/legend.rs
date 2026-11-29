@@ -123,8 +123,11 @@ pub(in crate::cmd::layout) fn tells_legend_fit(kind: &ElementKind, p: &Value) ->
     let ElementKind::Legend { columns, text_size, fit, .. } = kind else { return false };
     let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
     let watched = *columns > 1 || *text_size != rustgis_map::layout::LEGEND_TEXT_PT || fit.kept() != LegendFit::Manual;
-    let refitted = ["w", "h", "allClasses", "hideOther", "exclude", "layerOrder", "labels", "classLabels"].iter().any(|k| given(k));
-    ["columns", "showNoData", "labels", "classLabels", "fit", "showLayerNames", "showCounts", "title", "subtitle"].iter().any(|k| given(k))
+    let refitted =
+        ["w", "h", "title", "allClasses", "hideOther", "exclude", "layerOrder", "labels", "classLabels"].iter().any(|k| given(k));
+    ["columns", "showNoData", "labels", "classLabels", "fit", "showLayerNames", "showCounts", "title", "subtitle", "sizes"]
+        .iter()
+        .any(|k| given(k))
         || p.get("textSize").is_some()
         || (watched && refitted)
 }
@@ -152,6 +155,7 @@ pub(in crate::cmd::layout) fn say_legend_fit(s: &mut Session, li: usize, id: u32
         class_labels,
         show_counts,
         subtitle,
+        sizes,
         ..
     } = &e.kind
     else {
@@ -170,6 +174,7 @@ pub(in crate::cmd::layout) fn say_legend_fit(s: &mut Session, li: usize, id: u32
     let (fit, layer_names, class_labels) = (fit.kept(), show_layer_names.shown(), class_labels.clone());
     let show_counts = show_counts.shown();
     let layer_order = layer_order.clone();
+    let sizes = *sizes;
     let found = shown
         .and_then(|(name, center, scale)| Some((s.project.maps.iter_mut().find(|m| m.name.eq_ignore_ascii_case(&name))?, center, scale)));
     let Some((map, center, scale)) = found else {
@@ -188,6 +193,7 @@ pub(in crate::cmd::layout) fn say_legend_fit(s: &mut Session, li: usize, id: u32
         labels: &labels,
         class_labels: &class_labels,
         show_counts,
+        sizes,
     };
     let measured = if fit == LegendFit::Manual {
         let n = rustgis_map::layout::legend_columns_in_range(columns);
@@ -304,6 +310,15 @@ pub(crate) fn legend_subtitle_param(p: &Value) -> Result<Option<String>, String>
     given_name(p, "subtitle", "text")?
         .map(|t| crate::cmd::within("subtitle", "a legend's subtitle", t, rustgis_map::layout::MAX_LEGEND_SUBTITLE_CHARS))
         .transpose()
+}
+
+/// The refusal for `sizes` on an element other than a legend.
+pub(in crate::cmd::layout) const ONLY_LEGEND_SIZES: &str = "only legends take sizes";
+
+/// The `"sizes"` a legend is given (#3347), a name (`null` is not given): the one reader the
+/// commands and the `layout-legend-nested-sizes` capability check share.
+pub(crate) fn legend_sizes_param(p: &Value) -> Result<Option<LegendSizes>, String> {
+    given_choice(p, "sizes", LegendSizes::from_name, "rows or nested")
 }
 
 /// The `"showCounts"` a legend is given, `true` or `false` only (`null` is not given): the one
