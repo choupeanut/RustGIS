@@ -966,7 +966,7 @@ impl FeatureSource for ParquetSource {
                     if let Some(c) = chosen.get_mut(r) {
                         *c = true;
                     }
-                    found.push((k, r));
+                    found.push((r, geometry.map(|p| p.geometry)));
                 }
                 if found.is_empty() {
                     continue;
@@ -979,14 +979,9 @@ impl FeatureSource for ParquetSource {
                 if attrs.iter().any(|a| a.values.len() != found.len()) {
                     return Err(DataError::Format(format!("GeoParquet: row group {g} has columns shorter than its rows")));
                 }
-                // Decoded again for the rows found, so no decoded geometry outlives the first pass.
-                for (n, (k, r)) in found.into_iter().enumerate() {
+                // The rows found keep the geometry the first pass placed; none is decoded or placed again.
+                for (n, (r, geometry)) in found.into_iter().enumerate() {
                     crate::progress::check()?;
-                    let geometry = geoms
-                        .get(k)
-                        .and_then(|b| b.as_deref())
-                        .and_then(|bytes| wkb::decode(bytes).and_then(|geom| self.reproject.place(geom, &req)))
-                        .map(|p| p.geometry);
                     let values = attrs
                         .iter()
                         .enumerate()
@@ -1996,24 +1991,12 @@ fn read_values(rg: &dyn RowGroupReader, col: usize, take: &[bool], budget: &Budg
     let clock = clock_kind(&desc);
     let temporal = matches!(field_type(&desc), Some(FieldType::Date | FieldType::DateTime));
     let mut flags = Vec::new();
-    // The first refusal of a time's text, which the budget couldn't take.
-    let mut refused: Option<DataError> = None;
     let name = rg.metadata().column(col).column_path().string();
     let mut int = |v: Option<i64>| {
         flags.push(0u8);
         if let Some(unit) = clock {
             return v
                 .map(|n| {
-                    // Charged by its length before the text is made; a time that is none is not.
-                    if refused.is_some() {
-                        return Value::Null;
-                    }
-                    if let Some(len) = clock_len(n, unit)
-                        && let Err(e) = budget.charge(len, &name)
-                    {
-                        refused = Some(e);
-                        return Value::Null;
-                    }
                     let value = clock_value(n, unit);
                     if value.is_null()
                         && let Some(flag) = flags.last_mut()
@@ -2055,9 +2038,24 @@ fn read_values(rg: &dyn RowGroupReader, col: usize, take: &[bool], budget: &Budg
                 read_column(&mut r, take, max_def)?.into_iter().map(|v| v.map(Value::Bool).unwrap_or_default()).collect()
             }
             ColumnReader::Int32ColumnReader(mut r) => {
-                read_column(&mut r, take, max_def)?.into_iter().map(|v| int(v.map(i64::from))).collect()
+                // A time is charged by its text's length as it is read, before the text is made; a
+                // refusal ends the read there.
+                let mut charge = |v: &i32| match clock {
+                    Some(unit) => clock_len(i64::from(*v), unit).map_or(Ok(()), |len| budget.charge(len, &name)),
+                    None => Ok(()),
+                };
+                read_column_with(&mut r, take, max_def, &Pace { watch: None }, None, &mut charge)?
+                    .into_iter()
+                    .map(|v| int(v.map(i64::from)))
+                    .collect()
             }
-            ColumnReader::Int64ColumnReader(mut r) => read_column(&mut r, take, max_def)?.into_iter().map(int).collect(),
+            ColumnReader::Int64ColumnReader(mut r) => {
+                let mut charge = |v: &i64| match clock {
+                    Some(unit) => clock_len(*v, unit).map_or(Ok(()), |len| budget.charge(len, &name)),
+                    None => Ok(()),
+                };
+                read_column_with(&mut r, take, max_def, &Pace { watch: None }, None, &mut charge)?.into_iter().map(int).collect()
+            }
             ColumnReader::Int96ColumnReader(mut r) => read_column(&mut r, take, max_def)?
                 .into_iter()
                 .map(|v| {
@@ -2092,9 +2090,6 @@ fn read_values(rg: &dyn RowGroupReader, col: usize, take: &[bool], budget: &Budg
             _ => Vec::new(),
         }
     };
-    if let Some(e) = refused {
-        return Err(e);
-    }
     Ok(ColumnValues { values, flags })
 }
 

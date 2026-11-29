@@ -5464,6 +5464,45 @@ fn parquet_time_text_is_charged_against_the_budget() {
     assert!(error.contains("decoded-column budget") && error.contains("column 't'"), "{error}");
 }
 
+/// A column of times (INT32 milliseconds or INT64 nanoseconds) over the budget is refused as its
+/// values are read, naming the column, not after every one has been read (#2913).
+#[test]
+fn parquet_time_column_over_the_budget_is_refused_while_it_is_read() {
+    use ::parquet::data_type::{ByteArray, ByteArrayType, Int32Type, Int64Type};
+    use ::parquet::file::writer::SerializedFileWriter;
+    let rows = 5000usize;
+    for (ty, text_len) in
+        [("INT32 t (TIME(MILLIS,true))", "00:00:00.000Z".len()), ("INT64 t (TIME(NANOS,true))", "00:00:00.000000000Z".len())]
+    {
+        let schema =
+            ::parquet::schema::parser::parse_message_type(&format!("message m {{ REQUIRED BINARY geometry; REQUIRED {ty}; }}")).unwrap();
+        let mut bytes = Vec::new();
+        let mut w = SerializedFileWriter::new(&mut bytes, Arc::new(schema), Arc::default()).unwrap();
+        let point = wkb::encode(&Geometry::Point(Coord::new(0.0, 0.0)));
+        let mut rg = w.next_row_group().unwrap();
+        let mut col = rg.next_column().unwrap().unwrap();
+        col.typed::<ByteArrayType>().write_batch(&vec![ByteArray::from(point.clone()); rows], None, None).unwrap();
+        col.close().unwrap();
+        let mut col = rg.next_column().unwrap().unwrap();
+        if ty.starts_with("INT32") {
+            col.typed::<Int32Type>().write_batch(&vec![0; rows], None, None).unwrap();
+        } else {
+            col.typed::<Int64Type>().write_batch(&vec![0; rows], None, None).unwrap();
+        }
+        col.close().unwrap();
+        rg.close().unwrap();
+        w.close().unwrap();
+        let whole = Request { extent: None, limit: rows, own: None };
+        // The points fit; the times, at `text_len` each, are over by a value.
+        let budget = (rows * 21 + (rows - 1) * text_len) as u64;
+        let source = parquet::ParquetSource::open_bytes(bytes.clone(), "m").unwrap().with_decoded_bytes(budget);
+        let error = source.read(&whole).unwrap_err().to_string();
+        assert!(error.contains("decoded-column budget") && error.contains("column 't'"), "{ty}: {error}");
+        let fits = parquet::ParquetSource::open_bytes(bytes, "m").unwrap().with_decoded_bytes(budget + text_len as u64);
+        assert_eq!(fits.read(&whole).unwrap().features.len(), rows, "{ty}");
+    }
+}
+
 /// A map in the file's own system gives its exact box ([`Request::own`]): the covering then says
 /// which rows match, so a one-point sample decodes one point, not every candidate (#2913).
 #[test]
@@ -5598,9 +5637,8 @@ fn parquet_sampled_delta_read_does_not_fetch_the_pages_it_skips() {
         let batch = source.read(&last).unwrap();
         assert_eq!(batch.features.len(), 1, "v2 {v2}");
         assert_eq!(batch.features[0].attrs[0], Value::Text(format!("19{}", "x".repeat(1024))), "v2 {v2}");
-        // The page holding the row, and for version 2 the one of the geometry column, which is delta
-        // encoded too: no page before them.
-        assert_eq!(parquet::delta_pages(), 1 + usize::from(v2), "v2 {v2}: only the pages holding the row are fetched");
+        // Only the label page holding the row (the geometry is PLAIN): no page before it.
+        assert_eq!(parquet::delta_pages(), 1, "v2 {v2}: only the page holding the row is fetched");
     }
 }
 
@@ -5622,8 +5660,9 @@ fn parquet_delta_pages_of_many_blocks_read_back() {
             assert!(encodings.contains(&::parquet::basic::Encoding::DELTA_BYTE_ARRAY), "{encodings:?}");
             parquet::reset_delta_pages();
             let batch = parquet::ParquetSource::open_path(&p, "pts").unwrap().read(&whole).unwrap();
-            // The label column's pages (version 1 has a definition level stream in front of the
-            // values) went through the check: one page, or several of about 4 KiB.
+            // The label column's pages (the geometry is PLAIN, so counts are the label's alone;
+            // version 1 has a definition level stream in front of the values) went through the
+            // check: one page, or several of about 4 KiB.
             assert!(parquet::delta_pages() >= if page_bytes.is_some() { 2 } else { 1 }, "v2 {v2} {page_bytes:?}");
             assert_eq!(batch.features.len(), 3000, "v2 {v2} {page_bytes:?}");
             for (i, f) in batch.features.iter().enumerate() {
@@ -6057,6 +6096,11 @@ fn write_encoded_parquet_fixture(ds: &Dataset, path: &Path, rows: usize, diction
     // dictionary first and PLAIN after it.
     for field in ds.fields.iter().filter(|f| f.ty == FieldType::Text && pages.dictionary_bytes.is_none()) {
         props = props.set_column_encoding(field.name.as_str().into(), encoding);
+    }
+    // Version 2 would write the geometry as DELTA_BYTE_ARRAY too, and a test counting delta pages
+    // means the text column's: the geometry stays PLAIN.
+    if pages.delta && !dictionary {
+        props = props.set_column_encoding("geometry".into(), ::parquet::basic::Encoding::PLAIN);
     }
     if pages.v2 {
         props = props.set_writer_version(::parquet::file::properties::WriterVersion::PARQUET_2_0);
