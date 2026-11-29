@@ -230,6 +230,10 @@ pub struct Layer {
     /// A polygon layer (by name) outside whose shapes this layer is hidden.
     #[serde(default)]
     pub mask: Option<String>,
+    /// A raster whose values say where this layer shows (#3147); `layer.mask` sets this or
+    /// `mask`, never both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raster_mask: Option<effects::ValueMask>,
     /// Scale-dependent feature filters.
     #[serde(default)]
     pub display_filters: Vec<effects::DisplayFilter>,
@@ -432,6 +436,7 @@ impl Layer {
             graphics: _,
             blend: _,
             mask: _,
+            raster_mask: _,
             display_filters: _,
             aggregation: _,
             extrusion: _,
@@ -685,6 +690,7 @@ impl Layer {
             graphics: false,
             blend: effects::Blend::Normal,
             mask: None,
+            raster_mask: None,
             display_filters: Vec::new(),
             aggregation: None,
             extrusion: None,
@@ -2274,7 +2280,8 @@ pub struct Map {
     /// drawn while the lock holds, there, wherever the map moves. Filled by the renderer.
     #[serde(skip)]
     pub label_lock: Option<Vec<(LabelKey, LockedPlace)>>,
-    /// Geographic anchors of locked non-repeated line labels. Render cache only, never saved.
+    /// Geographic anchors of locked non-repeated line labels, and of polygon labels trying places
+    /// inside. Render cache only, never saved.
     #[serde(skip)]
     pub label_lock_line_anchors: std::collections::HashMap<LabelKey, Coord>,
     /// Relationships, snapping, topology rules and edit settings.
@@ -4084,6 +4091,7 @@ impl Layer {
             graphics: _,
             blend: _,
             mask: _,
+            raster_mask: _,
             display_filters: _,
             aggregation: _,
             extrusion: _,

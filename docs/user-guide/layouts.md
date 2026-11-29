@@ -39,7 +39,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     thesis (160 × 225 or 160 × 110 mm): the map edge to edge with a line of its projection and
     datum under it, at 7 pt. A figure's title and sources belong in its caption, so they are
     left out, and the result says so.
-  - **Step by step**: **Publication Layout Wizard…**, at the end of the same menu, asks for the size
+  - **Step by step**: **Layout Wizard…**, first in Home › New Layout and on Publish › New,
+    asks for the size
     (a sheet turned Auto, Portrait or Landscape, or a figure), the map extent and the layout's name,
     the style (each beside an outline of where its title, map and footer go, and its column or panel
     if it has one, with the accent colour picked, or else its own, where the sheet takes it, which
@@ -57,7 +58,13 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     line is widened to 0.01°, and what lies past ±180° or ±90° is left out of the frame; an area
     with nothing to frame, one gone by Create, or one picked before the map or the project was
     switched or the map renamed, is said and nothing is made); without a name the layout is
-    `Publication`; the review says when a layout has that name, so the new one is numbered. The
+    `Publication`; the review says when a layout has that name, so the new one is numbered. It can
+    also be **Coordinates**: West, East, South and North as longitude and latitude (WGS 84)
+    in decimal degrees, whatever the map's projection, filled from the view
+    when first picked, West less than East and South less than North. They are asked as the sheet
+    is made (the frame's properties don't take them afterwards, and what the sheet derives from
+    the area stays as made); an area crossing ±180° isn't taken (a view that crosses it is cut
+    there, as with View), and the choice is off for a map on the globe. The
     **elements** are what is drawn around the map: the locator (the default, named as what it will
     be, a globe, an inset, both or none), the north arrow (auto, always or none) and its style, the
     legend or not and its title, the colorbar, the scale bar with its units and style, and the frame
@@ -251,7 +258,9 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     other styles and figures refuse all three. An edge sheet's graticule labels sit at the page's side
     edges, so a printer with no bleed may clip them. `"accent"` (`#RRGGBB`) colours the
     band, the panel's tint, the headings and rules, a poster's page and an edge sheet's kicker (a
-    deep brown, green or blue by default, a brick red on an edge sheet).
+    deep brown, green or blue by default, a brick red on an edge sheet). Where the accent would be
+    hard to read on an edge sheet's paper (under 4.5:1 contrast), the kicker takes it lightened or
+    darkened toward the texts' colour, as the sheet is made.
     A figure leaves the style to its caption. In the menu, each sheet opens a list of the seven
     styles, each saying what it looks like, in its default accent (`"accent"` in the command
     picks another).
@@ -445,7 +454,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     that).
     A legend says when its box loses rows or closes its columns up when it is given `"columns"`,
     `"textSize"` (`null` included), `"showNoData"`, `"labels"`, `"classLabels"`, `"fit"`,
-    `"showLayerNames"`, `"showCounts"` or `"title"`, and, in columns, at a text size of its own or
+    `"showLayerNames"`, `"showCounts"`, `"title"` or `"subtitle"`, and, in columns, at a text size of its own or
     with a fit, when its box, the order of its layers or what it lists changes. A legend in one
     column at the default size and with no fit is told so only when given one of those. A manual
     legend is checked when it is added or changed, as it always has been, not again
@@ -470,6 +479,11 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     the layout view and every export, and it fits itself again on every draw, so when the map's
     layers change it follows them. A legend that can't fit even at 4 points or in the most columns
     its box takes says so, naming what it tried; one that fits says nothing.
+  - **Subtitle** (`"subtitle"`, none by default; up to 200 characters): one line under the title,
+    not bold, at the rows' text size and in the legend's ink; without a title it is the first
+    line. The rows start under it, so a box holds one row less, which the fit and its warnings
+    count; a fit shrinks the rows, not the subtitle. Like the title, a line wider than the box
+    runs past it. `""` takes it away.
   - **Layer names** (`"showLayerNames"`, on by default): off, the name over each layer's classes,
     and over a web layer's legend picture, is left off. A layer drawn in one symbol keeps its name
     beside its swatch, since that is what labels it; classes that carry no label of their own
@@ -545,8 +559,13 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     layer with a legend): untick one to leave it out of the legend while the map still draws it
     (a mask, a highlight, a basemap-like layer). Scripts give the same with
     `"exclude": ["Graticule"]` on `layout.addElement` or `layout.update` (`[]` lists every layer
-    again); a renamed layer stays left out.
-  - **Layer order** (`"layerOrder"`, commands and scripts only): a legend lists its layers as the
+    again); a renamed layer stays left out. The section lists the layers in the order the legend
+    draws them; ▲ and ▼ move one a place, each move one undo step, and **Map order** returns to
+    the map's order. The rows scroll in a box of their own, and over eight layers **Filter
+    layers** keeps those whose name contains the text, in any case; ▲ and ▼ then swap a layer
+    with the nearest one shown. The arrow beside a layer drawn by classes shows its classes as
+    the legend labels them, every one it can list, to read only.
+  - **Layer order** (`"layerOrder"`, or ▲ and ▼ in the Layers section): a legend lists its layers as the
     map draws them, top first, unless it is given its own order:
     `layout.update {"element": 3, "layerOrder": ["Rivers", "Roads"]}` lists those layers first, in
     that order, and the others after them as the map draws them, a layer added to the map later
