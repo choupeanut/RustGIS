@@ -82,7 +82,7 @@ impl Budget {
             ));
         }
         DataError::Format(format!(
-            "GeoParquet: row group {} exceeds the {} byte decoded-column budget in column '{column}'; rewrite the file with smaller row groups",
+            "GeoParquet: row group {} exceeds the {} byte decoded-column budget in column '{column}'; smaller row groups help only if each row's values fit the budget together, otherwise reduce or split the values of that row before writing the file",
             self.group, self.limit
         ))
     }

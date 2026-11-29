@@ -5551,7 +5551,7 @@ fn parquet_traversal_cancelled_after_its_geometry_pass_is_cancelled_not_refused(
 
 /// A text value that is over the whole budget once its invalid bytes are replaced is refused with
 /// a way out that can work: smaller row groups don't shrink it. A refusal of what several values
-/// add up to still says to write smaller row groups (#2913).
+/// add up to says smaller row groups help only when each row's values fit together, else to reduce or split that row's values (#2913).
 #[test]
 fn parquet_value_over_the_whole_budget_is_not_met_by_smaller_row_groups() {
     use ::parquet::data_type::{ByteArray, ByteArrayType};
@@ -5576,10 +5576,16 @@ fn parquet_value_over_the_whole_budget_is_not_met_by_smaller_row_groups() {
     let error = one.read(&whole).unwrap_err().to_string();
     assert!(error.contains("column 'label'") && error.contains("1200") && error.contains("simplify or split"), "{error}");
     assert!(!error.contains("smaller row groups"), "{error}");
-    // Fits by itself, not with the geometry before it: the sum is over, so smaller groups are the way out.
+    // Fits by itself, not with the geometry before it: the sum is over. Smaller groups help only if
+    // each row's values fit together, and here one row's do not, so the advice is qualified.
     let sum = parquet::ParquetSource::open_bytes(bytes, "m").unwrap().with_decoded_bytes(1210);
     let error = sum.read(&whole).unwrap_err().to_string();
-    assert!(error.contains("column 'label'") && error.contains("smaller row groups"), "{error}");
+    assert!(
+        error.contains("column 'label'")
+            && error.contains("smaller row groups help only if each row's values fit the budget together")
+            && error.contains("reduce or split the values of that row"),
+        "{error}"
+    );
 }
 
 /// A sample that takes only a row from a page after the dictionary fell back to PLAIN doesn't load
