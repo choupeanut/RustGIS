@@ -183,7 +183,11 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                 }
                 // Its title at the size it is drawn at, its legend's text size (#2581), in the
                 // lines it is wrapped to and draws in its box's height (#3129).
-                ElementKind::Legend { title, frame, text_size, .. } => {
+                ElementKind::Legend { title, frame, text_size, color, .. } => {
+                    // A legend drawn without ink draws no title, as a text without ink.
+                    if color.is_some_and(|c| c.a() == 0) {
+                        return None;
+                    }
                     let ElementKind::MapFrame { map, .. } = &layout.element(*frame)?.kind else { return None };
                     map_index(maps, map)?;
                     let size = LEGEND_TITLE_PT * legend_size(*text_size);

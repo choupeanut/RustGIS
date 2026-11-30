@@ -5320,6 +5320,46 @@ fn a_legends_title_fit_allows_rounding_at_translated_boxes() {
     assert_eq!(legend_title_block_mm("A\nB", (100.0 / PT_PER_MM, h_mm - 0.5 / PT_PER_MM), 9.0), legend_title_mm(9.0));
 }
 
+/// A legend drawn without ink draws no title, so a title that would lose a line in its box loses
+/// nothing to report; an opaque one reports the line (#3129).
+#[test]
+fn a_transparent_legends_title_is_not_lost_text() {
+    let info = PageInfo::default();
+    let losses = |color: Option<Rgba>| {
+        let mut l = Layout::new("Page", 120.0, 60.0);
+        let frame = l.add(
+            "Frame",
+            (0.0, 0.0, 5.0, 5.0),
+            serde_json::from_value(serde_json::json!({"MapFrame":{"map":"m", "center":{"x":0,"y":0}, "scale":1000000}})).unwrap(),
+        );
+        let kind = ElementKind::Legend {
+            frame,
+            title: "A\nB".into(),
+            all_classes: false,
+            hide_other: false,
+            show_no_data: false,
+            exclude: vec![],
+            columns: 1,
+            layer_order: Default::default(),
+            labels: BTreeMap::new(),
+            class_labels: Default::default(),
+            color,
+            text_size: 9.0,
+            fit: LegendFit::Manual,
+            show_layer_names: rustgis_map::layout::LayerNames::Shown,
+            show_counts: Default::default(),
+            sizes: Default::default(),
+            subtitle: String::new(),
+        };
+        l.add("Legend", (0.0, 0.0, 100.0 / PT_PER_MM, 6.0), kind);
+        text_losses(&l, &[Map::new("m")], 96.0, &info)
+    };
+    let opaque = losses(Some(Rgba::rgb(0, 0, 0)));
+    assert_eq!(opaque.iter().map(|loss| loss.left_out).collect::<Vec<_>>(), vec![1], "{opaque:?}");
+    let clear = losses(Some(Rgba::new(0, 0, 0, 0)));
+    assert!(clear.is_empty(), "{clear:?}");
+}
+
 /// A colorbar's title longer than the element is wide wraps inside it (#2493), every word kept;
 /// the bar goes under its lines.
 #[test]
