@@ -14137,6 +14137,7 @@ fn a_legend_titled_past_its_box_says_the_rows_the_wrapped_title_takes() {
         text_size: 9.0,
         exclude: &[],
         layer_order: &[],
+        column_breaks: &[],
         labels: &labels,
         class_labels: &NO_CLASS_LABELS,
         show_counts: false,
