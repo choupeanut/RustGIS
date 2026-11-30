@@ -5124,6 +5124,7 @@ fn a_legends_title_lines_past_its_box_are_left_out_and_said() {
             fit: LegendFit::Manual,
             show_layer_names: rustgis_map::layout::LayerNames::Shown,
             show_counts: Default::default(),
+            sizes: Default::default(),
             subtitle: String::new(),
         };
         let id = l.add("Legend", (10.0, 10.0, w, h), kind);
@@ -5187,6 +5188,7 @@ fn a_legends_subtitle_is_checked_under_its_wrapped_title() {
             fit: LegendFit::Manual,
             show_layer_names: rustgis_map::layout::LayerNames::Shown,
             show_counts: Default::default(),
+            sizes: Default::default(),
             subtitle: "Wg".into(),
         };
         l.add("Legend", (0.0, 0.0, w, h), kind);
