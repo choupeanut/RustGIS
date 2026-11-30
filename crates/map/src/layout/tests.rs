@@ -773,6 +773,7 @@ fn a_balanced_reliefs_colour_bar_is_its_flat_ground() {
             aerial: 0.0,
             terrain_type: 0.0,
             flats: None,
+            generalize: 0.0,
         };
         let Some(ColorScale::Ramp { lo, hi, colors }) = color_scale(&rl) else { panic!("a ramp") };
         let colorizer = Colorizer::new(&rl.style, &r, None);
@@ -852,6 +853,7 @@ fn elements_add_hit_and_remove_with_surrounds() {
             extent_of: None,
             extent_color: INDICATOR_COLOR,
             extent_width: INDICATOR_WIDTH,
+            more_extents: Vec::new(),
             border_color: FRAME_BORDER_COLOR,
             border_width: FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -866,6 +868,27 @@ fn elements_add_hit_and_remove_with_surrounds() {
     assert!(l.remove(f));
     assert!(l.element(n).is_none(), "the frame's north arrow goes with it");
     assert!(l.element(t).is_some());
+}
+
+/// A table's text size from a file is kept in range, counted, and the default isn't written
+/// (#3409).
+#[test]
+fn a_tables_text_size_is_kept_in_range() {
+    let page = |size: &str| {
+        format!(
+            r#"{{"name":"L","width":100,"height":80,"elements":[{{"id":2,"name":"Frame","x":0,"y":0,"w":50,"h":40,"kind":{{"MapFrame":{{"map":"M","center":{{"x":0,"y":0}},"scale":1000000}}}}}},{{"id":1,"name":"Table","x":0,"y":0,"w":50,"h":40,"kind":{{"Table":{{"frame":2,"layer":"a"{size}}}}}}}]}}"#
+        )
+    };
+    let mut plain: Layout = serde_json::from_str(&page("")).unwrap();
+    assert_eq!(plain.clamp().elements_adjusted, 0);
+    assert_eq!(plain.elements.len(), 2);
+    assert!(!serde_json::to_string(&plain).unwrap().contains("text_size"));
+    for (given, kept) in [("1e9", 100.0), ("1", 4.0)] {
+        let mut l: Layout = serde_json::from_str(&page(&format!(r#","text_size":{given}"#))).unwrap();
+        assert_eq!(l.clamp().elements_adjusted, 1, "{given}");
+        let ElementKind::Table { text_size, .. } = &l.elements[1].kind else { panic!("a table") };
+        assert_eq!(*text_size, kept);
+    }
 }
 
 /// A legend's text size (#2581): 9 points unless set, and left out then, so a layout saved
@@ -1130,6 +1153,28 @@ fn frame_camera_keeps_paper_scale() {
     assert_eq!(fit_scale(&map, &find, 100.0, 100.0).map(|(_, s)| s), Some(MIN_FRAME_SCALE));
 }
 
+/// A frame's camera keeps its scale past the map view's coarsest zoom (#3362), up to the coarsest
+/// a frame takes; the view itself stops there.
+#[test]
+fn frame_camera_keeps_a_scale_past_the_views_coarsest_zoom() {
+    use crate::camera::MAX_RES;
+    let map = Map::new("Map");
+    for (lat, scale) in [(0.0, 1e9), (0.0, MAX_FRAME_SCALE), (60.0, 3.5e8)] {
+        let cam = frame_camera(&map, Coord::new(0.0, lat), scale, 0.0, 0.0);
+        let ground = map.ground_res_at(&cam) / PAPER_M_PER_PT;
+        assert!(cam.res > MAX_RES, "{lat}° at 1:{scale}: {}", cam.res);
+        assert!((ground / scale - 1.0).abs() < 1e-9, "{lat}° at 1:{scale}: drawn at 1:{ground}");
+    }
+    for bad in [f64::NAN, f64::INFINITY] {
+        let res = frame_camera(&map, Coord::new(0.0, 0.0), bad, 0.0, 0.0).res;
+        assert!(res.is_finite() && res <= MAX_RES, "{bad}: {res}");
+    }
+    let mut view = map.camera;
+    view.res = 1e9;
+    view.clamp();
+    assert_eq!(view.res, MAX_RES);
+}
+
 #[test]
 fn automatic_scale_bars_count_in_what_the_plan_shows() {
     assert_eq!(ScaleUnits::Auto.resolve(5_000.0), (1000.0, "km"));
@@ -1306,6 +1351,7 @@ fn mgrs_labels_need_a_wgs84_utm_zone() {
                 extent_of: None,
                 extent_color: INDICATOR_COLOR,
                 extent_width: INDICATOR_WIDTH,
+                more_extents: Vec::new(),
                 border_color: FRAME_BORDER_COLOR,
                 border_width: FRAME_BORDER_WIDTH,
                 bearing: 0.0,
@@ -2100,6 +2146,7 @@ fn a_profile_keeps_to_its_frames_side() {
             extent_of: None,
             extent_color: INDICATOR_COLOR,
             extent_width: INDICATOR_WIDTH,
+            more_extents: Vec::new(),
             border_color: FRAME_BORDER_COLOR,
             border_width: FRAME_BORDER_WIDTH,
             bearing: 0.0,

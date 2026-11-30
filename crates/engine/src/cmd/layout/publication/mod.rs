@@ -1071,15 +1071,8 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     let (inner_w, inner_h) = inner_frame((fw, fh), (room_side, room_end));
     let (center, scale) = fit_frame(s.map(), &extent, rectangle.as_ref(), whole_globe, (inner_w, inner_h))
         .ok_or("the extent can't be drawn on the map's projection")?;
-    if whole_globe && center != s.map().center_lonlat() {
-        warnings.push(format!(
-            "the globe is centred at {:.1}° rather than the view's {:.1}° of latitude: nearer the pole, the frame can't draw it small enough to fit",
-            center.y,
-            s.map().center_lonlat().y
-        ));
-    }
     // A name given past the limit is refused, as layout.new refuses it, not cut (#2639).
-    let given = crate::cmd::within("name", "a layout's name", ps(p, "name").unwrap_or("Publication").trim(), crate::cmd::MAX_NAME)?;
+    let given = crate::cmd::within("name", "a layout's name", ps(p, "name").unwrap_or(PUBLICATION_NAME).trim(), crate::cmd::MAX_NAME)?;
     let (name, name_cut) = unique_name(s, "New Publication Layout", "the name given", &given);
     let mut l = Layout::new(name.clone(), w, h);
     (l.decimal_comma, l.paper) = (comma, page_colour);
@@ -1103,6 +1096,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            more_extents: Vec::new(),
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             // A map that runs to the page's edges has no border.
             border_width: if edge { 0.0 } else { rustgis_map::layout::FRAME_BORDER_WIDTH },
@@ -1169,21 +1163,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
             m.graticule = src.graticule;
             m.body = src.body.clone();
             m.set_projection(rustgis_map::Projection::Globe);
-            // Sized on the equator and centred as near the area as the camera draws a globe that
-            // small, as the whole globe's frame is (#2337): at the area's own latitude near a pole
-            // the camera stops at its coarsest resolution, and the disc came out larger than its
-            // circle, clipped. Further from the pole, the area is still on the disc and outlined.
             let globe = globe_scale(&m, Coord::new(center.x, 0.0), side * 0.92);
-            let (at, whole) = globe_locator_center(&m, center, globe, side);
-            if at != center {
-                warnings.push(format!(
-                    "the globe locator is centred at {:.1}° rather than the map frame's {:.1}° of latitude: nearer the pole, it can't draw the globe small enough to fit",
-                    at.y, center.y
-                ));
-            }
-            if !whole {
-                warnings.push("the globe locator is too small to show the whole globe: its circle clips it".into());
-            }
             // Each polygon simplified to a tenth of a millimetre on the disc (its scale in metres),
             // so the project keeps a sketch of the layers for it, not a second full copy of them.
             let tolerance_m = globe * 1e-4;
@@ -1274,13 +1254,12 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                 }
                 None => s.project.maps.push(m),
             }
-            Some((name, globe, FrameShape::Circle, at))
+            Some((name, globe, FrameShape::Circle, center))
         }
     };
     // The inset first: it outlines the area, and the globe after it outlines the inset.
-    let inset_locator = locators
-        .contains(&Locator::Inset)
-        .then(|| (s.map().name.clone(), round_scale(scale * fw / side * 4.0), FrameShape::Rectangle, center));
+    // The inset's centre and scale here are the frame's: its own are worked out as it is added.
+    let inset_locator = locators.contains(&Locator::Inset).then(|| (s.map().name.clone(), scale, FrameShape::Rectangle, center));
     let locator_maps: Vec<_> = [(Locator::Inset, inset_locator), (Locator::Globe, globe_locator)]
         .into_iter()
         .filter_map(|(kind, frame)| frame.map(|frame| (kind, frame)))
@@ -1366,19 +1345,20 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     let card = style == Style::Modular && column.is_some();
     let (card_r, card_pad) = (3.0 * k, 2.5 * k);
     let bar_gap = if ch > 0.0 { 2.0 } else { 0.0 };
-    // Over the map the box is never placed taller than 60% of the frame, so the title's lines
-    // count only up to that, less the rows of the legend beside them (a colorbar's own height, as
-    // before, at the least): the map isn't moved, veiled or scaled for room the box can't have, and
-    // each candidate's rows keep their height (the fit test and the placement below). The lines past
-    // it are said as cut off.
+    // Over the map the box starts held to `LEGEND_MAX_FRAME` (60%) of the frame's height (one that
+    // fits whole in the room the map leaves free may take more, below), except where a colorbar's
+    // floor (`COLORBAR_MM`, 15 mm) needs more beside tall rows: the title's lines
+    // count only up to that, less the rows of the legend beside them: the map isn't moved, veiled
+    // or scaled for room the box can't have, and each candidate's rows keep their height (the fit
+    // test and the placement below). What is past it, the floor's excess too, is said as cut off.
     let over_map = column.is_none();
-    let cap = |rows_h: f64| (fh * 0.6 - 2.0 * pad - rows_h - bar_gap).max(COLORBAR_MM);
+    let cap = |rows_h: f64| (fh * LEGEND_MAX_FRAME - 2.0 * pad - rows_h - bar_gap).max(COLORBAR_MM);
     let bar_reserve = |rows_h: f64| if over_map { bar_measured.min(cap(rows_h)) } else { bar_measured };
     let bar_part = if bar.is_some() { bar_reserve(ch) + bar_gap } else { 0.0 };
     let (content_w, content_h) = (if bar.is_some() { cw.max(bar_w) } else { cw }, ch + bar_part);
     let legend_in_column = column.is_some();
     if content_h > 0.0 && !legend_in_column {
-        surrounds.push((Surround::Legend, (content_w + 2.0 * pad).min(fw * 0.45), (content_h + 2.0 * pad).min(fh * 0.6)));
+        surrounds.push((Surround::Legend, (content_w + 2.0 * pad).min(fw * 0.45), (content_h + 2.0 * pad).min(fh * LEGEND_MAX_FRAME)));
     }
     // Its width is set once the frame's centre and scale are settled, below; nothing reads it before.
     // A globe seen whole has none: its scale holds at its centre only, falling to nothing at its
@@ -1700,7 +1680,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                 (cw, ch) = chosen[0];
                 let (w, h) = whole(chosen[0]);
                 if let Some(entry) = surrounds.iter_mut().find(|x| x.0 == Surround::Legend) {
-                    (entry.1, entry.2) = (w.min(fw * 0.45), h.min(fh * 0.6));
+                    (entry.1, entry.2) = (w.min(fw * 0.45), h.min(fh * LEGEND_MAX_FRAME));
                 }
             }
         }
@@ -1839,6 +1819,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
         // One column too, when the rectangle holds what the box a legend starts with cuts.
         if let Some(i) = fits.filter(|i| *i > 0 || whole(sizes[0]).0 > at_most_one.0 + 1e-6 || whole(sizes[0]).1 > at_most_one.1 + 1e-6) {
             let (w, h) = whole(sizes[i]);
+            // Whole, however tall: the free rectangle holds it, over no drawn data (#1379).
             let more = arranged((w.min(wide), h));
             let new = (shown(&more.1, (w, h)), more.1.3.1);
             if more.1.0.is_some() && new.0 >= score.0 - 1e-6 {
@@ -1850,7 +1831,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                 break;
             }
             let (w, h) = whole(*size);
-            let more = arranged((w.min(wide), h.min(fh * 0.6)));
+            let more = arranged((w.min(wide), h.min(fh * LEGEND_MAX_FRAME)));
             let new = (shown(&more.1, (w, h)), more.1.3.1);
             if more.1.0.is_some() && more_columns_win(new, score) {
                 (legend_cols, best, score) = (i + 1, more, new);
@@ -1963,19 +1944,26 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                 Locator::Inset => "Locator Inset",
                 Locator::Globe => "Locator Globe",
             };
+            // The inset follows the map frame as placed: the legend's room may have moved or
+            // zoomed it out (#3362).
+            let (locator_center, locator_scale) = match kind {
+                Locator::Inset => (center, inset_scale(s.map(), center, scale, (fw, fh), side)),
+                Locator::Globe => (*locator_center, *locator_scale),
+            };
             target = l.add(
                 name,
                 (r.0 + slot as f64 * (side + locator_gap), r.1, side, r.3),
                 ElementKind::MapFrame {
                     map: map.clone(),
-                    center: *locator_center,
-                    scale: *locator_scale,
+                    center: locator_center,
+                    scale: locator_scale,
                     shape: shape.clone(),
                     grid: None,
                     sections: Vec::new(),
                     extent_of: Some(target),
                     extent_color: rustgis_map::layout::INDICATOR_COLOR,
                     extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+                    more_extents: Vec::new(),
                     border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
                     border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
                     bearing: 0.0,
@@ -2287,11 +2275,10 @@ fn fit_frame(
     }
     // The globe seen whole fills the frame, centred where the view looks (#2337): fitting the
     // whole Earth's flat footprint instead drew it a fraction of the frame, around 0°, 0°.
-    // Its size at a scale is the same at any latitude, so it is worked out on the equator,
-    // where the probe stays within the camera's resolutions.
+    // Its size at a scale is the same at any latitude, so it is worked out on the equator.
     let view = map.center_lonlat();
     let scale = round_scale(globe_scale(map, Coord::new(view.x, 0.0), w.min(h) * WHOLE_GLOBE_FILL));
-    Some((drawable_globe_center(map, view, scale), scale))
+    Some((view, scale))
 }
 
 /// Reads `map`'s streamed layers as a frame `size` (mm) at 1:`scale` around `center` draws them,
@@ -2422,53 +2409,16 @@ pub(in crate::cmd::layout) fn shows_whole_globe(map: &rustgis_map::Map, p: &Valu
 /// less than all of it, for the atmosphere's glow at its rim.
 pub(in crate::cmd::layout) const WHOLE_GLOBE_FILL: f64 = 0.94;
 
-/// Where a frame of `map` at 1:`scale` centres the globe seen whole: at `view`, or as near it on
-/// its meridian as the frame's camera can draw the globe that small. Towards a pole the camera's
-/// resolution for a scale grows as one over the cosine of the latitude, and past its coarsest
-/// ([`rustgis_map::camera::MAX_RES`]) the globe would be drawn larger than the frame (#2337).
-pub(in crate::cmd::layout) fn drawable_globe_center(map: &Map, view: Coord, scale: f64) -> Coord {
-    let fits =
-        |lat: f64| rustgis_map::layout::frame_camera(map, Coord::new(view.x, lat), scale, 0.0, 0.0).res < rustgis_map::camera::MAX_RES;
-    if fits(view.y) {
-        return view;
-    }
-    // The latitude in between that the camera still draws at the scale, found by halving.
-    let (mut fit, mut over) = (0.0f64, view.y.abs());
-    for _ in 0..40 {
-        let mid = (fit + over) / 2.0;
-        if fits(mid.copysign(view.y)) { fit = mid } else { over = mid }
-    }
-    Coord::new(view.x, fit.copysign(view.y))
-}
-
-/// Centres the globe locator as close to the area as its circle can hold the rendered disc.
-/// If even the equator does not fit, or the area would be behind the rim, keep the locator
-/// centred on the area and let its circle clip the globe (#2394).
-pub(crate) fn globe_locator_center(map: &Map, area: Coord, scale: f64, side_mm: f64) -> (Coord, bool) {
-    let side = side_mm * rustgis_map::layout::PT_PER_MM;
-    let globe = |at| {
-        let camera = rustgis_map::layout::frame_camera(map, at, scale, 0.0, 0.0);
-        rustgis_map::globe::Globe::new(&camera, side, side)
-    };
-    let fits = |at| 2.0 * globe(at).disc_radius() <= side;
-    if fits(area) {
-        return (area, true);
-    }
-    let equator = Coord::new(area.x, 0.0);
-    if !fits(equator) {
-        return (area, false);
-    }
-    // At a fixed scale the disc only grows towards the pole, even after resolution is clamped.
-    let (mut inside, mut outside) = (equator, area);
-    for _ in 0..40 {
-        let mid = Coord::new(area.x, (inside.y + outside.y) / 2.0);
-        if fits(mid) {
-            inside = mid;
-        } else {
-            outside = mid;
-        }
-    }
-    if globe(inside).forward(area).is_some() { (inside, true) } else { (area, false) }
+/// The scale of a square inset locator `side` mm across, of a frame `(w, h)` mm at 1:`scale`
+/// around `center`: four times the frame's width, but no farther out than the map view zooms, past
+/// which a flat world is a small picture in an empty box (#3362); far enough out to hold all the
+/// frame shows, up to [`rustgis_map::layout::MAX_FRAME_SCALE`], which only a locator a long note
+/// has squeezed under about a centimetre reaches (the publication says the column has little room).
+fn inset_scale(map: &Map, center: Coord, scale: f64, (w, h): (f64, f64), side: f64) -> f64 {
+    let wide = round_scale(scale * w / side * 4.0);
+    let res = rustgis_map::layout::frame_camera(map, center, wide, 0.0, 0.0).res;
+    let holds = scale * w.max(h) / side;
+    wide.min(wide * rustgis_map::camera::MAX_RES / res).max(holds).min(rustgis_map::layout::MAX_FRAME_SCALE)
 }
 
 /// Parses the publication's locator choice, a name or a list of "inset" and "globe", with its

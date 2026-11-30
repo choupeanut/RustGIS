@@ -113,7 +113,7 @@ pub fn defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "read_features",
-            description: "Read a vector layer's or a standalone table's attribute rows, optionally only those matching a where clause (SQL-like: pop_max > 1000000 AND continent = 'Asia'). Give layer or table. Returns the number matching and up to `limit` rows, each with its row number (_row; a layer's for select.rows) and a layer's location (_lon, _lat).",
+            description: "Read a vector layer's or a standalone table's attribute rows, optionally only those matching a where clause (SQL-like: pop_max > 1000000 AND continent = 'Asia'). Give layer or table. Returns the number matching and up to `limit` rows, each with its row number (_row: what select.rows and the edit commands take), its feature id (_id: what labels.move takes) and a layer's location (_lon, _lat); a field named like one of these is given as field:<name> (field:field:<name> where that is a field's name too).",
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -1065,11 +1065,7 @@ fn loss_forms(losses: &[Value]) -> Vec<(Value, bool)> {
 
 /// The first `max` bytes of `text`, cut at a character boundary.
 fn clip_bytes(text: &str, max: usize) -> String {
-    let mut end = max.min(text.len());
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_string()
+    text.get(..text.floor_char_boundary(max)).unwrap_or_default().to_string()
 }
 
 /// A failed command's error, cleaned of login values, with what the command said before failing
@@ -1273,7 +1269,7 @@ fn row_source<'a>(s: &'a Session, a: &Value) -> Result<RowSource<'a>, String> {
 
 /// `read_features`: the rows of a layer or standalone table ([`row_source`]) that match `where` and
 /// `selected`, ordered by `order_by`, as `{layer | table, total, matched, rows}`. Only the first
-/// `limit` rows are returned, each with its `_row`, the chosen `fields` and a layer feature's
+/// `limit` rows are returned, each with its `_row` and `_id`, the chosen `fields` and a layer feature's
 /// `_lon`/`_lat`.
 fn read_features(s: &Session, a: &Value) -> Result<Value, String> {
     let src = row_source(s, a)?;
@@ -1341,6 +1337,8 @@ fn read_features(s: &Session, a: &Value) -> Result<Value, String> {
             let f = ds.features.get(r)?;
             let mut o = serde_json::Map::new();
             o.insert("_row".into(), json!(r));
+            // Its id, which labels.move takes (#3391); a row moves with a sort or an edit.
+            o.insert("_id".into(), json!(ds.features.row(r).map(|f| f.id())));
             // Where it is (its extent's centre, in longitude/latitude), for zooming or going to it.
             // Left out where it isn't a place (`point` gives only finite ones).
             if let Some(c) = f.geometry.as_ref().and_then(|g| lonlat.point(g.extent().center())) {
@@ -1357,7 +1355,16 @@ fn read_features(s: &Session, a: &Value) -> Result<Value, String> {
                     rustgis_engine::data::Value::Text(t) => json!(clip(t, 200)),
                     d @ (rustgis_engine::data::Value::Date(_) | rustgis_engine::data::Value::DateTime(_)) => json!(d.to_string()),
                 };
-                o.insert(field.name.clone(), v);
+                // A field named like one of the keys above doesn't replace it (#3391), nor takes the
+                // key of a field literally named field:<name>.
+                let mut key = field.name.clone();
+                if ["_row", "_id", "_lon", "_lat"].contains(&key.as_str()) {
+                    key = format!("field:{key}");
+                    while ds.fields.iter().any(|f| f.name == key) {
+                        key = format!("field:{key}");
+                    }
+                }
+                o.insert(key, v);
             }
             Some(Value::Object(o))
         })
@@ -1524,6 +1531,14 @@ mod tests {
     }
     use super::*;
     use rustgis_engine::render::rustgis_tiles::logins;
+
+    /// A clip keeps whole characters: one straddling the limit is dropped, not cut.
+    #[test]
+    fn clip_bytes_drops_a_character_straddling_the_limit() {
+        assert_eq!(clip_bytes("aé", 2), "a");
+        assert_eq!(clip_bytes("aé", 3), "aé");
+        assert_eq!(clip_bytes("abc", 10), "abc");
+    }
 
     #[test]
     fn results_carry_plain_addresses_not_login_wrappers() {

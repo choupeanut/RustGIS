@@ -762,6 +762,24 @@ fn geoprocessing_and_reading_data() {
         run_tool_call(&mut s, &t("read_features", json!({"layer": "Cities", "order_by": "seen DESC", "limit": 1}))).unwrap_or_default();
     let v: Value = serde_json::from_str(&latest).unwrap_or(Value::Null);
     assert_eq!(v["rows"][0]["_row"], json!(1), "{latest}");
+    // Its id too, which labels.move takes (#3391).
+    let fid = s.map().layer_by_name("Cities").unwrap().dataset.features[1].id;
+    assert_eq!(v["rows"][0]["_id"], json!(fid), "{latest}");
+    // A field named like one of those keys doesn't replace it: it is given as field:<name>.
+    for f in ["_id", "_row"] {
+        s.run("edit.addField", &json!({"layer": "Cities", "name": f, "type": "integer"})).unwrap();
+        s.run("edit.setValue", &json!({"layer": "Cities", "row": 1, "field": f, "value": 999})).unwrap();
+    }
+    let named =
+        run_tool_call(&mut s, &t("read_features", json!({"layer": "Cities", "order_by": "seen DESC", "limit": 1}))).unwrap_or_default();
+    let v: Value = serde_json::from_str(&named).unwrap_or(Value::Null);
+    assert_eq!((&v["rows"][0]["_row"], &v["rows"][0]["_id"]), (&json!(1), &json!(fid)), "{named}");
+    assert_eq!((&v["rows"][0]["field:_id"], &v["rows"][0]["field:_row"]), (&json!(999), &json!(999)), "{named}");
+    // Nor does one take the key of a field literally named field:<name>: each value is kept.
+    s.run("layer.addDataText", &json!({"fileName": "clash.csv", "text": "_id,field:_id\na,b\n"})).unwrap();
+    let both = run_tool_call(&mut s, &t("read_features", json!({"table": "clash"}))).unwrap_or_default();
+    let v: Value = serde_json::from_str(&both).unwrap_or(Value::Null);
+    assert_eq!((&v["rows"][0]["field:_id"], &v["rows"][0]["field:field:_id"]), (&json!("b"), &json!("a")), "{both}");
     assert!(run_tool_call(&mut s, &t("read_features", json!({"layer": "Cities", "fields": ["nope"]}))).is_err());
     assert!(run_tool_call(&mut s, &t("read_features", json!({"layer": "Cities", "fields": [1, null]}))).is_err());
     let cmds = run_tool_call(&mut s, &t("search_commands", json!({"query": "basemap"}))).unwrap_or_default();
@@ -5624,6 +5642,23 @@ fn ollama_cloud_sends_chat_and_model_requests_to_ollama_com_with_a_bearer_key() 
     let listed =
         ok(json!({"object": "list", "data": [{"id": "gpt-oss:120b", "object": "model"}, {"id": "gemma4:31b", "object": "model"}]}));
     assert_eq!(parse_models(Api::OpenAi, &listed.unwrap()), Ok(vec!["gemma4:31b".to_string(), "gpt-oss:120b".to_string()]));
+}
+
+#[test]
+fn the_web_app_offers_only_providers_a_web_page_can_reach() {
+    // ollama.com refuses the browser's CORS preflight, and a ChatGPT sign-in needs the desktop.
+    let offered: Vec<&str> = PRESETS.iter().filter(|p| works_in_browser(p)).map(|p| p.id).collect();
+    assert!(!offered.contains(&"ollama-cloud") && !offered.contains(&"chatgpt"), "{offered:?}");
+    assert!(["anthropic", "openai", "gemini", "openrouter", "ollama", "custom", "mistral"].iter().all(|id| offered.contains(id)));
+}
+
+#[test]
+fn a_saved_choice_the_web_app_cannot_use_is_not_restored_there() {
+    // Saved before the web app stopped listing it: the web app falls back instead.
+    assert!(!usable_choice("ollama-cloud", true) && !usable_choice("chatgpt", true));
+    assert!(usable_choice("ollama-cloud", false) && usable_choice("chatgpt", false));
+    assert!(usable_choice("mistral", true) && usable_choice("ollama", true));
+    assert!(!usable_choice("retired", false) && !usable_choice("retired", true));
 }
 
 #[test]

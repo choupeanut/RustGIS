@@ -119,8 +119,8 @@ diagram cut to a circle or to polygons), `terrain-block-polygon` (one cut to pol
 `layer-raster-mask` (a layer masked by a raster's values, stored as `raster_mask` or set by a saved
 `layer.mask` step whose `"mask"` is an object),
 `unique-keep-order` (Unique Values classes kept in the order they are listed in, stored as
-`keep_order` on a layer or in a saved style, or added by a saved `style.add` step whose style
-has it),
+`keep_order` on a layer or in a saved style, or brought by a saved `style.add`, `style.import`,
+`layer.addLayerFile`, `map.import` or `project.openText` step whose inline text has it),
 `shaded-relief-effects` (cast shadows, sky visibility, fill light or rock colour),
 `shaded-relief-light` (a Shaded Relief's ambient or balanced light),
 `shaded-relief-shadow-softness` (a softness stored for a Shaded Relief's cast shadows, or set by a saved step;
@@ -131,6 +131,10 @@ has it),
 0, or set by a saved step's `"terrain"` on a Shaded Relief, where 0 and `null` light as before),
 `shaded-relief-flats` (a Shaded Relief's detail on flat ground, stored at any amount, or set by a
 saved step, where `false`, `null` and an amount of 0 are none),
+`shaded-relief-generalize` (a Shaded Relief generalised, its lights read from its heights smoothed
+over `generalize` metres, left out at 0, or set by a saved step's `"generalize"` on a Shaded
+Relief, where 0 and `null` are none, or held by a style, layer, map or project a saved step gives
+inline),
 `blank-paper` (a blank basemap's paper colour) and
 `normalized-legend-urls` for normalized legend addresses. Project
 requirements include offline map snapshots. `table-export-order` protects saved task commands,
@@ -295,6 +299,14 @@ object without a width or with one above 0 require it too (only a chart takes th
 a width of 0 need nothing. A saved `layout.import` whose `text` has such a chart requires it as
 well.
 
+Projects with a layout table whose columns are chosen (`fields` on a table element), whose text
+isn't 8 points (`text_size`) or whose header is off (`header`) require `layout-table-look`, so an
+older reader refuses them instead of drawing the whole table and saving it again without (#3409).
+In a hand-edited file, a text size outside 4 to 100 points is brought into that range on read, said
+as a value out of range. Saved `layout.addElement` commands for a table with any of them, and
+`layout.update` commands that give `fields` or `header`, require it too; `null` needs nothing. A
+saved `layout.import` whose `text` has such a table requires it as well.
+
 Projects with a map frame whose border isn't the default dark grey 0.8 pt line (`border_color`,
 `border_width` on a map frame, a width of 0 drawing none) require `layout-frame-border`, so an
 older reader refuses them instead of drawing the default border and saving the frame again
@@ -355,6 +367,15 @@ commands with that value require it too; `"rows"` and `null` need nothing. A sav
 or `report.existingTemplate` carrying such a legend requires it as well, and a layout file
 (`.rgislayout`) with one lists it in its header.
 
+Projects with a map frame that outlines more than one other frame (`more_extents` on a map frame
+element) require `layout-extent-indicators`, so an older reader refuses them instead of drawing
+the first outline and saving the frame again without the others (#3394). Saved
+`layout.addElement` commands that add an extent indicator require it too, since an older reader
+replaces the frame's indicator instead of adding one, as do saved `layout.update` commands whose
+`extentIndicator` gives `of` or `"remove": true`; its colour, its width and `false` need nothing. A saved
+`layout.import` or `report.existingTemplate` carrying such a frame requires it as well, and a
+layout file (`.rgislayout`) with one lists it in its header.
+
 Projects with a legend that shows feature counts (`show_counts` on a legend element) require
 `layout-legend-counts`, so an older reader refuses them instead of drawing no numbers and saving
 the legend again without the setting (#3237). Saved `layout.addElement` and `layout.update`
@@ -368,6 +389,16 @@ draws them and saving the legend again without its order (#3279). Saved `layout.
 `layout.update` commands whose `layerOrder` names a layer require it too; `null` and an empty
 list need nothing. A saved `layout.import` or `report.existingTemplate` carrying such a legend
 requires it as well, and a layout file (`.rgislayout`) with one lists it in its header.
+
+Projects with a layout picture that remembers the file it was read from (`source` on a picture
+element) require `layout-picture-source`, so an older reader refuses them instead of drawing the
+word Picture for a picture with no image and saving it again without its file. A saved
+`layout.update` that gives a picture an `image` or a `path` requires it too, since an older reader
+ignores both; `layout.addElement` with a `path` needs nothing (an older reader adds the same
+picture), and `null` needs nothing. A saved `layout.import` or `report.existingTemplate` whose
+`text` has such a picture requires it as well, and a layout file (`.rgislayout`) with one lists it
+in its header. A source that is blank, an address, over 4096 bytes, without a file name, or holding
+control or direction characters isn't kept, so it needs nothing.
 
 Projects with a scale bar that has subdivisions, divisions before zero, labels below, a unit
 label of its own or placed elsewhere, decimals or a fit other than the defaults

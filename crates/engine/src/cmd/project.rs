@@ -831,7 +831,11 @@ fn open_text(s: &mut Session, p: &Value) -> CmdResult {
     super::connections::clear_active();
     // What it names is held within this as it is read, before anything it names is read.
     let reach = s.file_reach(p);
-    let proj = if package { Project::from_import_json_within(text, None, reach) } else { Project::from_json_within(text, reach) };
+    let proj = if package || !s.policy_user() {
+        Project::from_import_json_within(text, None, reach)
+    } else {
+        Project::from_json_within(text, reach)
+    };
     let (proj, named) = match proj {
         Ok(proj) => proj,
         Err(error) => {
@@ -1079,8 +1083,10 @@ pub(crate) struct FirstLayerWatch {
 }
 
 /// The coordinate system a layer says it is in: a raster's, or the one a feature layer was read
-/// in. `None` for a layer whose file named none: a feature layer taken for longitude/latitude, a
-/// raster read as WGS 84 because its coordinates look like degrees, a scan not yet placed.
+/// in. `None` for a feature layer in longitude/latitude, whether its file named WGS 84 or nothing
+/// (a reader leaves `Dataset::crs` empty for it), a raster read as WGS 84 because its coordinates
+/// look like degrees, and a scan not yet placed. A raster that names WGS 84 or another system in
+/// degrees gives that.
 pub fn layer_system(l: &rustgis_map::Layer) -> Option<rustgis_data::raster::Crs> {
     match &l.raster {
         Some(r) => r.data.as_ref().filter(|d| d.georeferenced && !d.crs_assumed).map(|d| d.crs),

@@ -1269,6 +1269,7 @@
           "layout-chart-stack",
           "layout-chart-facing",
           "layout-chart-outline",
+          "layout-table-look",
           "field-generation",
           "field-package",
           "field-conflicts",
@@ -1286,7 +1287,9 @@
           "layout-legend-counts",
           "layout-legend-subtitle",
           "layout-legend-nested-sizes",
+          "layout-extent-indicators",
           "layout-legend-order",
+          "layout-picture-source",
           "layout-scale-bar-details",
           "label-guide",
           "label-weight",
@@ -1306,7 +1309,8 @@
           "shaded-relief-aerial",
           "shaded-relief-terrain-type",
           "shaded-relief-flats",
-          "layout-publication-crs"
+          "layout-publication-crs",
+          "shaded-relief-generalize"
         ],
         "type": "string"
       },
@@ -1404,6 +1408,7 @@
     "layout-chart-stack",
     "layout-chart-facing",
     "layout-chart-outline",
+    "layout-table-look",
     "field-generation",
     "field-package",
     "field-conflicts",
@@ -1421,7 +1426,9 @@
     "layout-legend-counts",
     "layout-legend-subtitle",
     "layout-legend-nested-sizes",
+    "layout-extent-indicators",
     "layout-legend-order",
+    "layout-picture-source",
     "layout-scale-bar-details",
     "label-guide",
     "label-weight",
@@ -1441,7 +1448,8 @@
     "shaded-relief-aerial",
     "shaded-relief-terrain-type",
     "shaded-relief-flats",
-    "layout-publication-crs"
+    "layout-publication-crs",
+    "shaded-relief-generalize"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2

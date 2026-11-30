@@ -27,6 +27,12 @@ pub enum ElementKind {
         extent_color: Rgba,
         #[serde(default = "indicator_width", skip_serializing_if = "is_indicator_width")]
         extent_width: f64,
+        /// The further frames it outlines (#3394), after `extent_of`'s: read and set the whole
+        /// list with [`ElementKind::extent_indicators`] and
+        /// [`ElementKind::set_extent_indicators`]. The first stays in the fields above, and this
+        /// is left out when empty, so a frame with one indicator keeps its bytes.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        more_extents: Vec<ExtentIndicator>,
         /// The outline drawn round the frame, along its shape: its colour and width (points), 0
         /// for none (#2557). Dark grey and 0.8 unless set, and left out then, so layouts saved
         /// before keep their bytes.
@@ -249,6 +255,11 @@ pub enum ElementKind {
     Picture {
         /// Base64 PNG or JPEG.
         image: String,
+        /// The file it was read from, as the command was given it, when [`picture_source_kept`]
+        /// keeps it: a picture whose image is missing names it, and can be read from it again.
+        /// Left out when none, so layouts saved before keep their bytes.
+        #[serde(default, deserialize_with = "de_picture_source", skip_serializing_if = "picture_source_unkept")]
+        source: Option<String>,
     },
     /// The attribute table of a layer in a frame's map.
     Table {
@@ -260,6 +271,19 @@ pub enum ElementKind {
         /// when none, so layouts saved before keep their bytes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         color: Option<Rgba>,
+        /// The fields shown as its columns, in this order, by their own names; none, the layer's
+        /// fields in its own order. A name the layer has no field of, spelled so, is drawn over a
+        /// dash in each row, and a field given that name later is shown there. This and the
+        /// options below are left out at their defaults, so layouts saved before keep their bytes.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        fields: Vec<String>,
+        /// The size of its text, in points, within [`LAYOUT_TEXT_SIZE`]: its rows and columns
+        /// follow in proportion.
+        #[serde(default = "table_text_pt", skip_serializing_if = "is_table_text_pt")]
+        text_size: f64,
+        /// The row of field names over its rows.
+        #[serde(default = "yes", skip_serializing_if = "is_true")]
+        header: bool,
     },
     /// A bar chart of a numeric field of a layer in a frame's map: one bar per feature, or one
     /// per value of a `group` field ([`ElementKind::chart_data`], #2487).
@@ -385,6 +409,16 @@ pub enum ElementKind {
 
 pub(super) fn rows() -> usize {
     12
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+/// The place in `ds` of the field a name typed for a table's column means: spelled exactly, else
+/// ignoring case. A column's stored name is the field's own and is drawn only from that field.
+pub fn table_field(ds: &rustgis_data::Dataset, name: &str) -> Option<usize> {
+    ds.fields.iter().position(|f| f.name == name).or_else(|| ds.field_index(name))
 }
 
 impl ElementKind {
@@ -570,13 +604,13 @@ impl ElementKind {
 
     /// Whether `key` given as null changes an element of this kind, giving it back its default:
     /// an ink's `color`, a chart's `title` (the title it is given), `barColor`, `max` (its bars'
-    /// own scale) and `barOutline` (none), a legend's or scale bar's `textSize` (#2581), and a
+    /// own scale) and `barOutline` (none), a legend's, scale bar's or table's `textSize` (#2581), and a
     /// scale bar's `unitLabel` (its unit's abbreviation), and a profile's `fill` (none), `min` and
     /// `max` (its samples' own).
     pub fn null_resets(&self, key: &str) -> bool {
         (self.takes_ink() && key == "color")
             || (matches!(self, ElementKind::Chart { .. }) && matches!(key, "title" | "barColor" | "max" | "barOutline"))
-            || (matches!(self, ElementKind::Legend { .. } | ElementKind::ScaleBar { .. }) && key == "textSize")
+            || (matches!(self, ElementKind::Legend { .. } | ElementKind::ScaleBar { .. } | ElementKind::Table { .. }) && key == "textSize")
             || (matches!(self, ElementKind::ScaleBar { .. }) && key == "unitLabel")
             || (self.is_profile() && matches!(key, "fill" | "min" | "max"))
     }
@@ -622,6 +656,31 @@ impl ElementKind {
             if !is_frame_border_color(border_color) || !is_frame_border_width(border_width))
     }
 
+    /// The frames a map frame outlines, in order; none for another kind.
+    pub fn extent_indicators(&self) -> Vec<ExtentIndicator> {
+        let ElementKind::MapFrame { extent_of, extent_color, extent_width, more_extents, .. } = self else { return Vec::new() };
+        let first = extent_of.map(|of| ExtentIndicator { of, color: *extent_color, width: *extent_width });
+        first.into_iter().chain(more_extents.iter().copied()).collect()
+    }
+
+    /// Sets the frames a map frame outlines. Emptied, the first one's look is kept for the next
+    /// one added.
+    pub fn set_extent_indicators(&mut self, indicators: Vec<ExtentIndicator>) {
+        let ElementKind::MapFrame { extent_of, extent_color, extent_width, more_extents, .. } = self else { return };
+        let mut rest = indicators.into_iter();
+        let first = rest.next();
+        *extent_of = first.map(|i| i.of);
+        if let Some(i) = first {
+            (*extent_color, *extent_width) = (i.color, i.width);
+        }
+        *more_extents = rest.collect();
+    }
+
+    /// Whether it is a map frame that outlines more than one other frame (#3394).
+    pub fn has_more_extents(&self) -> bool {
+        matches!(self, ElementKind::MapFrame { more_extents, .. } if !more_extents.is_empty())
+    }
+
     /// Whether it is a map frame with section lines (#2863).
     pub fn has_sections(&self) -> bool {
         matches!(self, ElementKind::MapFrame { sections, .. } if !sections.is_empty())
@@ -644,6 +703,13 @@ impl ElementKind {
             | ElementKind::Profile(Profile { frame, .. }) => Some(*frame),
             _ => None,
         }
+    }
+
+    /// Whether this is a table with its fields chosen, its text sized or its header left off
+    /// (#3409): an older reader would draw it without and save it again without.
+    pub fn table_uses_look(&self) -> bool {
+        matches!(self, ElementKind::Table { fields, text_size, header, .. }
+            if !fields.is_empty() || !is_table_text_pt(text_size) || !header)
     }
 
     /// Whether a chart uses what a chart had none of before (grouping, its statistic, its order,

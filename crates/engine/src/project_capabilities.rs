@@ -171,6 +171,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-chart-stack", command_uses_chart_stack),
     ("layout-chart-facing", command_uses_chart_facing),
     ("layout-chart-outline", command_uses_chart_outline),
+    ("layout-table-look", command_uses_table_look),
     ("blank-paper", command_uses_blank_paper),
     ("layout-frame-border", command_uses_frame_border),
     ("layout-section", command_uses_section),
@@ -181,7 +182,9 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-legend-counts", command_uses_legend_counts),
     ("layout-legend-subtitle", command_uses_legend_subtitle),
     ("layout-legend-nested-sizes", command_uses_legend_nested_sizes),
+    ("layout-extent-indicators", command_uses_extent_indicators),
     ("layout-legend-order", command_uses_legend_order),
+    ("layout-picture-source", command_uses_picture_source),
     ("layout-scale-bar-details", command_uses_scale_bar_details),
     ("dggs-system", command_uses_dggs_system),
     ("label-weight", command_weighs_labels),
@@ -197,6 +200,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("shaded-relief-shadow-softness", command_sets_shadow_softness),
     ("shaded-relief-aerial", command_sets_aerial),
     ("shaded-relief-terrain-type", command_sets_terrain_type),
+    ("shaded-relief-generalize", command_sets_generalize),
     ("shaded-relief-flats", command_sets_flats),
     ("layout-publication-crs", command_gives_publication_crs),
 ];
@@ -296,6 +300,60 @@ fn command_sets_terrain_type(id: &str, params: &Value) -> bool {
     }
 }
 
+/// A saved `raster.symbology` that generalises a Shaded Relief (#3145), or a step that adds one
+/// from inline text: an older reader runs it without the key, saying nothing, so every landform
+/// would be lit. Read as the command reads it
+/// (its type, and a numeric string is its number): `null` and 0 ask for none, which an older
+/// reader draws, a size it refuses is never saved, and another renderer reads none.
+fn command_sets_generalize(id: &str, params: &Value) -> bool {
+    match id {
+        "raster.symbology" => {
+            crate::cmd::raster::symbology_is_relief(params)
+                && crate::cmd::f(params, "generalize")
+                    .is_some_and(|v| crate::cmd::raster::relief_generalize(Some(v)).is_ok_and(|g| g > 0.0))
+        }
+        // A style, layer, map or project given inline (`text` or `data`) that holds one (#3425
+        // review); one read from a `"path"` is a file, whose header requires what it uses.
+        "style.add" | "style.import" | "layer.addLayerFile" | "map.import" => {
+            crate::cmd::items::inline_text(params).ok().flatten().is_some_and(|t| text_generalizes(&t))
+        }
+        // It opens its `text` only, whatever else the step holds.
+        "project.openText" => params.get("text").and_then(Value::as_str).is_some_and(text_generalizes),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_generalize)),
+        _ => false,
+    }
+}
+
+/// Whether saved JSON text holds a generalised Shaded Relief. Read only when the text names
+/// `generalize`, or could hide it: escapes, base64 `data` of a step, a notebook. A project is read
+/// as one and requires what it would saved, its steps' and notebooks' included (#3434 review).
+fn text_generalizes(text: &str) -> bool {
+    let hidden = ["generalize", "\\", "\"data\"", "\"notebooks\""].iter().any(|k| text.contains(k));
+    let Some(v) = hidden.then(|| serde_json::from_str::<Value>(text).ok()).flatten() else { return false };
+    if v.get("maps").is_some()
+        && let Ok(project) = Project::from_json(text)
+    {
+        return project.required_capabilities().contains(&"shaded-relief-generalize");
+    }
+    holds_generalize(&v)
+}
+
+/// Whether saved JSON holds a Shaded Relief generalised (#3145), wherever it is, in JSON text a
+/// string carries too; a saved step in it is read as the command reads it.
+fn holds_generalize(v: &Value) -> bool {
+    match v {
+        Value::Object(o) => {
+            let step = ["command", "tool", "id"].iter().find_map(|k| o.get(*k).and_then(Value::as_str)).zip(o.get("params"));
+            o.get("ShadedRelief").and_then(|r| r.get("generalize")).and_then(Value::as_f64).is_some_and(|g| g != 0.0)
+                || step.is_some_and(|(id, params)| command_sets_generalize(id, params))
+                || o.values().any(holds_generalize)
+        }
+        Value::Array(a) => a.iter().any(holds_generalize),
+        Value::String(s) => s.contains("generalize") && text_generalizes(s),
+        _ => false,
+    }
+}
+
 /// A saved `layer.mask` that masks by a raster's values (#3147): an older reader refuses the
 /// object, so the step fails where it would mask.
 fn command_masks_by_raster(id: &str, params: &Value) -> bool {
@@ -306,21 +364,26 @@ fn command_masks_by_raster(id: &str, params: &Value) -> bool {
     }
 }
 
-/// A saved `style.add` whose style keeps its Unique Values classes in their order (#3319), from
-/// `text` or `data` (a style read from a `"path"` is a file, whose header requires what it uses):
-/// an older reader would add the style with the classes sorted. Read only when the text names
+/// A saved `style.add`, `style.import`, `layer.addLayerFile`, `map.import` or `project.openText`
+/// whose inline style, layer, map or project (`text` or `data`) keeps Unique Values classes in
+/// their order (#3319): an older reader would take the renderer with the classes sorted. One read
+/// from a `"path"` is a file, whose header requires what it uses. Read only when the text names
 /// `keep_order` (or escapes, which could hide it).
 fn command_adds_kept_class_order(id: &str, params: &Value) -> bool {
     match id {
-        "style.add" => crate::cmd::items::inline_text(params)
-            .ok()
-            .flatten()
-            .filter(|t| t.contains("keep_order") || t.contains('\\'))
-            .and_then(|t| serde_json::from_str::<Vec<crate::project::StyleItem>>(&t).ok())
-            .is_some_and(|items| items.iter().any(|i| keeps_class_order(&i.renderer))),
+        "style.add" | "style.import" | "layer.addLayerFile" | "map.import" => {
+            crate::cmd::items::inline_text(params).ok().flatten().is_some_and(|t| text_keeps_class_order(&t))
+        }
+        // It opens its `text` only, whatever else the step holds.
+        "project.openText" => params.get("text").and_then(Value::as_str).is_some_and(text_keeps_class_order),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_adds_kept_class_order)),
         _ => false,
     }
+}
+
+/// Whether saved JSON text holds a Unique Values renderer that keeps its class order.
+fn text_keeps_class_order(text: &str) -> bool {
+    (text.contains("keep_order") || text.contains('\\')) && serde_json::from_str::<Value>(text).is_ok_and(|v| holds_kept_class_order(&v))
 }
 
 /// A saved `labels.placement` that has a class remove duplicates, read as the command reads it
@@ -610,6 +673,27 @@ fn command_uses_legend_subtitle(id: &str, params: &Value) -> bool {
     }
 }
 
+/// A layout command that may give a frame more than one extent indicator, or names one of
+/// several (#3394): an older reader replaces the indicator on adding another, and ignores `of`
+/// and `remove`. A saved command can't tell what its frame outlines already, so every indicator
+/// added needs it.
+fn command_uses_extent_indicators(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" => params.get("kind").and_then(Value::as_str) == Some("extentIndicator"),
+        "layout.update" => params
+            .get("extentIndicator")
+            .is_some_and(|v| v.get("of").is_some_and(|of| !of.is_null()) || v.get("remove") == Some(&Value::Bool(true))),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(params, &["\"more_extents\""], extent_indicators_features),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_extent_indicators)),
+        _ => false,
+    }
+}
+
+/// Whether a layout element is a map frame that outlines more than one other frame.
+fn extent_indicators_features(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.has_more_extents()
+}
+
 /// A layout command that nests a legend's sizes (#3347): an older reader ignores `sizes`, and a
 /// legend saved with it, drawing rows. `"rows"` and `null` ask for what it draws.
 fn command_uses_legend_nested_sizes(id: &str, params: &Value) -> bool {
@@ -631,6 +715,31 @@ fn legend_nested_sizes_features(e: &rustgis_map::layout::Element) -> bool {
 /// Whether a layout element is a legend with a subtitle.
 fn legend_subtitle_features(e: &rustgis_map::layout::Element) -> bool {
     e.kind.legend_subtitle_features()
+}
+
+/// Whether a layout element is a picture that keeps the file it was read from: an older reader
+/// would draw it without its file, the word Picture where it has no image, and save it again
+/// without the file.
+fn pictures_with_files(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.picture_source().is_some()
+}
+
+/// A layout command that gives a picture an image or a path, or brings in one that keeps its file:
+/// a saved `layout.update` with `image` or `path` given and not null, which an older reader
+/// ignores, leaving the picture as it was (judged by presence alone,
+/// [`crate::cmd::layout::gives_picture`]: a value the command refuses changes nothing, so it only
+/// asks for the capability sooner, never misses it); a `layout.import` or `report.existingTemplate`
+/// whose layout has a picture with a file the kept rule keeps, so a junk one needs nothing; and a
+/// script with such a line. A `layout.addElement` with a `path` needs nothing: an older reader adds
+/// the same picture, only without remembering its file.
+fn command_uses_picture_source(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.update" => crate::cmd::layout::gives_picture(params),
+        // A layout file, read as `layout.import` reads it, which `report.existingTemplate` also does.
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(params, &["\"source\""], pictures_with_files),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_picture_source)),
+        _ => false,
+    }
 }
 
 /// A layout command that changes a map frame's border (#2557): an older reader warns that it
@@ -996,6 +1105,33 @@ fn command_uses_chart_outline(id: &str, params: &Value) -> bool {
     }
 }
 
+fn tables_with_a_look(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.table_uses_look()
+}
+
+/// A layout command that chooses a table's fields, sizes its text or leaves its header off
+/// (#3409). An empty list of fields, the default size and a header need nothing on a new table; a
+/// saved `layout.update` isn't told what it changes, so `fields` or `header` given require it
+/// there. A `textSize` there needs `layout-text-size`, as any `layout.update` one does: a reader
+/// with that but not this refuses it on a table.
+fn command_uses_table_look(id: &str, params: &Value) -> bool {
+    let given = |k: &str| params.get(k).is_some_and(|v| !v.is_null());
+    match id {
+        "layout.addElement" => {
+            params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case("table"))
+                && (params.get("fields").and_then(Value::as_array).is_some_and(|f| !f.is_empty())
+                    || params.get("textSize").is_some_and(|v| !v.is_null() && v.as_f64() != Some(rustgis_map::layout::TABLE_TEXT_PT))
+                    || params.get("header").and_then(crate::cmd::bool_value) == Some(false))
+        }
+        "layout.update" => given("fields") || given("header"),
+        "layout.import" | "report.existingTemplate" => {
+            imported_layout_uses(params, &["\"fields\"", "\"text_size\"", "\"header\""], tables_with_a_look)
+        }
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_table_look)),
+        _ => false,
+    }
+}
+
 /// Whether a command carries its layout inline with an element `uses`, as `layout.import` and
 /// `report.existingTemplate` do: an older reader reads it without the keys it doesn't know. One
 /// read from a `"path"` is a layout file, whose own header requires what it uses (#2277). Every
@@ -1139,11 +1275,27 @@ fn script_uses(script: &str, uses: impl Fn(&str, &Value) -> bool) -> bool {
         .any(|line| crate::script_line(line).is_some_and(|parsed| parsed.is_ok_and(|(id, params)| command_uses(&uses, &id, &params))))
 }
 
-/// `uses` on a saved command and, for a `model.run` given its graph inline, on each of the graph's
-/// tool nodes as on a saved model's steps (#2758): that graph is in no saved model, so nothing
-/// else reads it, and an older reader would run its nodes with the option dropped.
+/// `uses` on a saved command and, for a command given a model's graph inline (`model.run`,
+/// `model.new`, `model.save`), on each of the graph's tool nodes as on a saved model's steps
+/// (#2758), and for `model.new` given its `steps` inline, on each step: that graph or those steps
+/// are in no saved model, so nothing else reads them, and an older reader would replay them with
+/// the option dropped.
 fn command_uses(uses: &impl Fn(&str, &Value) -> bool, id: &str, params: &Value) -> bool {
-    uses(id, params) || (id == "model.run" && inline_graph_uses(params, uses))
+    uses(id, params)
+        || (matches!(id, "model.run" | "model.new" | "model.save") && inline_graph_uses(params, uses))
+        || (id == "model.new" && inline_steps_uses(params, uses))
+}
+
+/// A `model.new`'s inline `steps` read as it reads them: an array of `{tool, params}`, at most
+/// `MAX_NODES` (more is refused there, so needs nothing), each checked by the leaf check only, and
+/// one naming `script.run` skipped, as for a graph's node ([`inline_graph_uses`]).
+fn inline_steps_uses(params: &Value, uses: &impl Fn(&str, &Value) -> bool) -> bool {
+    params.get("steps").and_then(Value::as_array).filter(|steps| steps.len() <= crate::model::MAX_NODES).is_some_and(|steps| {
+        steps.iter().any(|step| {
+            let tool = step.get("tool").and_then(Value::as_str).unwrap_or("");
+            tool != "script.run" && uses(tool, step.get("params").unwrap_or(&Value::Null))
+        })
+    })
 }
 
 /// A graph read as the run reads it (`model::graph_from_json_counted`): an object with `nodes`, at
@@ -1217,6 +1369,15 @@ fn sets_flats(layer: &Layer) -> bool {
     layer.raster.as_ref().is_some_and(|r| matches!(&r.style.renderer, RasterRenderer::ShadedRelief { flats: Some(_), .. }))
 }
 
+/// Whether a layer generalises its Shaded Relief (#3145): an older reader would light every
+/// landform and save the layer again without the setting.
+fn sets_generalize(layer: &Layer) -> bool {
+    layer
+        .raster
+        .as_ref()
+        .is_some_and(|r| matches!(&r.style.renderer, RasterRenderer::ShadedRelief { generalize, .. } if *generalize != 0.0))
+}
+
 /// Whether a layer is a window of a Zarr variable following the time slider (#1720): an older
 /// reader would drop the window and read the whole map at each step.
 fn zarr_window(layer: &Layer) -> bool {
@@ -1257,6 +1418,24 @@ fn removes_duplicate_labels(layer: &Layer) -> bool {
 /// A Unique Values class order kept as listed (#3319).
 const UNIQUE_KEEP_ORDER: &str = "unique-keep-order";
 
+/// Whether saved JSON holds a Unique Values renderer that keeps its class order, wherever it is
+/// (a style's, a layer's, a map's or a project's), in JSON text a string carries too (a saved
+/// step's inline project). A saved step in it (a task's, a model's or the history's: its command
+/// and `params`) is read as the command reads it, so its base64 `data` counts too.
+fn holds_kept_class_order(v: &Value) -> bool {
+    match v {
+        Value::Object(o) => {
+            let step = ["command", "tool", "id"].iter().find_map(|k| o.get(*k).and_then(Value::as_str)).zip(o.get("params"));
+            o.get("Unique").and_then(|u| u.get("keep_order")).and_then(Value::as_bool).unwrap_or(false)
+                || step.is_some_and(|(id, params)| command_adds_kept_class_order(id, params))
+                || o.values().any(holds_kept_class_order)
+        }
+        Value::Array(a) => a.iter().any(holds_kept_class_order),
+        Value::String(s) => s.contains("keep_order") && text_keeps_class_order(s),
+        _ => false,
+    }
+}
+
 /// Whether Unique Values classes keep the order they are listed in (#3319): an older reader would
 /// list them sorted, and save them so.
 fn keeps_class_order(renderer: &rustgis_map::Renderer) -> bool {
@@ -1272,6 +1451,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (sets_aerial(layer), "shaded-relief-aerial"),
         (sets_terrain_type(layer), "shaded-relief-terrain-type"),
         (sets_flats(layer), "shaded-relief-flats"),
+        (sets_generalize(layer), "shaded-relief-generalize"),
         (layer.size_by.is_some(), super::SIZE_BY_CAPABILITY),
         (layer.has_picture_markers(), "picture-markers"),
         (layer.any_picture(svg_picture), "svg-markers"),
@@ -1311,8 +1491,8 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let (mut polygon, mut svg, mut raster_mask, mut class_order) = (false, false, false, false);
     let (mut offline_area_id, mut paper, mut native, mut guided, mut weighed, mut cleared, mut deduped) =
         (false, false, false, false, false, false, false);
-    let (mut crisp, mut bed, mut walls_top, mut soft, mut aerial, mut terrain_type, mut flats) =
-        (false, false, false, false, false, false, false);
+    let (mut crisp, mut bed, mut walls_top, mut soft, mut aerial, mut terrain_type, mut flats, mut generalize) =
+        (false, false, false, false, false, false, false, false);
     for map in maps {
         offline_area_id |= map.offline_area_id.is_some();
         // A blank basemap's paper colour (#2532), which an older reader would draw and save white.
@@ -1353,6 +1533,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         aerial |= map.layers.iter().any(sets_aerial);
         terrain_type |= map.layers.iter().any(sets_terrain_type);
         flats |= map.layers.iter().any(sets_flats);
+        generalize |= map.layers.iter().any(sets_generalize);
         sized |= map.layers.iter().any(|layer| layer.size_by.is_some());
         pictures |= map.layers.iter().any(Layer::has_picture_markers);
         svg |= map.layers.iter().any(|layer| layer.any_picture(svg_picture));
@@ -1380,6 +1561,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (aerial, "shaded-relief-aerial"),
         (terrain_type, "shaded-relief-terrain-type"),
         (flats, "shaded-relief-flats"),
+        (generalize, "shaded-relief-generalize"),
         (legends, "normalized-legend-urls"),
         (sized, super::SIZE_BY_CAPABILITY),
         (pictures, "picture-markers"),
@@ -1522,6 +1704,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(charts_stack), "layout-chart-stack"),
         (elements().any(charts_facing), "layout-chart-facing"),
         (elements().any(charts_outlined), "layout-chart-outline"),
+        (elements().any(tables_with_a_look), "layout-table-look"),
         (elements().any(|e| e.kind.has_custom_border()), "layout-frame-border"),
         (elements().any(|e| e.kind.has_sections()), "layout-section"),
         (elements().any(|e| e.kind.is_profile()), "layout-profile"),
@@ -1531,7 +1714,9 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(legend_counts_features), "layout-legend-counts"),
         (elements().any(legend_subtitle_features), "layout-legend-subtitle"),
         (elements().any(legend_nested_sizes_features), "layout-legend-nested-sizes"),
+        (elements().any(extent_indicators_features), "layout-extent-indicators"),
         (elements().any(legend_orders_layers), "layout-legend-order"),
+        (elements().any(pictures_with_files), "layout-picture-source"),
         (elements().any(bar_details), "layout-scale-bar-details"),
         (layouts.iter().any(|l| l.paper.is_some()), "layout-page-color"),
         (elements().any(text_statistics), "layout-text-statistics"),
@@ -1804,13 +1989,18 @@ mod tests {
     /// notebook cell and a recorded command: what a project saves as `requires` for each (`None`:
     /// no header).
     fn saved_requires_of_inline_graph(run: &Value) -> Vec<Option<Value>> {
-        let script = format!("# Run\nmodel.run {run}");
+        saved_requires_of_inline("model.run", run)
+    }
+
+    /// `command` with `run` as its parameters, saved as [`saved_requires_of_inline_graph`] saves it.
+    fn saved_requires_of_inline(command: &str, run: &Value) -> Vec<Option<Value>> {
+        let script = format!("# Run\n{command} {run}");
         let base = serde_json::to_value(Project::default()).unwrap();
         [
-            ("tasks", json!([{"name": "Task", "steps": [{"title": "Run", "command": "model.run", "params": run}]}])),
+            ("tasks", json!([{"name": "Task", "steps": [{"title": "Run", "command": command, "params": run}]}])),
             ("tasks", json!([{"name": "Script", "steps": [{"title": "Run", "command": "script.run", "params": {"script": script}}]}])),
             ("notebooks", json!([{"name": "Notebook", "cells": [{"kind": "code", "source": script}]}])),
-            ("gp_history", json!([{"tool": "Run", "params": {}, "command": ["model.run", run], "ok": true, "messages": [], "millis": 0}])),
+            ("gp_history", json!([{"tool": "Run", "params": {}, "command": [command, run], "ok": true, "messages": [], "millis": 0}])),
         ]
         .into_iter()
         .map(|(field, value)| {
@@ -1850,6 +2040,21 @@ mod tests {
             }
             for (index, saved) in saved_requires_of_inline_graph(&graph_of_one_tool(tool, needs_not.clone())).into_iter().enumerate() {
                 assert_eq!(saved, None, "{tool} {needs_not} in container {index}");
+            }
+        }
+    }
+
+    /// `model.new` and `model.save` take a graph inline too, and `model.new` its steps: each
+    /// requires what its tools do, in every container; the default option, nothing.
+    #[test]
+    fn an_inline_graph_or_steps_of_model_new_or_save_requires_what_its_tools_do() {
+        for (system, expected) in [("H3", Some(json!(["dggs-system"]))), ("A5", None)] {
+            let graph = graph_of_one_tool("a5Grid", json!({"system": system}));
+            let steps = json!({"steps": [{"tool": "a5Grid", "params": {"system": system}}]});
+            for (command, params) in [("model.new", &graph), ("model.save", &graph), ("model.new", &steps)] {
+                for (index, saved) in saved_requires_of_inline(command, params).into_iter().enumerate() {
+                    assert_eq!(saved, expected, "{command} {params} in container {index}");
+                }
             }
         }
     }
@@ -1896,6 +2101,7 @@ mod tests {
             (&["layout-chart-stack"], "layout.update", json!({"element": 1, "stack": "Kind"})),
             (&["layout-chart-facing"], "layout.update", json!({"element": 1, "mirror": true})),
             (&["layout-chart-outline"], "layout.update", json!({"element": 1, "barOutline": {"width": 1}})),
+            (&["layout-table-look"], "layout.update", json!({"element": 1, "header": false})),
             (&["layout-scale-bar-details"], "layout.update", json!({"element": 1, "subdivisions": 2})),
             (&["blank-paper"], "map.basemap", json!({"name": "blank", "color": "#112233"})),
             (&["layout-frame-border"], "layout.update", json!({"element": 1, "border": {}})),
@@ -1908,8 +2114,10 @@ mod tests {
             (&["layout-legend-class-labels"], "layout.update", json!({"element": 1, "classLabels": {"a": {"x": "X"}}})),
             (&["layout-legend-counts"], "layout.update", json!({"element": 1, "showCounts": true})),
             (&["layout-legend-nested-sizes"], "layout.update", json!({"element": 1, "sizes": "nested"})),
+            (&["layout-extent-indicators"], "layout.addElement", json!({"kind": "extentIndicator", "frame": 1, "of": 2})),
             (&["layout-legend-subtitle"], "layout.update", json!({"element": 1, "subtitle": "a"})),
             (&["layout-legend-order"], "layout.update", json!({"element": 1, "layerOrder": ["a"]})),
+            (&["layout-picture-source"], "layout.update", json!({"element": 1, "path": "logo.png"})),
             (&["dggs-system"], "a5Grid", json!({"system": "H3"})),
             (&["dggs-system"], "a5Aggregate", json!({"system": "S2"})),
             (&["label-weight"], "labels.placement", json!({"weight": 9})),
@@ -1963,6 +2171,14 @@ mod tests {
             (&[], "raster.symbology", json!({"type": "hillshade", "terrain": "0"})),
             (&[], "raster.symbology", json!({"type": "stretch", "terrain": 0.6})),
             (&[], "raster.symbology", json!({"terrain": 0.6})),
+            // A generalisation, its size in metres; null and 0 are the none an older reader draws,
+            // and one refused is never saved.
+            (&["shaded-relief-generalize"], "raster.symbology", json!({"type": "shadedRelief", "generalize": 120})),
+            (&["shaded-relief-generalize"], "raster.symbology", json!({"type": "hillshade", "generalize": "60"})),
+            (&[], "raster.symbology", json!({"type": "shadedRelief", "generalize": null})),
+            (&[], "raster.symbology", json!({"type": "shadedRelief", "generalize": "0"})),
+            (&[], "raster.symbology", json!({"type": "shadedRelief", "generalize": -5})),
+            (&[], "raster.symbology", json!({"type": "stretch", "generalize": 120})),
             (&["layer-raster-mask"], "layer.mask", json!({"mask": {"raster": "Slope", "min": 25}})),
             (&[], "layer.mask", json!({"mask": "Countries"})),
             (&[], "layer.mask", json!({"mask": null})),
@@ -1998,6 +2214,10 @@ mod tests {
         for (kind, terrain, needs) in [("shadedRelief", "0", false), ("shadedRelief", "0.6", true), ("stretch", "0.6", false)] {
             let script = format!(r#"raster.symbology {{"type": "{kind}", "terrain": "{terrain}"}}"#);
             assert_eq!(command_sets_terrain_type("script.run", &json!({ "script": script })), needs, "{kind} {terrain}");
+        }
+        for (kind, metres, needs) in [("shadedRelief", "0", false), ("shadedRelief", "90", true), ("stretch", "90", false)] {
+            let script = format!(r#"raster.symbology {{"type": "{kind}", "generalize": "{metres}"}}"#);
+            assert_eq!(command_sets_generalize("script.run", &json!({ "script": script })), needs, "{kind} {metres}");
         }
         for (value, needs) in [(r#"{"amount": "0"}"#, false), (r#"{"amount": "0.5"}"#, true)] {
             for kind in ["shadedRelief", "stretch"] {
@@ -2041,6 +2261,124 @@ mod tests {
         assert!(needs(json!({"text": sorted})).is_empty());
     }
 
+    /// So does a saved `style.import`, `layer.addLayerFile`, `map.import` or `project.openText`
+    /// whose inline layer, map or project keeps one, a file without its header included: an older
+    /// reader would take the renderer with the classes sorted (#3367 and #3385 reviews).
+    #[test]
+    fn a_saved_import_of_a_kept_class_order_requires_it() {
+        let text = include_str!("../../../schema/fixtures/unique_keep_order.rgis");
+        let project: Value = serde_json::from_str(text).unwrap();
+        let layer = project["maps"][0]["layers"][0].to_string();
+        let map = project["maps"][0].to_string();
+        let needs = |tool: &str, text: &str| model_capabilities(&[ModelStep { tool: tool.into(), params: json!({"text": text}) }], None);
+        let imports = [
+            ("style.import", text),
+            ("style.import", &map),
+            ("style.import", &layer),
+            ("layer.addLayerFile", &layer),
+            ("map.import", &map),
+            ("map.import", text),
+            ("project.openText", text),
+        ];
+        for (tool, text) in imports {
+            assert_eq!(needs(tool, text), ["unique-keep-order"], "{tool} {}", &text[..40]);
+            assert!(needs(tool, &text.replace("\"keep_order\":true", "\"keep_order\":false")).is_empty(), "{tool}");
+        }
+        // `project.openText` opens its `text`, whatever `data` holds (#3385 review).
+        let sorted = text.replace("\"keep_order\":true", "\"keep_order\":false");
+        let data = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(&sorted)
+        };
+        let both = |text: &str| {
+            let params = json!({"text": text, "data": data});
+            model_capabilities(&[ModelStep { tool: "project.openText".into(), params }], None)
+        };
+        assert_eq!(both(text), ["unique-keep-order"]);
+        assert!(both(&sorted).is_empty());
+        // A project that opens another one from its own saved step requires what that one keeps.
+        let mut outer: Value = serde_json::from_str(&sorted).unwrap();
+        outer["tasks"] = json!([{"name": "Open", "steps": [{"title": "Open", "command": "project.openText", "params": {"text": text}}]}]);
+        assert_eq!(needs("project.openText", &outer.to_string()), ["unique-keep-order"]);
+        // So does one whose own saved step adds a style from base64 `data` (#3385 review).
+        let style_data = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(kept_order_style())
+        };
+        let step = |params: Value| json!([{"name": "Add", "steps": [{"title": "Add", "command": "style.add", "params": params}]}]);
+        outer["tasks"] = step(json!({"data": style_data}));
+        assert_eq!(needs("project.openText", &outer.to_string()), ["unique-keep-order"]);
+        let sorted_data = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(kept_order_style().replace("\"keep_order\":true", "\"keep_order\":false"))
+        };
+        outer["tasks"] = step(json!({"data": sorted_data}));
+        assert!(needs("project.openText", &outer.to_string()).is_empty());
+    }
+
+    /// A saved `style.add`, `style.import`, `layer.addLayerFile`, `map.import`, `project.openText`
+    /// or `script.run` whose inline project, map or layer generalises a Shaded Relief (#3145)
+    /// requires `shaded-relief-generalize`; one at 0 needs nothing: an older reader would light
+    /// every landform (#3425 review).
+    #[test]
+    fn a_saved_import_of_a_generalised_relief_requires_it() {
+        let text = include_str!("../../../schema/fixtures/shaded_relief_generalize.rgis");
+        let project: Value = serde_json::from_str(text).unwrap();
+        let (layer, map) = (project["maps"][0]["layers"][0].to_string(), project["maps"][0].to_string());
+        let needs = |tool: &str, params: Value| model_capabilities(&[ModelStep { tool: tool.into(), params }], None);
+        let off = |text: &str| text.replace("\"generalize\":90.0", "\"generalize\":0.0");
+        let steps = [
+            ("style.add", layer.as_str()),
+            ("style.import", &layer),
+            ("layer.addLayerFile", &layer),
+            ("map.import", &map),
+            ("project.openText", text),
+        ];
+        for (tool, text) in steps {
+            assert_eq!(needs(tool, json!({"text": text})), ["shaded-relief-generalize"], "{tool}");
+            assert_ne!(off(text), text);
+            assert!(needs(tool, json!({"text": off(text)})).is_empty(), "{tool}: at 0");
+            let line = format!("{tool} {}", json!({"text": text}));
+            assert_eq!(needs("script.run", json!({"script": line})), ["shaded-relief-generalize"], "script.run {tool}");
+        }
+    }
+
+    /// An inline project requires `shaded-relief-generalize` as the same project saved does: for a
+    /// saved step in it that adds a generalised layer from base64 `data`, and for a code cell of its
+    /// own notebook that sets one; at 0, in a Markdown cell or in a Python notebook, nothing (#3434
+    /// review).
+    #[test]
+    fn an_inline_project_requires_what_its_steps_and_notebooks_generalise() {
+        use base64::Engine;
+        let text = include_str!("../../../schema/fixtures/shaded_relief_generalize.rgis");
+        let mut project: Value = serde_json::from_str(text).unwrap();
+        let layer = project["maps"][0]["layers"][0].to_string();
+        // A project of its own that generalises nothing, without its header.
+        project.as_object_mut().unwrap().remove("requires");
+        project["maps"][0]["layers"][0]["raster"]["style"]["renderer"]["ShadedRelief"].as_object_mut().unwrap().remove("generalize");
+        assert!(!project.to_string().contains("generalize"));
+        let needs =
+            |p: &Value| model_capabilities(&[ModelStep { tool: "project.openText".into(), params: json!({"text": p.to_string()}) }], None);
+        assert!(needs(&project).is_empty(), "nothing generalised");
+        for (layer, wanted) in [(layer.clone(), true), (layer.replace("\"generalize\":90.0", "\"generalize\":0.0"), false)] {
+            let data = base64::engine::general_purpose::STANDARD.encode(&layer);
+            let mut with = project.clone();
+            with["tasks"] =
+                json!([{"name": "Add", "steps": [{"title": "Add", "command": "layer.addLayerFile", "params": {"data": data}}]}]);
+            assert_eq!(needs(&with).contains(&"shaded-relief-generalize"), wanted, "base64 layer");
+        }
+        let line = r#"raster.symbology {"type": "shadedRelief", "generalize": 90}"#;
+        for (kind, jupyter, wanted) in [
+            ("code", json!(null), true),
+            ("markdown", json!(null), false),
+            ("code", json!({"metadata": {"kernelspec": {"language": "python"}}}), false),
+        ] {
+            let mut with = project.clone();
+            with["notebooks"] = json!([{"name": "N", "cells": [{"kind": kind, "source": line}], "jupyter": jupyter}]);
+            assert_eq!(needs(&with).contains(&"shaded-relief-generalize"), wanted, "{kind} {jupyter}");
+        }
+    }
+
     /// `report.existingTemplate` imports a layout file as `layout.import` does, so a step of it
     /// requires what a `layout.import` of the same file does (#3226), by `text` or by `data`. Every
     /// `layout_*` fixture is walked, so a capability added with one and read for `layout.import`
@@ -2082,6 +2420,7 @@ mod tests {
             "layout-chart-stack",
             "layout-chart-facing",
             "layout-chart-outline",
+            "layout-table-look",
             "layout-frame-border",
             "layout-text-size",
             "layout-scale-bar-details",
@@ -2156,7 +2495,7 @@ mod tests {
         let mut edges = nodes_with_last(2, h3());
         edges["graph"]["edges"] = json!(vec![json!({"from": "j", "to": "h", "toPort": "input"}); MAX_EDGES + 1]);
         all(edges, None, "more connections than a run takes");
-        // A node that is itself a `model.run`, nested to the depth the project's JSON allows (128).
+        // A node that is itself a `model.run`, nested 24 levels deep.
         let mut nested = graph_of_one_tool("a5Grid", json!({"system": "H3"}));
         for _ in 0..24 {
             nested = json!({"graph": {"nodes": [{"id": "m", "kind": "tool", "tool": "model.run", "params": nested}]}});
@@ -2169,14 +2508,21 @@ mod tests {
             cycle = json!({"graph": {"nodes": [{"id": "s", "kind": "tool", "tool": "script.run", "params": {"script": script}}]}});
         }
         all(cycle, None, "a script node is not read into");
-        // A script of as many graph lines as a script takes.
+        // A script of as many graph lines as a script takes, the last one needing it: every line is
+        // read. One line more puts that one past what a script takes, so it isn't read.
         let line = format!("model.run {}", graph_of_one_tool("buffer", json!({})));
-        let script = vec![line; crate::cmd::workflows::MAX_SCRIPT_LINES].join("\n");
-        let base = serde_json::to_value(Project::default()).unwrap();
-        let mut document = base;
-        document["tasks"] = json!([{"name": "T", "steps": [{"title": "Run", "command": "script.run", "params": {"script": script}}]}]);
-        let project = Project::from_json(&document.to_string()).unwrap();
-        assert!(serde_json::to_value(&project).unwrap().get("requires").is_none());
+        let last = format!("model.run {}", graph_of_one_tool("a5Grid", json!({"system": "H3"})));
+        let saved = |lines: usize| {
+            let mut script = vec![line.clone(); lines - 1];
+            script.push(last.clone());
+            let mut document = serde_json::to_value(Project::default()).unwrap();
+            let params = json!({"script": script.join("\n")});
+            document["tasks"] = json!([{"name": "T", "steps": [{"title": "Run", "command": "script.run", "params": params}]}]);
+            let project = Project::from_json(&document.to_string()).unwrap();
+            serde_json::to_value(&project).unwrap().get("requires").cloned()
+        };
+        assert_eq!(saved(crate::cmd::workflows::MAX_SCRIPT_LINES), Some(json!(["dggs-system"])));
+        assert_eq!(saved(crate::cmd::workflows::MAX_SCRIPT_LINES + 1), None);
     }
 
     /// All replayable project containers require non-default options only when requested.
@@ -2813,6 +3159,78 @@ mod tests {
         }
     }
 
+    /// A picture that keeps its file requires the capability in a project and a layout file; a saved
+    /// `layout.update` giving a picture an image or a path does, an `addElement` doesn't, and a
+    /// `layout.import`, `report.existingTemplate` or script line does when its layout keeps one.
+    #[test]
+    fn picture_source_capability_follows_saved_layouts_and_commands() {
+        use rustgis_map::layout::ElementKind;
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/layout_picture_source.rgis")).unwrap();
+        let saved = serde_json::to_value(&fixture).unwrap();
+        assert_eq!(saved["requires"], json!(["layout-picture-source"]));
+        let reread = Project::from_json(&saved.to_string()).unwrap();
+        let sources: Vec<Option<&str>> = reread.layouts.iter().map(|l| l.elements[0].kind.picture_source()).collect();
+        assert_eq!(sources, [Some("/data/logos/north.png"), Some("/data/logos/inset.png")]);
+        assert_eq!(
+            layout_file_within(&fixture.layouts[1], Output::UNLIMITED)
+                .map(|b| String::from_utf8_lossy(&b).contains("layout-picture-source")),
+            Ok(true)
+        );
+        // Each picture's file on its own is required.
+        for one in 0..2 {
+            let mut alone = fixture.clone();
+            alone.layouts.remove(1 - one);
+            assert_eq!(serde_json::to_value(&alone).unwrap()["requires"], json!(["layout-picture-source"]), "{one}");
+        }
+        let mut clean = fixture;
+        for l in &mut clean.layouts {
+            if let ElementKind::Picture { source, .. } = &mut l.elements[0].kind {
+                *source = None;
+            }
+        }
+        let base = serde_json::to_value(&clean).unwrap();
+        assert!(base.get("requires").is_none(), "pictures without a file need nothing: {base}");
+        let layout_text = saved["layouts"][0].to_string();
+        let mut junk = saved["layouts"][0].clone();
+        junk["elements"][0]["kind"]["Picture"]["source"] = json!("https://user:secret@example.invalid/a.png");
+        let script = "layout.update {\"element\": 1, \"path\": \"a.png\"}";
+        for (id, params, required) in [
+            ("layout.update", json!({"element": 1, "path": "/data/logos/north.png"}), true),
+            ("layout.update", json!({"element": 1, "image": "iVBORw0KGgo="}), true),
+            // Refused by the command, which changes nothing: an over-count, never a missing one.
+            ("layout.update", json!({"element": 1, "path": 5}), true),
+            ("layout.update", json!({"element": 1, "path": null, "image": null}), false),
+            ("layout.update", json!({"element": 1, "x": 5}), false),
+            ("layout.addElement", json!({"kind": "picture", "path": "/data/logos/north.png"}), false),
+            ("layout.addElement", json!({"kind": "picture", "image": "iVBORw0KGgo="}), false),
+            ("layout.import", json!({"text": layout_text}), true),
+            ("layout.import", json!({"text": junk.to_string()}), false),
+            ("layout.import", json!({"text": base["layouts"][0].to_string()}), false),
+            ("layout.import", json!({"path": "pictures.rgislayout"}), false),
+            ("report.existingTemplate", json!({"report": "R", "text": layout_text}), true),
+            ("report.existingTemplate", json!({"report": "R", "text": junk.to_string()}), false),
+            ("script.run", json!({"script": script}), true),
+            ("script.run", json!({"script": "layout.update {\"element\": 1, \"x\": 5}"}), false),
+        ] {
+            let mut steps = vec![json!([{"name": "Task", "steps": [{"title": "Picture", "command": id, "params": params}]}])];
+            // A script holds no script.run line.
+            if id != "script.run" {
+                let line = format!("{id} {params}");
+                steps.push(
+                    json!([{"name": "Script", "steps": [{"title": "Picture", "command": "script.run", "params": {"script": line}}]}]),
+                );
+            }
+            for value in steps {
+                let mut document = base.clone();
+                document["tasks"] = value;
+                let saved = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
+                let requires = saved.get("requires").and_then(Value::as_array).cloned().unwrap_or_default();
+                let expected: Vec<Value> = if required { vec![json!("layout-picture-source")] } else { vec![] };
+                assert_eq!(requires, expected, "{id} {params}");
+            }
+        }
+    }
+
     /// A text with a block setting is required where it is saved, so an older reader refuses the
     /// project instead of drawing it at the top, at the usual spacing, as typed, and saving it again
     /// without them; so is a saved command that sets one. The defaults, null and values read as
@@ -3084,6 +3502,49 @@ mod tests {
                 document["tasks"] = value;
                 let saved = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
                 let expected = if required { json!(["layout-chart-outline"]) } else { Value::Null };
+                assert_eq!(saved.get("requires").cloned().unwrap_or(Value::Null), expected, "{id} {params}");
+            }
+        }
+    }
+
+    /// A table's fields, text size and header (#3409) require `layout-table-look`, in a saved
+    /// layout and in a saved command.
+    #[test]
+    fn table_look_capability_follows_saved_layouts_and_commands() {
+        use rustgis_map::layout::{ElementKind, TABLE_TEXT_PT};
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/layout_table_look.rgis")).unwrap();
+        let saved = serde_json::to_value(&fixture).unwrap();
+        assert_eq!(saved["requires"], json!(["layout-table-look"]));
+        let mut clean = fixture;
+        for e in &mut clean.layouts[0].elements {
+            if let ElementKind::Table { fields, text_size, header, .. } = &mut e.kind {
+                (*text_size, *header) = (TABLE_TEXT_PT, true);
+                fields.clear();
+            }
+        }
+        let base = serde_json::to_value(&clean).unwrap();
+        assert!(base.get("requires").is_none(), "a plain table needs nothing");
+        for (id, params, required) in [
+            ("layout.addElement", json!({"kind": "table", "fields": ["name"]}), true),
+            ("layout.addElement", json!({"kind": "table", "textSize": 12}), true),
+            ("layout.addElement", json!({"kind": "table", "header": false}), true),
+            ("layout.addElement", json!({"kind": "table", "fields": [], "textSize": 8, "header": true}), false),
+            ("layout.addElement", json!({"kind": "table", "fields": null, "textSize": null, "header": null}), false),
+            ("layout.update", json!({"element": 2, "fields": []}), true),
+            ("layout.update", json!({"element": 2, "header": true}), true),
+            ("layout.update", json!({"element": 2, "fields": null, "header": null}), false),
+            ("layout.import", json!({"text": saved["layouts"][0].to_string()}), true),
+            ("layout.import", json!({"text": base["layouts"][0].to_string()}), false),
+        ] {
+            let script = format!("{id}= {params}");
+            for value in [
+                json!([{"name": "Task", "steps": [{"title": "Table", "command": id, "params": params}]}]),
+                json!([{"name": "Script", "steps": [{"title": "Table", "command": "script.run", "params": {"script": script}}]}]),
+            ] {
+                let mut document = base.clone();
+                document["tasks"] = value;
+                let saved = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
+                let expected = if required { json!(["layout-table-look"]) } else { Value::Null };
                 assert_eq!(saved.get("requires").cloned().unwrap_or(Value::Null), expected, "{id} {params}");
             }
         }
@@ -3722,7 +4183,9 @@ mod tests {
         }))
         .unwrap();
         let clean = Layer::new_raster(1, "DEM", raster);
-        for field in ["shadow", "sky", "fill", "rock", "ambient", "balanced", "shadow_softness", "aerial", "terrain_type", "flats"] {
+        for field in
+            ["shadow", "sky", "fill", "rock", "ambient", "balanced", "shadow_softness", "aerial", "terrain_type", "flats", "generalize"]
+        {
             let mut value = serde_json::to_value(&clean).unwrap();
             value["raster"]["style"]["renderer"]["ShadedRelief"][field] = match field {
                 "rock" => serde_json::to_value(rustgis_map::raster::Rock::DEFAULT).unwrap(),
@@ -3744,6 +4207,7 @@ mod tests {
                     "aerial" => "shaded-relief-aerial",
                     "terrain_type" => "shaded-relief-terrain-type",
                     "flats" => "shaded-relief-flats",
+                    "generalize" => "shaded-relief-generalize",
                     _ => "shaded-relief-effects",
                 };
                 assert_eq!(document["requires"], json!([needs]), "{field}: {document}");

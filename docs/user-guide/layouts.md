@@ -59,15 +59,25 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     with nothing to frame, one gone by Create, or one picked before the map or the project was
     switched or the map renamed, is said and nothing is made); without a name the layout is
     `Publication`; the review says when a layout has that name, so the new one is numbered. It can
-    also be **Coordinates**: West, East, South and North as longitude and latitude (WGS 84)
-    in decimal degrees, whatever the map's projection, filled from the view
-    when first picked, West less than East and South less than North. They are asked as the sheet
-    is made (the frame's properties don't take them afterwards, and what the sheet derives from
-    the area stays as made); an area crossing ±180° isn't taken (a view that crosses it is cut
-    there, as with View), and the choice is off for a map on the globe. The
-    **elements** are what is drawn around the map: the locator (the default, named as what it will
-    be, a globe, an inset, both or none), the north arrow (auto, always or none) and its style, the
-    legend or not and its title, the colorbar, the scale bar with its units and style, and the frame
+    also be **Coordinates**: West, East, South and North, filled from the view when first picked,
+    West less than East and South less than North. On a map of the Earth in a projected system of
+    its own with an EPSG or ESRI code (UTM, a national grid; not Web Mercator, a world
+    projection or a local view, nor one whose axes don't point east and north) they are easting
+    and northing in its units, the step naming the system, and the sheet frames that rectangle;
+    a comma followed by exactly three digits isn't read there, as it may part the thousands, nor a
+    value written with another unit or the other axis (`ftUS` on a map in metres, `mN` in West).
+    On every other flat map they are longitude and latitude (WGS 84) in decimal degrees. After the
+    map's projection changes, the Map step converts them (to the box around the area, which can grow
+    each time), saying when part of the area has no place there and is left out, when it cuts an
+    area over ±180° there in degrees, or when it starts again on the view because no part of it has
+    a place or its sides were out of order; Create says to go back to the step first. They are asked
+    as the sheet is made (the frame's properties don't take them afterwards, and what the sheet
+    derives from the area stays as made); in degrees an area crossing ±180° isn't taken (a view that
+    crosses it is cut there, as with View), and the choice is off for a map on the globe.
+    The **elements** are what is drawn around the map: the locator (the default, named as what it
+    will be, a globe, an inset, an inset and a globe, or none), the north arrow (auto, always or
+    none) and its style, the legend or not and its title, the colorbar, the scale bar with its units
+    and style, and the frame
     grid or not (without it the default reference leaves the graticule out; the map's own graticule
     is still drawn when on). **Advanced**, closed at first, holds the finer settings, its header
     counting those changed: the legend always on a box, its context layers listed, its columns
@@ -306,11 +316,15 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   basemap with a paper colour) blends into it; **Default Border** brings the dark grey line back.
   Scripts set the same with `layout.update` and `"border": {"color": "#C8B89A", "width": 0}`
   (the keys not given keep theirs; `null` gives the default back).
-- **Extent indicators**: the **Extent Indicator** section of an overview frame's properties sets
-  the outline's **Color** and **Line width** (red and 2 pt to begin with), so it can sit quietly on a
-  muted page, and **Remove Extent Indicator** takes it away. Scripts set the same with `color`
-  and `width` on `layout.addElement` (`kind` `extentIndicator`), or `layout.update` with
-  `"extentIndicator": {"color": "#555555", "width": 1}` (`false` removes it). The outline breaks
+- **Extent indicators**: an overview frame outlines up to 16 other frames, one added at a time with
+  **Extent Indicator**, whose menu ticks the ones it outlines already. The **Extent Indicator**
+  section of its properties (**Extent Indicators** with more than one) sets each outline's
+  **Color** and **Line width** (red and 2 pt to begin with), so it can sit quietly on a muted page,
+  and **Remove Extent Indicator** takes that one away. Scripts set the same with `color` and `width`
+  on `layout.addElement` (`kind` `extentIndicator`, with `of` the frame to outline), or
+  `layout.update` with `"extentIndicator": {"color": "#555555", "width": 1}`. With several
+  indicators, `of` says which: `{"of": 3, "width": 1}`, or `{"of": 3, "remove": true}`; `false`
+  removes them all. An outline breaks
   where the other frame's edge leaves the Earth (off a globe's disc, or past the edge of its
   projection's world) and runs up to it there, and where the overview's own projection can't show
   the place. An outline across the overview map's edge (on a world projection, the meridian
@@ -517,7 +531,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     line. The rows start under it, so a box holds one row less, which the fit and its warnings
     count; a fit shrinks the rows, not the subtitle. Like the title, a line wider than the box
     runs past it. `""` takes it away.
-  - **Sizes** (`"sizes"`, set with a command): how the legend draws the rows that show a point
+  - **Sizes** (`"sizes"`, picked in the Format pane or set with a command): how the legend draws the rows that show a point
     layer's marker sizes, those of Proportional Symbols and those a layer sized by a field lists
     after its classes. `"rows"`, the default, gives each its own row. `"nested"` draws a layer's
     as one block: the markers one inside another, the largest first, on a common base, each with a
@@ -547,7 +561,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     a fit, leaves its layer names off or has more than three columns can't be opened by an older
     RustGIS, and a layout file (`.rgislayout`) with such a legend lists that in its header, so an
     older RustGIS refuses it as well.
-  - **Class labels** (`"classLabels"`, commands and scripts only): the legend's own text for a
+  - **Class labels** (`"classLabels"`, or the boxes in the Layers section): the legend's own text for a
     class, leaving the layer, the Layers pane and every other legend as they are:
     `layout.update {"element": 3, "classLabels": {"Roads": {"Primary": "Main roads"}}}`.
     A class is named by the label the layer shows for it, a range or `<all other values>` included;
@@ -604,10 +618,14 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     place, each move one undo step. **Select All** and **Select None** tick or untick every layer
     shown, and **Reset** lists every layer again in the map's order, keeping the legend's own
     texts; each is one undo step. The rows scroll in a box of their own, and over eight layers
-    **Filter layers** keeps those whose name contains the text, in any case; **Select All** and
-    **Select None** then act on those alone, and ▲ and ▼ swap a layer with the nearest one shown.
-    The arrow beside a layer drawn by classes shows its classes as the legend labels them, every
-    one it can list, to read only.
+    **Filter layers** keeps those whose name, or the legend's own text for it, contains the text,
+    in any case; **Select All** and **Select None** then act on those alone, and ▲ and ▼ swap a
+    layer with the nearest one shown. The arrow beside a layer opens its labels: a **Label** box
+    for the legend's own text for the layer (the layer's name while empty; with a text, the row
+    shows it followed by the name) and, for a layer drawn by classes, a box for each class it can
+    list, beside the label the layer shows for it (also the box's hint while empty). Leaving a box
+    sets that text, one undo step, and emptying it shows the original again, as `"labels"` and
+    `"classLabels"` do.
   - **Layer order** (`"layerOrder"`, or ▲ and ▼ in the Layers section): a legend lists its layers as the
     map draws them, top first, unless it is given its own order:
     `layout.update {"element": 3, "layerOrder": ["Rivers", "Roads"]}` lists those layers first, in
@@ -787,7 +805,23 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   a setting put back to its default is no longer saved. A project that uses them can't be opened
   by an older RustGIS, and a layout file (`.rgislayout`) with such a text lists them in its
   header, so an older RustGIS refuses it as well.
-  **Picture** places a PNG or JPEG.
+  **Picture** places a PNG or JPEG. A picture added from a file remembers the file. Its image is
+  kept in the project, so the page doesn't need the file; but a picture that has no image (a
+  layout another program wrote without one, say) is drawn as a grey box with its file's name in
+  it, and its file can be read again: select it and use **Choose File…** in the **Format** pane,
+  which shows the file's name under **File** (the whole path when you hold the pointer over it).
+  Choosing a file again also brings a picture up to date when its file has changed. Only the file's
+  name is drawn or said (on the page, in a notice, in a refusal), never its folders. A picture
+  on the page that has no image or one that can't be drawn is drawn as a grey box, and the layout
+  view and every export (PNG, PDF, SVG, reports, and the Assistant's view of the layout) say so,
+  naming it. A picture is never read from its file by itself: not when a project or layout opens,
+  nor when it is exported. Scripts give `layout.update` a picture's `"path"` to read it again (a
+  missing file, one over 16 MiB, not a PNG or JPEG, or one that can't be drawn is refused and the
+  picture left as it was) or its `"image"` (its file is then no longer remembered, which is said); `null` leaves
+  each as it is. Each change is one undo step. A project with a picture that remembers its file
+  can't be opened by an older RustGIS, and a layout file with one lists it in its header. In the
+  browser, which has no file paths, a picture is added from the file's contents and doesn't remember
+  the file, and a script's `"path"` is refused before anything is read: give its `"image"`.
 - **Map Series**: one page per feature of an index layer; see [Map series](#map-series) for setup,
   page names, scales and a locator.
 - Click an element to select it, drag to move, drag its handles to resize, and edit it in the
@@ -834,6 +868,16 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   give it a **Background** for a box. From a command:
   `layout.update={"element":5,"color":"#FFFFFF"}`, and `"color":null` for the default;
   `layout.addElement` takes it too.
+- **Table frame**: a layer's attribute table. Its properties set the **Rows** (1 to 500), the
+  **Text size** (4 to 100 points, 8 unless set; rows and columns follow it) and the **Header**, the
+  row of field names. It shows the layer's fields in their order, as many as its box holds;
+  `"fields"` picks which and their order, from a command:
+  `layout.update={"element":6,"fields":["NAME","POP"],"textSize":10,"header":false}`. `"fields":[]`
+  shows every field again, and another layer without fields of its own does too. A field removed or
+  renamed afterwards keeps its column, headed by that name over a dash in every row, until the
+  layer has a field of exactly that name again, which the column then shows. When its box doesn't
+  hold the rows and columns it is asked to show, adding or changing the table says how many it
+  shows, and so does an export or a report.
 - **Chart frame**: a bar chart of a layer of the frame's map. Its properties pick the **Layer**
   and the numeric **Field**, and by default draw a bar per feature, the largest first, each
   labelled by the **Label** field. **Group by** a field draws a bar per value of that field

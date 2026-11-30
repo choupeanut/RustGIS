@@ -110,6 +110,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-chart-stack",
     "layout-chart-facing",
     "layout-chart-outline",
+    "layout-table-look",
     "field-generation",
     "field-package",
     FIELD_CONFLICTS,
@@ -127,7 +128,9 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-legend-counts",
     "layout-legend-subtitle",
     "layout-legend-nested-sizes",
+    "layout-extent-indicators",
     "layout-legend-order",
+    "layout-picture-source",
     "layout-scale-bar-details",
     "label-guide",
     "label-weight",
@@ -148,6 +151,7 @@ pub const CAPABILITIES: &[&str] = &[
     "shaded-relief-terrain-type",
     "shaded-relief-flats",
     "layout-publication-crs",
+    "shaded-relief-generalize",
 ];
 /// An offline area keeping the versions that lost a sync or a Bring Back
 /// (`OfflineArea::conflicts`, #2468): an older reader would save it again without them.
@@ -1559,6 +1563,13 @@ impl Project {
     /// with the part of the project it is about.
     pub(crate) fn normalize_opened(&mut self) -> Vec<(ReadPart, NoticeText)> {
         let mut notices = self.repair(true, "while opening the project");
+        // Frames centred where their map's projection can't show the centre (a pole on Web
+        // Mercator) are drawn centred elsewhere: one counted notice for them all, as
+        // `layout.import` says it (#2684). Said as the project opens only, not on each later
+        // repair (a map imported, a layer file added), which leaves the layouts as they were.
+        if let Some(said) = crate::cmd::layout::unplaced_in_layouts(&self.layouts, &self.maps, None) {
+            notices.push((ReadPart::Layouts, said.into()));
+        }
         // Pages naming a map the project doesn't have are drawn over the active map (#3191).
         use crate::cmd::presentation::{PagesOf, pages_without_their_map};
         notices.extend(pages_without_their_map(self, PagesOf::All).map(|notice| (ReadPart::Items, notice)));
@@ -1805,6 +1816,11 @@ impl Project {
                     if let Some(src) = &mut l.source {
                         src.error = Some(error);
                     }
+                }
+                // The raster reads as its layer does: the flag isn't saved with the raster, so it
+                // is mirrored before any read below, not only for those read in place.
+                if let Some(rl) = &mut l.raster {
+                    rl.anonymous |= l.anonymous;
                 }
                 // Read in place, read together below.
                 if let Some(rl) = &mut l.raster
@@ -2205,7 +2221,9 @@ pub(crate) fn read_in_place(m: &mut Map) {
         .iter_mut()
         .filter_map(|l| {
             let name = l.name.clone();
+            let anon = l.anonymous;
             let rl = l.raster.as_mut()?;
+            rl.anonymous |= anon;
             (rl.in_place && rl.error.is_none() && !rl.path.as_deref().is_some_and(crate::s3_connections::is_s3_backed))
                 .then_some((name, rl))
         })
@@ -2821,14 +2839,14 @@ pub(crate) fn layout_notices(
     let adjusted = total(|r| r.elements_adjusted);
     if adjusted > 0 {
         notices.push(format!(
-            "{name}: {adjusted} layout element(s) with a value out of range, a repeated id, an over-long name, a missing map frame reference or a background on a map frame repaired {when} (in {})",
+            "{name}: {adjusted} layout element(s) with a value out of range, a repeated id, an over-long name, a missing map frame reference, a repeated extent indicator or a background on a map frame repaired {when} (in {})",
             layout_names(repairs, |r| r.elements_adjusted)
         ));
     }
     let cut = total(|r| r.elements_cut);
     if cut > 0 {
         notices.push(format!(
-            "{name}: {cut} layout element(s) with a name, text, polygon points, section lines, legend exclusions, scale bar unit labels or legend labels cut to their limits {when} (in {})",
+            "{name}: {cut} layout element(s) with a name, text, polygon points, section lines, extent indicators, legend exclusions, scale bar unit labels or legend labels cut to their limits {when} (in {})",
             layout_names(repairs, |r| r.elements_cut)
         ));
     }

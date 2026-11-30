@@ -22,6 +22,7 @@ mod grid;
 mod legend;
 mod lines;
 mod north;
+mod picture;
 mod profile;
 mod scale_bar;
 mod section;
@@ -36,6 +37,7 @@ pub use grid::*;
 pub use legend::*;
 pub use lines::*;
 pub use north::*;
+pub use picture::*;
 pub use profile::*;
 pub use scale_bar::*;
 pub use section::*;
@@ -455,10 +457,10 @@ impl Layout {
         let before = self.elements.len();
         self.elements.retain(|e| e.id != id && e.kind.frame() != Some(id));
         for e in &mut self.elements {
-            if let ElementKind::MapFrame { extent_of, .. } = &mut e.kind
-                && *extent_of == Some(id)
-            {
-                *extent_of = None;
+            let mut indicators = e.kind.extent_indicators();
+            if indicators.iter().any(|i| i.of == id) {
+                indicators.retain(|i| i.of != id);
+                e.kind.set_extent_indicators(indicators);
             }
         }
         if self.series.as_ref().is_some_and(|s| s.frame == id) {
@@ -521,7 +523,7 @@ impl Layout {
             let mut before = Element {
                 name: e.name.clone(),
                 kind: match &e.kind {
-                    ElementKind::Picture { .. } => ElementKind::Picture { image: String::new() },
+                    ElementKind::Picture { source, .. } => ElementKind::Picture { image: String::new(), source: source.clone() },
                     kind => kind.clone(),
                 },
                 ..*e
@@ -567,7 +569,23 @@ impl Layout {
             let mut cut = e.name.chars().nth(200).is_some();
             e.name = e.name.chars().take(200).collect();
             match &mut e.kind {
-                ElementKind::MapFrame { center, scale, shape, grid, sections, bearing, pitch, extent_width, border_width, .. } => {
+                ElementKind::MapFrame {
+                    center,
+                    scale,
+                    shape,
+                    grid,
+                    sections,
+                    bearing,
+                    pitch,
+                    extent_width,
+                    more_extents,
+                    border_width,
+                    ..
+                } => {
+                    let held = |w: f64| finite_or(w, INDICATOR_WIDTH).clamp(MIN_INDICATOR_WIDTH, MAX_INDICATOR_WIDTH);
+                    for i in more_extents {
+                        i.width = held(i.width);
+                    }
                     *scale = finite_or(*scale, 50_000_000.0).clamp(MIN_FRAME_SCALE, MAX_FRAME_SCALE);
                     *extent_width = finite_or(*extent_width, INDICATOR_WIDTH).clamp(MIN_INDICATOR_WIDTH, MAX_INDICATOR_WIDTH);
                     *border_width = finite_or(*border_width, FRAME_BORDER_WIDTH).clamp(0.0, MAX_FRAME_BORDER_WIDTH);
@@ -684,7 +702,10 @@ impl Layout {
                     cut |= end < text.len();
                     text.truncate(end);
                 }
-                ElementKind::Table { rows, .. } => *rows = (*rows).clamp(1, 500),
+                ElementKind::Table { rows, text_size, .. } => {
+                    *rows = (*rows).clamp(1, 500);
+                    *text_size = layout_text_in_range(*text_size, TABLE_TEXT_PT);
+                }
                 // A maximum the chart can't draw to (only a hand-edited file has one) gives it its
                 // bars' own scale back, counted with the values out of range (#2487 part 4); a bar
                 // outline's width past 5 points is held to them, and one below 0 let go (part 4b).
@@ -717,13 +738,19 @@ impl Layout {
                     *width = finite_or(*width, 1.0).clamp(0.0, 50.0)
                 }
                 ElementKind::Line { width, .. } => *width = finite_or(*width, 1.0).clamp(0.1, 50.0),
+                // A picture's file `picture_source_kept` doesn't keep (only a hand-edited one) is
+                // dropped.
+                ElementKind::Picture { source, .. } if source.as_deref().is_some_and(|s| !picture_source_kept(s)) => *source = None,
                 ElementKind::Profile(p) => cut |= p.clamp(),
                 _ => {}
             }
             // A map frame draws its map and its paper itself: a background on one (a hand-edited
             // file) is dropped.
             e.background = e.background.filter(|_| e.kind.takes_background()).map(Background::clamped);
-            let kind_changed = !matches!(e.kind, ElementKind::Picture { .. }) && e.kind != before.kind;
+            let kind_changed = match (&e.kind, &before.kind) {
+                (ElementKind::Picture { source, .. }, ElementKind::Picture { source: was, .. }) => source != was,
+                (kind, was) => kind != was,
+            };
             changed.push((
                 kind_changed
                     || e.background != before.background
@@ -741,15 +768,25 @@ impl Layout {
         let boxes = self.frame_boxes();
         let (mut adjusted, mut cut_count) = (0usize, 0usize);
         let elements = std::mem::take(&mut self.elements);
-        for (mut e, (mut changed, cut)) in elements.into_iter().zip(changed) {
+        for (mut e, (mut changed, mut cut)) in elements.into_iter().zip(changed) {
             if e.kind.frame().is_some_and(|f| !frames.contains(&f)) {
                 continue;
             }
-            if let ElementKind::MapFrame { extent_of, .. } = &mut e.kind
-                && extent_of.is_some_and(|o| !frames.contains(&o) || o == e.id)
-            {
-                *extent_of = None;
-                changed = true;
+            // An indicator outlines another map frame, once; a file's further ones past the limit
+            // are cut.
+            let mut indicators = e.kind.extent_indicators();
+            let mut outlined = std::collections::HashSet::new();
+            indicators.retain(|i| i.of != e.id && frames.contains(&i.of) && outlined.insert(i.of));
+            cut |= indicators.len() > MAX_EXTENT_INDICATORS;
+            indicators.truncate(MAX_EXTENT_INDICATORS);
+            if matches!(e.kind, ElementKind::MapFrame { .. }) {
+                // Set on a copy and compared: the first left goes in the first's fields.
+                let mut held = e.kind.clone();
+                held.set_extent_indicators(indicators);
+                if held != e.kind {
+                    e.kind = held;
+                    changed = true;
+                }
             }
             if let ElementKind::Profile(p) = &e.kind
                 && let Some(frame) = boxes.get(&p.frame)
@@ -790,8 +827,9 @@ pub struct LayoutRepairs {
     /// Elements kept with a value brought into range, a new id, a reference cleared, or a unit
     /// label's line breaks replaced.
     pub elements_adjusted: usize,
-    /// Elements with a name, text, polygon points, section lines, legend exclusions, scale bar unit
-    /// labels or legend labels cut to their limits (the same element may count as adjusted too).
+    /// Elements with a name, text, polygon points, section lines, extent indicators, legend
+    /// exclusions, scale bar unit labels or legend labels cut to their limits (the same element may
+    /// count as adjusted too).
     pub elements_cut: usize,
     /// Elements removed: beyond the 500 a layout holds, or tied to a map frame it doesn't have.
     pub elements_removed: usize,

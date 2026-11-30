@@ -42,6 +42,8 @@ pub mod ogc;
 pub mod osm;
 pub mod photo;
 pub mod png;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod process;
 pub mod progress;
 pub mod provenance;
 #[cfg(not(target_arch = "wasm32"))]
@@ -818,6 +820,8 @@ impl Serialize for Dataset {
 /// What a reader skipped.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ReadReport {
+    /// Features left out, or kept without the geometry that couldn't be read (as GML keeps
+    /// them); the messages say which.
     pub skipped: usize,
     /// What the read says, each loss with its code ([`loss::Note`]).
     pub messages: loss::Notes,
