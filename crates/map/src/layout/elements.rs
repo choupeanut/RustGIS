@@ -33,6 +33,10 @@ pub enum ElementKind {
         /// is left out when empty, so a frame with one indicator keeps its bytes.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         more_extents: Vec<ExtentIndicator>,
+        /// Whether each outline carries its place in that list (1, 2, 3…) at its centre (#3394).
+        /// Left out when not, so layouts saved before keep their bytes.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        extent_numbers: bool,
         /// The outline drawn round the frame, along its shape: its colour and width (points), 0
         /// for none (#2557). Dark grey and 0.8 unless set, and left out then, so layouts saved
         /// before keep their bytes.
@@ -57,6 +61,12 @@ pub enum ElementKind {
         /// The outline and the `N`.
         #[serde(default = "ink")]
         outline: Rgba,
+        /// The `N`'s family, as a text's `font`; left out when sans.
+        #[serde(default, skip_serializing_if = "is_sans")]
+        font: FontFamily,
+        /// An installed family for the `N`, as a text's `font_name`.
+        #[serde(default, deserialize_with = "crate::symbology::de_font", skip_serializing_if = "Option::is_none")]
+        font_name: Option<String>,
     },
     ScaleBar {
         frame: u32,
@@ -102,6 +112,12 @@ pub enum ElementKind {
         /// What gives way when the bar's length does not fit its box.
         #[serde(default, skip_serializing_if = "is_default")]
         fit: ScaleBarFit,
+        /// The numbers' and unit's family, as a text's `font`; left out when sans.
+        #[serde(default, skip_serializing_if = "is_sans")]
+        font: FontFamily,
+        /// An installed family for them, as a text's `font_name`.
+        #[serde(default, deserialize_with = "crate::symbology::de_font", skip_serializing_if = "Option::is_none")]
+        font_name: Option<String>,
     },
     Legend {
         frame: u32,
@@ -128,6 +144,11 @@ pub enum ElementKind {
         /// before keep their bytes.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         layer_order: Vec<String>,
+        /// The layers (by name, any case) that each start a column (#3445): with any, its columns
+        /// are those they open, and `columns` is not used. Empty, and left out then, so layouts
+        /// saved before keep their bytes.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        column_breaks: Vec<String>,
         /// The columns its rows are laid in, 1 to [`MAX_LEGEND_COLUMNS`], under its title: as even
         /// as they can be, a layer's name staying with the row under it. Under a fit that adds
         /// columns ([`LegendFit::AdjustColumns`], [`LegendFit::AdjustColumnsAndSize`]), the fewest
@@ -203,6 +224,16 @@ pub enum ElementKind {
         /// when none, so layouts saved before keep their bytes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         color: Option<Rgba>,
+        /// The size of its labels, in points, within [`LAYOUT_TEXT_SIZE`]: the bar makes room
+        /// for them. This and `decimals` are left out at their defaults, so layouts saved before
+        /// keep their bytes.
+        #[serde(default = "colorbar_text_pt", skip_serializing_if = "is_colorbar_text_pt")]
+        text_size: f64,
+        /// The decimals its labels are written with, 0 to [`MAX_COLORBAR_DECIMALS`], their
+        /// thousands set apart; none (auto), a ramp's labels with the decimals that tell them
+        /// apart and classes' and values' shortened.
+        #[serde(default, deserialize_with = "de_scale_decimals", skip_serializing_if = "Option::is_none")]
+        decimals: Option<u8>,
     },
     /// Text; dynamic tokens (`{page}`, `{date}`, `{scale}`…) expand when drawn.
     Text {
@@ -284,6 +315,16 @@ pub enum ElementKind {
         /// The row of field names over its rows.
         #[serde(default = "yes", skip_serializing_if = "is_true")]
         header: bool,
+        /// The field its rows are ordered by, by its own name; none, the layer's order. Kept when
+        /// the layer loses the field, and its rows then come in the layer's order.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sort: Option<String>,
+        /// The largest value of `sort` first.
+        #[serde(default, skip_serializing_if = "is_false")]
+        descending: bool,
+        /// Only the layer's selected features: with none selected, no rows.
+        #[serde(default, skip_serializing_if = "is_false")]
+        selected_only: bool,
     },
     /// A bar chart of a numeric field of a layer in a frame's map: one bar per feature, or one
     /// per value of a `group` field ([`ElementKind::chart_data`], #2487).
@@ -421,6 +462,127 @@ pub fn table_field(ds: &rustgis_data::Dataset, name: &str) -> Option<usize> {
     ds.fields.iter().position(|f| f.name == name).or_else(|| ds.field_index(name))
 }
 
+/// Which of a layer's features a table lists, and in what order.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TableRows<'a> {
+    /// The field they are ordered by, spelled as the layer stores it; none, the layer's order.
+    pub sort: Option<&'a str>,
+    /// The largest value of `sort` first.
+    pub descending: bool,
+    /// Only the layer's selected features.
+    pub selected_only: bool,
+}
+
+/// The features of a layer a table has to list from, whatever rows it asks for: its selected rows,
+/// worked out once for the count and the order, or all of them.
+pub struct TableListing<'a> {
+    layer: &'a crate::Layer,
+    look: TableRows<'a>,
+    /// The selected rows, each once, in the layer's order; none when every row is listed from.
+    selected: Option<Vec<usize>>,
+}
+
+/// What a table showing `look` lists from in `layer`.
+pub fn table_listing<'a>(layer: &'a crate::Layer, look: TableRows<'a>) -> TableListing<'a> {
+    let selected = look.selected_only.then(|| {
+        let mut rows: Vec<usize> = layer.selection.iter().copied().filter(|r| *r < layer.dataset.features.len()).collect();
+        rows.sort_unstable();
+        rows.dedup();
+        rows
+    });
+    TableListing { layer, look, selected }
+}
+
+/// A feature in a table's order: by its value, then by its place in the layer.
+struct Sorted<'a> {
+    value: &'a rustgis_data::Value,
+    row: usize,
+    descending: bool,
+}
+
+impl Ord for Sorted<'_> {
+    /// The kind of value first (empty, yes or no, number, date, text), then
+    /// [`cmp_values`](rustgis_data::value::cmp_values) within a kind: a total order, so a heap
+    /// keeps the same rows however the layer holds them, which [`Value`]'s own order isn't (kinds
+    /// compare as text, and so does an infinity). A float that is no number is an empty value.
+    ///
+    /// [`Value`]: rustgis_data::Value
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use rustgis_data::Value;
+        let kind = |v: &Value| match v {
+            Value::Null => 0,
+            Value::Float(f) if f.is_nan() => 0,
+            Value::Bool(_) => 1,
+            Value::Int(_) | Value::Float(_) => 2,
+            Value::Date(_) | Value::DateTime(_) => 3,
+            Value::Text(_) => 4,
+        };
+        let by_value = kind(self.value).cmp(&kind(other.value)).then_with(|| match kind(self.value) {
+            // Two empty values, a NaN among them, are equal.
+            0 => std::cmp::Ordering::Equal,
+            _ => rustgis_data::value::cmp_values(self.value, other.value),
+        });
+        let by_value = if self.descending { by_value.reverse() } else { by_value };
+        by_value.then(self.row.cmp(&other.row))
+    }
+}
+
+impl PartialOrd for Sorted<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Sorted<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Sorted<'_> {}
+
+impl TableListing<'_> {
+    /// How many features there are to list.
+    pub fn count(&self) -> usize {
+        self.selected.as_ref().map_or(self.layer.dataset.features.len(), Vec::len)
+    }
+
+    /// The first `limit` rows the table lists: kind by kind, numbers by value, dates by instant,
+    /// text ignoring case and then by case, equal values in the layer's order. One pass over every
+    /// row of the layer (or every selected one) per call, without looking at Cancel: an export
+    /// looks between its pages. Sorted, only the `limit` best rows seen so far are held (a
+    /// heap), not the whole layer's order: a table shows a few hundred rows of what may be
+    /// millions.
+    pub fn first(self, limit: usize) -> Vec<usize> {
+        let ds = &self.layer.dataset;
+        let descending = self.look.descending;
+        // Spelled as stored, as a column's field is.
+        let field = self.look.sort.and_then(|name| ds.fields.iter().position(|f| f.name == name));
+        let Some(field) = field else {
+            return match self.selected {
+                Some(rows) => rows.into_iter().take(limit).collect(),
+                None => (0..ds.features.len().min(limit)).collect(),
+            };
+        };
+        let mut best = std::collections::BinaryHeap::new();
+        let mut offer = |row: usize| {
+            let next = Sorted { value: ds.value(row, field), row, descending };
+            if best.len() < limit {
+                best.push(next);
+            } else if let Some(mut last) = best.peek_mut()
+                && next < *last
+            {
+                *last = next;
+            }
+        };
+        match self.selected {
+            Some(rows) => rows.into_iter().for_each(&mut offer),
+            None => (0..ds.features.len()).for_each(&mut offer),
+        }
+        best.into_sorted_vec().into_iter().map(|s| s.row).collect()
+    }
+}
+
 impl ElementKind {
     /// A text element in the plain style: upright, left-aligned, normally spaced.
     pub fn text(text: impl Into<String>, size: f64, color: Rgba, bold: bool) -> ElementKind {
@@ -444,7 +606,14 @@ impl ElementKind {
 
     /// A north arrow for `frame`, in the default style.
     pub fn north_arrow(frame: u32) -> ElementKind {
-        ElementKind::NorthArrow { frame, style: ArrowStyle::default(), fill: ink(), outline: ink() }
+        ElementKind::NorthArrow {
+            frame,
+            style: ArrowStyle::default(),
+            fill: ink(),
+            outline: ink(),
+            font: FontFamily::Sans,
+            font_name: None,
+        }
     }
 
     /// A scale bar for `frame`, in the default style.
@@ -464,6 +633,8 @@ impl ElementKind {
             unit_label_position: UnitLabelPosition::default(),
             decimals: None,
             fit: ScaleBarFit::default(),
+            font: FontFamily::Sans,
+            font_name: None,
         }
     }
 
@@ -604,14 +775,18 @@ impl ElementKind {
 
     /// Whether `key` given as null changes an element of this kind, giving it back its default:
     /// an ink's `color`, a chart's `title` (the title it is given), `barColor`, `max` (its bars'
-    /// own scale) and `barOutline` (none), a legend's, scale bar's or table's `textSize` (#2581), and a
-    /// scale bar's `unitLabel` (its unit's abbreviation), and a profile's `fill` (none), `min` and
-    /// `max` (its samples' own).
+    /// own scale) and `barOutline` (none), a legend's, scale bar's or table's `textSize` (#2581), a
+    /// scale bar's `unitLabel` (its unit's abbreviation), a table's `sort` (none), and a profile's
+    /// `fill` (none), `min` and `max` (its samples' own).
     pub fn null_resets(&self, key: &str) -> bool {
         (self.takes_ink() && key == "color")
             || (matches!(self, ElementKind::Chart { .. }) && matches!(key, "title" | "barColor" | "max" | "barOutline"))
-            || (matches!(self, ElementKind::Legend { .. } | ElementKind::ScaleBar { .. } | ElementKind::Table { .. }) && key == "textSize")
+            || (matches!(
+                self,
+                ElementKind::Legend { .. } | ElementKind::ScaleBar { .. } | ElementKind::Table { .. } | ElementKind::Colorbar { .. }
+            ) && key == "textSize")
             || (matches!(self, ElementKind::ScaleBar { .. }) && key == "unitLabel")
+            || (matches!(self, ElementKind::Table { .. }) && key == "sort")
             || (self.is_profile() && matches!(key, "fill" | "min" | "max"))
     }
 
@@ -681,6 +856,11 @@ impl ElementKind {
         matches!(self, ElementKind::MapFrame { more_extents, .. } if !more_extents.is_empty())
     }
 
+    /// Whether it is a map frame that numbers its extent indicators (#3394).
+    pub fn numbers_extents(&self) -> bool {
+        matches!(self, ElementKind::MapFrame { extent_numbers: true, .. })
+    }
+
     /// Whether it is a map frame with section lines (#2863).
     pub fn has_sections(&self) -> bool {
         matches!(self, ElementKind::MapFrame { sections, .. } if !sections.is_empty())
@@ -710,6 +890,41 @@ impl ElementKind {
     pub fn table_uses_look(&self) -> bool {
         matches!(self, ElementKind::Table { fields, text_size, header, .. }
             if !fields.is_empty() || !is_table_text_pt(text_size) || !header)
+    }
+
+    /// Whether this is a table with its rows sorted or only the selected ones listed (#3409): an
+    /// older reader would draw the layer's first rows and save it again without.
+    pub fn table_uses_rows(&self) -> bool {
+        matches!(self, ElementKind::Table { sort, descending, selected_only, .. }
+            if sort.is_some() || *descending || *selected_only)
+    }
+
+    /// Whether this is a colorbar with its labels sized or their decimals chosen (#3437): an
+    /// older reader would draw it without and save it again without.
+    pub fn colorbar_uses_labels(&self) -> bool {
+        matches!(self, ElementKind::Colorbar { text_size, decimals, .. } if !is_colorbar_text_pt(text_size) || decimals.is_some())
+    }
+
+    /// The installed family a text, a north arrow's `N` or a scale bar's labels are set in by name.
+    pub fn named_font(&self) -> Option<&str> {
+        match self {
+            ElementKind::Text { font_name, .. } | ElementKind::NorthArrow { font_name, .. } | ElementKind::ScaleBar { font_name, .. } => {
+                font_name.as_deref()
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether this is a north arrow with a font of its own (#3467): an older reader would draw
+    /// its `N` in the sans and save it again without.
+    pub fn north_arrow_uses_font(&self) -> bool {
+        matches!(self, ElementKind::NorthArrow { font, font_name, .. } if !is_sans(font) || font_name.is_some())
+    }
+
+    /// Whether this is a scale bar with a font of its own (#3468): an older reader would draw its
+    /// labels in the sans and save it again without.
+    pub fn scale_bar_uses_font(&self) -> bool {
+        matches!(self, ElementKind::ScaleBar { font, font_name, .. } if !is_sans(font) || font_name.is_some())
     }
 
     /// Whether a chart uses what a chart had none of before (grouping, its statistic, its order,

@@ -431,7 +431,7 @@ pub(crate) fn in_place_overview(d: &rustgis_data::raster::Raster, tools_read_fil
     let (w, h) = (d.width, d.height);
     Some(if tools_read_file {
         format!(
-            "read in place: the map draws its {fw} × {fh} pixels as it needs them, and geoprocessing tools and the commands that make a raster read the file (at the finest level they can hold, GeoLibre tools whole), while statistics, histograms, plugin tools, Build Mosaic, Train Deep Learning Model and other raster commands read a {w} × {h} overview"
+            "read in place: the map draws its {fw} × {fh} pixels as it needs them, and geoprocessing tools and the commands that make a raster read the file (at the finest level they can hold, GeoLibre tools whole), while statistics, histograms, plugin tools, Build Mosaic, Train Deep Learning Model, Polygons to Raster's template grid and other raster commands read a {w} × {h} overview"
         )
     } else {
         format!(
@@ -1240,7 +1240,6 @@ pub struct Session {
     /// Where the requests a copy of the session makes for a model's run ahead go
     /// ([`cmd::workflows::ahead_on_copy`]): the session's own Diagnostics, as when they're made
     /// there. Its notices stay its own: the run there says them.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) requests_into: Option<rustgis_data::diagnostics::Capture>,
     /// A QGIS project's import prepared for the read about to run it on a copy, its logins opened
     /// before the read recorded the accounts (#2476): taken at once by that read.
@@ -1499,6 +1498,7 @@ impl Session {
             web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
         });
         let label_notices = project.take_read_notices(&crate::project::ALL_PARTS);
+        let open_layout = project.saved_open_layout();
         let mut session = Session {
             project,
             path: None,
@@ -1567,7 +1567,7 @@ impl Session {
             clipboard: None,
             layer_clipboard: None,
             keep_tool: false,
-            active_layout: None,
+            active_layout: open_layout,
             policy: Default::default(),
             document_assets: Default::default(),
             browse_origins: Default::default(),
@@ -1672,7 +1672,6 @@ impl Session {
             grids_ahead: None,
             #[cfg(not(target_arch = "wasm32"))]
             zones_ahead: None,
-            #[cfg(not(target_arch = "wasm32"))]
             requests_into: None,
             #[cfg(not(target_arch = "wasm32"))]
             import_opened: None,
@@ -2081,10 +2080,7 @@ impl Session {
     pub(crate) fn command_epilogue(&mut self, id: &str, params: &Value, run: impl FnOnce(&mut Self) -> CmdResult) -> CmdResult {
         let outermost = self.depth == 0;
         let _inputs = (outermost && self.log.on()).then(rustgis_data::provenance::Capture::start);
-        #[cfg(not(target_arch = "wasm32"))]
         let _diagnostic_scope = self.requests_into.as_ref().map_or_else(|| self.diagnostics.enter(), |c| c.enter());
-        #[cfg(target_arch = "wasm32")]
-        let _diagnostic_scope = self.diagnostics.enter();
         let source = self.registry.get(id).map(|spec| spec.id).or_else(|| id.starts_with(rustgis_plugins::PREFIX).then_some("Plugin"));
         // Restored on every path, including panics outside `guarded`, so a later notice is not
         // attributed to an aborted command. Mirrors the capture scope's restore-on-drop.
@@ -2566,6 +2562,7 @@ impl Session {
         let kept = !spec.atomic || matches!(res, Ok(Ok(_)));
         self.shared_steps.requested |= unchanged;
         self.shared_steps.edited |= moved || (spec.mutates && kept && !unchanged);
+        self.keep_open_layout();
         res.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
 
@@ -3584,9 +3581,7 @@ impl Session {
     /// restarts, an address it has no record of is read only from the internet, so the user's own
     /// on this computer or the local network is refused.
     fn say_public_only_full(&mut self) {
-        // A copy run ahead (`requests_into`, desktop only) leaves it for the session that takes
-        // its results.
-        #[cfg(not(target_arch = "wasm32"))]
+        // A copy run ahead (`requests_into`) leaves it for the session that takes its results.
         if self.requests_into.is_some() {
             return;
         }
@@ -3890,6 +3885,28 @@ impl Session {
     /// counted, erring towards a loss.
     pub fn losses_given(&self) -> &[(rustgis_data::loss::LossCode, u64)] {
         &self.losses_given
+    }
+
+    /// The losses given since `since_mark` (a [`Session::notice_mark`]) whose notices the queue no
+    /// longer keeps, with how many for each code: `given_before` is [`Session::losses_given`] as it
+    /// was when the mark was taken. Each code's count is what was given since, less the notices
+    /// still kept ([`Session::notices_since`]), so a front end that reports those notices and
+    /// these counts reports each loss once.
+    pub fn losses_not_kept(
+        &self,
+        since_mark: u64,
+        given_before: &[(rustgis_data::loss::LossCode, u64)],
+    ) -> Vec<(rustgis_data::loss::LossCode, u64)> {
+        let kept = self.notices_since(since_mark);
+        self.losses_given
+            .iter()
+            .filter_map(|&(code, given)| {
+                let was = given_before.iter().find(|(c, _)| *c == code).map_or(0, |(_, n)| *n);
+                let held = kept.iter().filter(|n| n.loss() == Some(code)).count() as u64;
+                let lost = given.saturating_sub(was).saturating_sub(held);
+                (lost > 0).then_some((code, lost))
+            })
+            .collect()
     }
 
     /// The notices given since `mark` was taken (those still kept): what a command said beside its
@@ -4374,11 +4391,20 @@ impl Session {
         self.layer_selection_of = active;
     }
 
-    /// Keeps `active_layer` pointing at a layer of the active map.
-    pub(crate) fn fix_active_layer(&mut self) {
+    /// Writes the open layout into the project, so a save carries it (#3446), after each command
+    /// and each step of one: a step may save. An index the project has no layout for is let go.
+    /// Writing it isn't an edit: [`Session::state`] doesn't change.
+    fn keep_open_layout(&mut self) {
         if self.active_layout.is_some_and(|i| i >= self.project.layouts.len()) {
             self.active_layout = None;
         }
+        self.project.open_layout = self.active_layout;
+    }
+
+    /// Keeps `active_layer` pointing at a layer of the active map and the other open items at
+    /// items the project has.
+    pub(crate) fn fix_active_layer(&mut self) {
+        self.keep_open_layout();
         if self.active_report.is_some_and(|i| i >= self.project.reports.len()) {
             self.active_report = None;
         }
@@ -4456,8 +4482,7 @@ impl Session {
     }
 
     /// Takes another session's extension choices (a copy that runs a model or script ahead, on
-    /// the desktop only).
-    #[cfg(not(target_arch = "wasm32"))]
+    /// the desktop, or draws a publication preview).
     pub(crate) fn set_extensions(&mut self, state: extensions::State) {
         self.extensions = state;
     }

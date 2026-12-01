@@ -50,7 +50,12 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     Panel sheet, up to three, each a value and its label), the sources and reference (each one per
     line, with its heading; the reference can be left out) and the accent colour, with an Edge
     sheet's paper (the texts' colour follows it as the sheet is made, which Page Color afterwards
-    doesn't change), then shows what was picked;
+    doesn't change), then shows what was picked. There **Preview** draws the sheet Create would
+    make, with Create's warnings under it, or its refusal in its place; no layout is made. In the
+    desktop app, and in the phone's desktop interface (More › Use the Desktop Interface), it
+    draws while the window stays usable, with **Cancel preview**; Preview waits for a cancelled
+    drawing to end. The drawing doesn't wait for tiles, cast shadows or legend pictures still on their way, and says so. The
+    picture goes when a choice, the project or the map's view changes; Preview draws it again;
     **Create** makes the layout as the menu does. **Insert Statistic**, on the texts and sources
     steps, adds a layer figure of the active map to the field the cursor was last in there (the note
     or the sources, where it was in none). The map extent is the view, the features one layer shows
@@ -299,11 +304,13 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   paper colour to match a coloured page.
 
 - **Map frames**: rectangle, circle and ellipse frames, or polygon and lasso frames drawn on the
-  page. Each frame shows a map of the project at its own centre and scale. Turn on **Pan/Zoom
-  Map** (Map Frames group, or a frame's properties) to drag inside frames to pan their maps and
-  turn the wheel to zoom them about the pointer; Esc turns it off. Without it, Shift-drag a frame
-  to pan its map. Double-click a frame to match the map view, or set the scale in its properties:
-  from the whole world down to site plans at 1:20, finds at 1:1 and 2:1 (a scale of 1:0.5).
+  page. The credits of a frame's tile layers are written inside its shape, their ends cut only
+  when they are wider than it. Each frame shows a map of the project at its own centre and
+  scale. Turn on **Pan/Zoom Map** (Map Frames group, or a frame's properties) to drag inside
+  frames to pan their maps and turn the wheel to zoom them about the pointer; Esc turns it off.
+  Without it, Shift-drag a frame to pan its map. Double-click a frame to match the map view, or
+  set the scale in its properties: from the whole world down to site plans at 1:20, finds at 1:1
+  and 2:1 (a scale of 1:0.5).
   A frame can be turned and tilted like the map view: a new frame, or one matched to the view,
   takes the view's bearing and pitch, and **Bearing** and **Pitch** in its properties (or
   `layout.update` with `bearing` and `pitch`) set them. Its north arrows turn with it. **Grid** draws a labelled graticule over a frame; **Section Lines** draws the traces of cross-sections; **Extent Indicator** outlines another frame's
@@ -324,7 +331,11 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   on `layout.addElement` (`kind` `extentIndicator`, with `of` the frame to outline), or
   `layout.update` with `"extentIndicator": {"color": "#555555", "width": 1}`. With several
   indicators, `of` says which: `{"of": 3, "width": 1}`, or `{"of": 3, "remove": true}`; `false`
-  removes them all. An outline breaks
+  removes them all. **Number them**, in the same section, draws 1, 2, 3… in their order at the
+  centre of each outline, in its colour, so a key map points to numbered detail maps; removing one
+  renumbers the rest, and an outline centred off the frame has no number (`layout.update` with
+  `"extentNumbers": true`). The frame keeps the setting when all its indicators are removed, so
+  the next one added is numbered. An outline breaks
   where the other frame's edge leaves the Earth (off a globe's disc, or past the edge of its
   projection's world) and runs up to it there, and where the overview's own projection can't show
   the place. An outline across the overview map's edge (on a world projection, the meridian
@@ -427,18 +438,25 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
 - **Map surrounds**: north arrow, scale bar, legend, colorbar, table frame (a layer's attribute table) and
   chart frame (a bar chart of a numeric field), plus a neatline or backdrop. A north arrow's
   properties pick its **Style** (classic arrow, compass rose, triangle or star) and its **Fill**
-  and **Outline** colours (`"style":"compass","fill":"#B91C1C"`). A scale bar's pick its
+  and **Outline** colours (`"style":"compass","fill":"#B91C1C"`), and the **Font** of its N
+  (sans-serif by default), with its **Fallback**, both chosen as a text's are (`"font":"serif"`,
+  or an installed family's name, with `"fallback"` if wanted). A scale bar's pick its
   **Style** (alternating bar, stepped line or single line), its **Units** (metres or kilometres
   to suit the scale, or kilometres, metres, miles or feet), its **Divisions** (1 to 10), each
-  labelled where there is room, its **Color** (the lines, the dark divisions and the labels), its
-  **Fill** (the alternating bar's light divisions) and its **Text size** (`"textSize"`, 4 to 100
+  labelled where there is room (the ends always are; where labels would touch, those between
+  are thinned evenly from zero, every second or third one and so on as the divisions after zero
+  allow, so a bar of seven divisions then labels only its ends), its **Color** (the lines, the
+  dark divisions and the labels), its **Fill** (the alternating bar's light divisions) and its
+  **Text size** (`"textSize"`, 4 to 100
   points, 8 by default; the room over the bar and between the labels follows, the bar keeps its
   length and height and moves down, and right, in its box to make room for larger labels, which
   reach no further past its top and left than the default size's, and `null` gives the default
-  back) (`"style":"line","units":"miles","divisions":2,"color":"#1F4E79","textSize":12`). A box too
+  back) and the **Font** of its numbers and unit (sans-serif by default), with its **Fallback**,
+  both chosen as a text's are; its labels are measured in it, a wider family taking more room
+  (`"style":"line","units":"miles","divisions":2,"color":"#1F4E79","textSize":12,"font":"serif"`). A box too
   small for its labels and bar (too short, which draws the bar below it, too narrow for its last
   label, or so narrow that a larger last label runs into the first), or a label that runs off the
-  page, is said when its place, size, text size, units, divisions or details change or its frame is
+  page, is said when its place, size, text size, units, divisions, details or font change or its frame is
   drawn at another scale, and an export reports it as cut off, as it does a text. A locked scale bar
   refuses a new text size, `null` included. It also takes the details printed maps commonly use: **Subdivisions** (0 to 10: the first
   division after zero cut into unlabelled parts), **Divisions before zero** (0 to 2, counted toward the ten in all, labelled with
@@ -632,6 +650,21 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     that order, and the others after them as the map draws them, a layer added to the map later
     among those. The map is not changed. `[]` returns to the map's order. A renamed layer keeps
     its place.
+  - **Column breaks** (`"columnBreaks"`): a legend shares its rows out among its columns by
+    itself, unless it is told which layers start one:
+    `layout.update {"element": 3, "columnBreaks": ["Rivers", "Roads"]}` draws what is listed before
+    Rivers in the first column, from Rivers in the second and from Roads in the third, up to six
+    columns. Layers are named as in `"layerOrder"`, and the columns follow the order the legend
+    lists them in. The first layer listed starts the first column anyway, and a layer the legend
+    doesn't list starts none; of layers sharing a name, only the first listed starts one. The
+    breaks set the columns, so `"columns"` above 1 and the fits that add columns are refused beside
+    them (send `"columns": 1` and `"fit": "manual"` in the same call to a legend that has them);
+    `"fit": "adjustSize"` still shrinks the text. A column taller than the box loses its last rows,
+    which is said. `[]` takes the breaks off. A renamed layer keeps its column. In the Format
+    pane, the ↵ check beside a layer in the Layers section starts a column at it; the first break
+    sets Columns to 1 and a fit that adds columns to the one that doesn't, in one undo step, and
+    both stay disabled while a break is set. **Remove Column Breaks**, under Columns, takes every
+    break off, one on a layer the legend no longer lists too.
   - **Labels**: a legend can show a layer under a label instead of its name, so a layer named for
     a plugin or a script (`BrasilData: Setores censitários 2022 (MG)`, `setores_mg_2022_clip`)
     reads well on the page while it keeps its name everywhere else. Scripts give
@@ -655,11 +688,19 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   **Title** (the units, such as `Elevation (m)`; the layer's name to start with; a title wider than the colorbar
   wraps at spaces onto more lines, with the bar under them), the
   **Orientation**, which side the **Labels** go on, how many **Ticks** a gradient labels (2 to
-  21, the ends included) and **Reverse** (high values first). An RGB raster or a hillshade
+  21, the ends included), the labels' **Text size** (4 to 100 points, 8 unless set; the bar makes
+  room for them), their **Decimals** (Automatic, or 0 to 6 with the thousands set apart and the
+  layout's decimal mark, never shortened to `K` or `M`; too few for the ticks' step repeats a
+  label) and **Reverse** (high values first). Where labels would touch, the first and last
+  that fit in the box are drawn and those between are thinned evenly, as on the scale bar, so an
+  end label that doesn't fit gives way to the next one that does; where even those two would
+  touch, only the one nearer the left, or the top, is drawn. Labels that don't fit in the box,
+  and an end left out because the two would touch, are said with the page's cut-off texts. An RGB
+  raster or a hillshade
   without a tint has no colour scale and shows a placeholder, as does a picked layer that was
   renamed or removed (it is kept by name, like a table or chart frame's layer) until another is
   picked. From a command:
-  `layout.addElement={"kind":"colorbar","layer":"DEM","title":"Elevation (m)","orientation":"vertical","ticks":3}`.
+  `layout.addElement={"kind":"colorbar","layer":"DEM","title":"Elevation (m)","orientation":"vertical","ticks":3,"textSize":12,"decimals":1}`.
 - **Shapes**: **Rectangle**, **Circle**, **Ellipse** and **Line** add a shape in the middle of
   the page, to frame, highlight or divide parts of it. The Line menu starts a horizontal, vertical
   or diagonal line; turn it to any angle with its rotation handle or properties.
@@ -870,12 +911,27 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   `layout.addElement` takes it too.
 - **Table frame**: a layer's attribute table. Its properties set the **Rows** (1 to 500), the
   **Text size** (4 to 100 points, 8 unless set; rows and columns follow it) and the **Header**, the
-  row of field names. It shows the layer's fields in their order, as many as its box holds;
-  `"fields"` picks which and their order, from a command:
+  row of field names. It shows the layer's fields in their order, as many as its box holds. The
+  **Columns** section below picks which and their order: tick or untick each field, and move a
+  ticked one with ▲ and ▼, each one undo step. Ticked fields are listed first, as drawn, and a
+  field ticked goes after them. **Select All** and **Select None** tick or untick every field
+  shown, one at least staying ticked, and **Reset** shows every field in the layer's order again.
+  Over eight fields **Filter fields** keeps those whose name contains the text, in any case; the
+  buttons and arrows then act on those. From a command, `"fields"` does the same:
   `layout.update={"element":6,"fields":["NAME","POP"],"textSize":10,"header":false}`. `"fields":[]`
   shows every field again, and another layer without fields of its own does too. A field removed or
   renamed afterwards keeps its column, headed by that name over a dash in every row, until the
-  layer has a field of exactly that name again, which the column then shows. When its box doesn't
+  layer has a field of exactly that name again, which the column then shows; a new list of
+  `"fields"` may still name it, spelled so. It lists the layer's first rows in the layer's order.
+  **Sort by** a field lists the first rows in that field's order instead: empty values first,
+  numbers by value, dates by instant, text ignoring case (then by case), equal values in the
+  layer's order; in a field holding several kinds of value, yes or no come first, then numbers,
+  dates and text. **Descending** turns it round. **Selected only** lists the layer's selected
+  features, and no rows while none is selected. From a command:
+  `layout.update={"element":6,"sort":"POP","descending":true,"selectedOnly":false}`, `"sort":null`
+  returning to the layer's order; another layer without a sort of its own drops it. A sort field
+  removed or renamed afterwards is kept by name and its rows come in the layer's order; a change
+  to the table's box or to what it lists says so, as an export and a report do. When its box doesn't
   hold the rows and columns it is asked to show, adding or changing the table says how many it
   shows, and so does an export or a report.
 - **Chart frame**: a bar chart of a layer of the frame's map. Its properties pick the **Layer**
@@ -1031,7 +1087,10 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   and line widths can differ from PNG/PDF and can
   change when edited. A picture standing for a whole element is clipped to its box;
   `layout.export` accepts `dpi` and `"allPages": false` for just the current PDF
-  page. **Print** opens the PDF in the system viewer on desktop; **Save Layout File** and
+  page. In the browser and on phones, **Export** opens a menu: pick the resolution (96, 150 or
+  300 dpi; 150 at first) and then **PDF**, **PNG** or **SVG**, which downloads the layout in that
+  format. The `ui.exportLayout` command takes the same choices as `"format"` and `"dpi"`.
+  **Print** opens the PDF in the system viewer on desktop; **Save Layout File** and
   **Import Layout** move layouts between projects (`.rgislayout`).
 - **Capture To Clipboard** copies an image of the current page at 192 dpi, with any text still being
   typed. A page that would pass 16 million pixels, or 12,000 pixels on a side, is copied at a lower
@@ -1043,6 +1102,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
 Select the main map frame, then **Publish › Map Frames › Map Series** and choose its index layer
 (tracts, for example). The series follows the layer's feature order. **Previous Page** and
 **Next Page** step through it; **Refresh** refits the current page after changes to the index layer.
+If a layer read in place holds only part of the index, use **Load All Features** in the Layers pane
+before setting up or using its series. An existing series keeps its settings when the project opens.
 
 Use `layout.series` to set a page-name field and margin; for example, on the active layout:
 

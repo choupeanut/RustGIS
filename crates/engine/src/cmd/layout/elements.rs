@@ -72,7 +72,10 @@ pub(in crate::cmd::layout) fn table_rows(p: &Value) -> Result<Option<usize>, Str
     }
 }
 
-pub(in crate::cmd::layout) const ONLY_TABLE_LOOK: &str = "only tables take fields and header";
+/// The keys only a table takes.
+pub(in crate::cmd::layout) const TABLE_ONLY_KEYS: [&str; 5] = ["fields", "header", "sort", "descending", "selectedOnly"];
+
+pub(in crate::cmd::layout) const ONLY_TABLE_LOOK: &str = "only tables take fields, header, sort, descending and selectedOnly";
 
 /// The field names a table is given as `"fields"`, when it's given (and not null): an error when
 /// it's not a list of names. [`table_columns`] reads them against its layer.
@@ -83,19 +86,27 @@ pub(in crate::cmd::layout) fn table_fields(p: &Value) -> Result<Option<Vec<&str>
 }
 
 /// `names` as the fields of `ds` they name, spelled as it spells them: an error for one it hasn't,
-/// or one named twice.
-pub(in crate::cmd::layout) fn table_columns(ds: &rustgis_data::Dataset, names: &[&str]) -> Result<Vec<String>, String> {
+/// or one named twice. A name the table already shows of this layer (`held`, spelled so) that no
+/// field is spelled as stays as it is, as the table keeps a field the layer loses and draws one
+/// added since under another case as lost too.
+pub(in crate::cmd::layout) fn table_columns(ds: &rustgis_data::Dataset, names: &[&str], held: &[String]) -> Result<Vec<String>, String> {
     let mut taken = std::collections::HashSet::new();
     names
         .iter()
-        .map(|name| {
-            let at = rustgis_map::layout::table_field(ds, name);
-            let (i, field) =
-                at.and_then(|i| ds.fields.get(i).map(|f| (i, f))).ok_or_else(|| format!("no field '{name}' in {}", ds.name))?;
-            if !taken.insert(i) {
-                return Err(format!("fields names '{}' twice", field.name));
+        .map(|&name| {
+            let exact = ds.fields.iter().find(|f| f.name == name);
+            let field = match exact {
+                Some(f) => f.name.as_str(),
+                None if held.iter().any(|h| h == name) => name,
+                None => rustgis_map::layout::table_field(ds, name)
+                    .and_then(|i| ds.fields.get(i))
+                    .map(|f| f.name.as_str())
+                    .ok_or_else(|| format!("no field '{name}' in {}", ds.name))?,
+            };
+            if !taken.insert(field) {
+                return Err(format!("fields names '{field}' twice"));
             }
-            Ok(field.name.clone())
+            Ok(field.to_string())
         })
         .collect()
 }
@@ -106,6 +117,21 @@ pub(in crate::cmd::layout) fn table_header(p: &Value) -> Result<Option<bool>, St
         Some(v) => crate::cmd::bool_value(v).map(Some).ok_or_else(|| "header must be true or false".to_string()),
         None => Ok(None),
     }
+}
+
+/// A table's switch `k`, when it's given (and not null): an error when it's not true or false.
+pub(in crate::cmd::layout) fn table_switch(p: &Value, k: &str) -> Result<Option<bool>, String> {
+    match p.get(k).filter(|v| !v.is_null()) {
+        Some(v) => crate::cmd::bool_value(v).map(Some).ok_or_else(|| format!("{k} must be true or false")),
+        None => Ok(None),
+    }
+}
+
+/// The field a table is given to sort by, when it's given (and not null), spelled as `ds` spells
+/// it: the one it already sorts that layer by (`held`) stays, as a column the layer lost does.
+pub(in crate::cmd::layout) fn table_sort(ds: &rustgis_data::Dataset, name: &str, held: Option<&str>) -> Result<String, String> {
+    let held = held.map(str::to_string).into_iter().collect::<Vec<_>>();
+    table_columns(ds, &[name], &held)?.pop().ok_or_else(|| format!("no field '{name}' in {}", ds.name))
 }
 
 /// A line's "dir": `default` when it's not given (or null), an error when it's not a direction's
@@ -287,21 +313,23 @@ pub(in crate::cmd::layout) fn held_rows(p: &Value) -> Option<String> {
     (n != kept).then(|| format!("rows {n} held to {kept} ({least} to {most})"))
 }
 
-/// Says the rows and columns the box of the table `id` of layout `li` leaves out (#3416),
-/// measured as [`super::text::text_fit_loss`] measures a text; nothing of another element.
+/// Says the rows and columns the box of the table `id` of layout `li` leaves out (#3416), and a
+/// sort field its layer no longer has (#3409), measured as [`super::text::text_fit_loss`] measures
+/// a text; nothing of another element.
 pub(in crate::cmd::layout) fn say_table_cut(s: &mut Session, li: usize, id: u32) {
     let Some(l) = s.project.layouts.get(li) else { return };
     // The counts don't depend on the resolution: the box, its columns and its rows scale with it.
     // Nothing is drawn here, so a layer read in place counts the rows it holds now.
     let mut cut = rustgis_render::layout::tables_cut(l, &s.project.maps, 300.0);
     cut.retain(|t| t.id == id);
-    if let Some(note) = rustgis_render::layout::table_cut_notice(&cut) {
+    for note in rustgis_render::layout::table_notices(&cut) {
         s.warn(note);
     }
 }
 
-/// What a table is given that changes what its box holds, or shows it.
-pub(in crate::cmd::layout) const TABLE_FIT_KEYS: [&str; 8] = ["w", "h", "rows", "fields", "textSize", "header", "layer", "visible"];
+/// What a table is given that changes what its box holds or the rows it lists, or shows it.
+pub(in crate::cmd::layout) const TABLE_FIT_KEYS: [&str; 11] =
+    ["w", "h", "rows", "fields", "textSize", "header", "sort", "descending", "selectedOnly", "layer", "visible"];
 
 /// Says what [`held_to_limits`] found, in one notice for the command `title`.
 pub(in crate::cmd::layout) fn say_held(s: &mut Session, title: &str, held: Vec<String>) {
@@ -333,10 +361,10 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     if kind == "profile" {
         return add_profile(s, p);
     }
-    if !matches!(kind, "legend" | "scaleBar" | "table") && p.get("textSize").is_some_and(|v| !v.is_null()) {
+    if !matches!(kind, "legend" | "scaleBar" | "table" | "colorbar") && p.get("textSize").is_some_and(|v| !v.is_null()) {
         return Err(ONLY_LAYOUT_TEXT_SIZE.into());
     }
-    if kind != "table" && (gives(p, "fields") || gives(p, "header")) {
+    if kind != "table" && TABLE_ONLY_KEYS.iter().any(|k| gives(p, k)) {
         return Err(ONLY_TABLE_LOOK.into());
     }
     if kind != "grid" && p.get("labelSize").is_some_and(|v| !v.is_null()) {
@@ -350,6 +378,9 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     }
     if kind != "legend" && gives(p, "layerOrder") {
         return Err(ONLY_LEGEND_ORDER.into());
+    }
+    if kind != "legend" && gives(p, "columnBreaks") {
+        return Err(ONLY_LEGEND_BREAKS.into());
     }
     if kind != "legend" && p.get("columns").is_some_and(|v| !v.is_null()) {
         return Err(ONLY_LEGEND_COLUMNS.into());
@@ -383,7 +414,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     }
     // A family is a text's: refused elsewhere, as a legend's left-out layers are, so a script
     // doesn't take it as applied.
-    if !matches!(kind, "text" | "dynamicText") && gives_font(p) {
+    if !matches!(kind, "text" | "dynamicText" | "northArrow" | "scaleBar") && gives_font(p) {
         return Err(ONLY_TEXT_FONT.into());
     }
     if kind != "rectangle" && p.get("radius").is_some_and(|v| !v.is_null()) {
@@ -402,7 +433,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     if !matches!(kind, "text" | "dynamicText") && gives_text_block(p) {
         return Err(ONLY_TEXT_BLOCK.into());
     }
-    if kind != "chart" && gives_chart_options_to(p, kind == "scaleBar") {
+    if kind != "chart" && gives_chart_options_to(p, matches!(kind, "scaleBar" | "colorbar")) {
         return Err(ONLY_CHART_OPTIONS.into());
     }
     if kind != "section" && (gives(p, "direction") || gives(p, "at")) {
@@ -481,6 +512,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             let exclude = legend_exclude(s, l, frame, p)?.unwrap_or_default();
             let layer_order = legend_layer_order(s, l, frame, p)?.unwrap_or_default();
             let columns = legend_columns_param(p)?.unwrap_or(1);
+            let column_breaks = legend_column_breaks(s, l, frame, p)?.unwrap_or_default();
             let labels = match legend_labels(s, l, frame, p)? {
                 Some(given) => with_labels(&BTreeMap::new(), given)?,
                 None => BTreeMap::new(),
@@ -496,6 +528,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             let show_counts = legend_counts_param(p)?.map_or(FeatureCounts::Hidden, FeatureCounts::from_shown);
             let subtitle = legend_subtitle_param(p)?.unwrap_or_default();
             let sizes = legend_sizes_param(p)?.unwrap_or_default();
+            columns_set_by_breaks((&column_breaks, true), (columns, true), (fit, true))?;
             (
                 "Legend",
                 place(p, l, (pw - 70.0, 45.0, 60.0, 80.0))?,
@@ -507,6 +540,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
                     show_no_data,
                     exclude,
                     layer_order,
+                    column_breaks,
                     columns,
                     labels,
                     color: ink,
@@ -544,6 +578,8 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
                 tick_side: tick_side(p)?.unwrap_or_default(),
                 reverse: b(p, "reverse").unwrap_or(false),
                 color: ink,
+                text_size: text_size_param(p, "textSize", COLORBAR_TEXT_PT)?.unwrap_or(COLORBAR_TEXT_PT),
+                decimals: given_decimals(p, usize::from(MAX_COLORBAR_DECIMALS))?.flatten(),
             };
             ("Colorbar", place(p, l, rect)?, k)
         }
@@ -585,12 +621,18 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             let layer = frame_layer_name(s, l, frame, p)?;
             let rows = table_rows(p)?.unwrap_or(12);
             let fields = match table_fields(p)? {
-                Some(names) => table_columns(frame_dataset(s, l, frame, &layer).ok_or("no such layer")?, &names)?,
+                Some(names) => table_columns(frame_dataset(s, l, frame, &layer).ok_or("no such layer")?, &names, &[])?,
                 None => Vec::new(),
             };
             let text_size = text_size_param(p, "textSize", TABLE_TEXT_PT)?.unwrap_or(TABLE_TEXT_PT);
             let header = table_header(p)?.unwrap_or(true);
-            let k = ElementKind::Table { frame, layer, rows, color: ink, fields, text_size, header };
+            let sort = match given_name(p, "sort", "a field's name")? {
+                Some(name) => Some(table_sort(frame_dataset(s, l, frame, &layer).ok_or("no such layer")?, name, None)?),
+                None => None,
+            };
+            let descending = table_switch(p, "descending")?.unwrap_or(false);
+            let selected_only = table_switch(p, "selectedOnly")?.unwrap_or(false);
+            let k = ElementKind::Table { frame, layer, rows, color: ink, fields, text_size, header, sort, descending, selected_only };
             ("Table Frame", place(p, l, (15.0, ph * 0.6, pw * 0.5, ph * 0.35))?, k)
         }
         "chart" => {
@@ -782,6 +824,13 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
         ElementKind::Text { font, font_name, bold, italic, .. } => {
             font_warning(*font, font_name.as_deref(), p.get("fallback").is_some_and(|v| !v.is_null()), (*bold, *italic))
         }
+        // Its `N` is bold; a call that gives no font is told nothing.
+        ElementKind::NorthArrow { font, font_name, .. } if gives_font(p) => {
+            font_warning(*font, font_name.as_deref(), p.get("fallback").is_some_and(|v| !v.is_null()), (true, false))
+        }
+        ElementKind::ScaleBar { font, font_name, .. } if gives_font(p) => {
+            font_warning(*font, font_name.as_deref(), p.get("fallback").is_some_and(|v| !v.is_null()), (false, false))
+        }
         _ => None,
     };
     // A colorbar with nothing to show says why, as a notice the app shows.
@@ -822,6 +871,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     }
     say_held(s, "Add Element", held);
     say_name_ignored(s, p, kind);
+    say_frame_ignored(s, p, kind);
     let mut out = json!({"element": id});
     if let Some(w) = warning {
         out["warning"] = json!(w);
@@ -899,6 +949,15 @@ pub(in crate::cmd::layout) fn border_style(p: &Value, kind: &ElementKind) -> Res
 fn say_name_ignored(s: &mut Session, p: &Value, kind: &str) {
     if gives(p, "name") {
         s.notify(format!("Add Element ignores \"name\" for a {kind}: only a section takes one (layout.update names an element)"), false);
+    }
+}
+
+/// Says a `frame` given a kind with no frame to read it for is ignored: taken rather than refused,
+/// as every release before took it with every kind (the ribbon sent one, and recorded steps may
+/// still), but not passed over without a word.
+fn say_frame_ignored(s: &mut Session, p: &Value, kind: &str) {
+    if gives(p, "frame") && !add_element_reads_frame(kind) {
+        s.notify(format!("Add Element ignores \"frame\": {kind} isn't drawn from a map frame"), false);
     }
 }
 
@@ -1066,13 +1125,23 @@ pub(in crate::cmd::layout) const ADD_GRID_KEYS: &[&str] = &[
 ];
 
 /// Keys `layout.addElement` takes of any kind though a kind may not read them, so its error does not
-/// list them: `frame`, which the ribbon sends with every kind (a text, picture, rectangle, ellipse,
-/// circle, line or arrow has no frame to read it for, so it is dropped there still), and `name`,
-/// which a kind that isn't a section says it ignores (`say_name_ignored`) rather than refuses.
+/// list them: `name`, which a kind that isn't a section says it ignores (`say_name_ignored`) rather
+/// than refuses, and `frame`, which a text, picture, rectangle, ellipse, circle, line or arrow has
+/// no frame to read for: it says so (`say_frame_ignored`), as steps recorded when the ribbon sent
+/// it with every kind still give it. The ribbon now sends it only to the kinds that read it
+/// ([`add_element_reads_frame`]).
 const ADD_ACCEPTED_KEYS: &[&str] = &["frame", "name"];
 
+/// Whether `layout.addElement` reads a `frame` for an element of `kind`: a north arrow, scale bar,
+/// legend, colorbar, table, chart, grid, extent indicator, section or profile does; the others
+/// ignore one, and say so.
+pub fn add_element_reads_frame(kind: &str) -> bool {
+    added_keys(kind).is_none_or(|(_, keys)| keys.contains(&"frame"))
+}
+
 /// Keys read by `layout.addElement` for a north arrow (#3074).
-const ADD_NORTH_ARROW_KEYS: &[&str] = &["layout", "kind", "frame", "x", "y", "w", "h", "background", "style", "fill", "outline"];
+const ADD_NORTH_ARROW_KEYS: &[&str] =
+    &["layout", "kind", "frame", "x", "y", "w", "h", "background", "style", "fill", "outline", "font", "fallback"];
 
 /// Keys read by `layout.addElement` for a scale bar (#3074).
 const ADD_SCALE_BAR_KEYS: &[&str] = &[
@@ -1097,6 +1166,8 @@ const ADD_SCALE_BAR_KEYS: &[&str] = &[
     "textSize",
     "color",
     "fill",
+    "font",
+    "fallback",
 ];
 
 /// Keys read by `layout.addElement` for a legend (#3074).
@@ -1116,6 +1187,7 @@ const ADD_LEGEND_KEYS: &[&str] = &[
     "showNoData",
     "exclude",
     "layerOrder",
+    "columnBreaks",
     "columns",
     "labels",
     "classLabels",
@@ -1144,6 +1216,8 @@ const ADD_COLORBAR_KEYS: &[&str] = &[
     "tickSide",
     "reverse",
     "color",
+    "textSize",
+    "decimals",
 ];
 
 /// Keys read by `layout.addElement` for a text or a dynamic text (#3074).
@@ -1175,8 +1249,25 @@ const ADD_TEXT_KEYS: &[&str] = &[
 const ADD_PICTURE_KEYS: &[&str] = &["layout", "kind", "x", "y", "w", "h", "background", "image", "path"];
 
 /// Keys read by `layout.addElement` for a table (#3074).
-const ADD_TABLE_KEYS: &[&str] =
-    &["layout", "kind", "frame", "x", "y", "w", "h", "background", "layer", "rows", "color", "fields", "textSize", "header"];
+const ADD_TABLE_KEYS: &[&str] = &[
+    "layout",
+    "kind",
+    "frame",
+    "x",
+    "y",
+    "w",
+    "h",
+    "background",
+    "layer",
+    "rows",
+    "color",
+    "fields",
+    "textSize",
+    "header",
+    "sort",
+    "descending",
+    "selectedOnly",
+];
 
 /// Keys read by `layout.addElement` for a chart (#3074).
 const ADD_CHART_KEYS: &[&str] = &[
@@ -1559,7 +1650,7 @@ mod tests {
         let err = s.run("layout.addElement", &json!({"kind": "northArrow", "bold": true})).unwrap_err();
         assert_eq!(
             err,
-            "layout.addElement: a north arrow takes no \"bold\" (it reads layout, kind, frame, x, y, w, h, background, style, fill, outline)"
+            "layout.addElement: a north arrow takes no \"bold\" (it reads layout, kind, frame, x, y, w, h, background, style, fill, outline, font, fallback)"
         );
 
         let err = s.run("layout.addElement", &json!({"kind": "rectangle", "angle": 30})).unwrap_err();
@@ -1587,8 +1678,28 @@ mod tests {
             let mut p = base;
             p["kind"] = json!(kind);
             p["layout"] = json!(0);
-            p["frame"] = json!(frame);
+            if super::add_element_reads_frame(kind) {
+                p["frame"] = json!(frame);
+            }
             s.run("layout.addElement", &p).unwrap_or_else(|e| panic!("{kind}: {e}"));
+        }
+
+        // A frame given a kind that has none to read it for (as steps recorded from the ribbon
+        // give it) is taken and said to be ignored; one given a kind that reads it says nothing.
+        for (kind, base, _) in added_kinds() {
+            let mut p = base;
+            p["kind"] = json!(kind);
+            p["frame"] = json!(frame);
+            let mark = s.notice_mark();
+            s.run("layout.addElement", &p).unwrap_or_else(|e| panic!("{kind}: {e}"));
+            let ignored = s.notices_since(mark).iter().any(|n| n.text.contains("ignores \"frame\""));
+            assert_eq!(ignored, !super::add_element_reads_frame(kind), "{kind}");
+        }
+        for kind in ["northArrow", "scaleBar", "legend", "colorbar", "table", "chart", "grid", "extentIndicator", "section", "profile"] {
+            assert!(super::add_element_reads_frame(kind), "{kind}");
+        }
+        for kind in ["text", "dynamicText", "picture", "rectangle", "ellipse", "circle", "line", "arrow"] {
+            assert!(!super::add_element_reads_frame(kind), "{kind}");
         }
 
         // Null counts as not given.
@@ -1607,8 +1718,8 @@ mod tests {
 
         // Every key a kind reads, each given a value it takes.
         let calls = [
-            json!({"kind": "northArrow", "layout": 0, "frame": frame, "x": 10, "y": 10, "w": 15, "h": 20, "style": "compass", "fill": "#112233", "outline": "#445566", "background": {"fill": "#FFFFFF"}}),
-            json!({"kind": "scaleBar", "frame": frame, "x": 10, "y": 10, "w": 60, "h": 12, "style": "stepped", "units": "miles", "divisions": 3, "subdivisions": 2, "divisionsBeforeZero": 1, "labelPosition": "below", "unitLabel": "mi", "unitLabelPosition": "afterBar", "fit": "adjustWidth", "decimals": 1, "textSize": 9, "color": "#112233", "fill": "#FFFFFF"}),
+            json!({"kind": "northArrow", "layout": 0, "frame": frame, "x": 10, "y": 10, "w": 15, "h": 20, "style": "compass", "fill": "#112233", "outline": "#445566", "font": "sans", "fallback": null, "background": {"fill": "#FFFFFF"}}),
+            json!({"kind": "scaleBar", "frame": frame, "x": 10, "y": 10, "w": 60, "h": 12, "style": "stepped", "units": "miles", "divisions": 3, "subdivisions": 2, "divisionsBeforeZero": 1, "labelPosition": "below", "unitLabel": "mi", "unitLabelPosition": "afterBar", "fit": "adjustWidth", "decimals": 1, "textSize": 9, "color": "#112233", "fill": "#FFFFFF", "font": "sans", "fallback": null}),
             json!({"kind": "legend", "frame": frame, "title": "T", "allClasses": true, "hideOther": true, "showNoData": true, "exclude": [], "layerOrder": [], "columns": 2, "labels": {}, "textSize": 8, "fit": "adjustSize", "showLayerNames": false, "showCounts": true, "sizes": "nested", "color": "#112233"}),
             json!({"kind": "colorbar", "frame": frame, "title": "T", "orientation": "vertical", "ticks": 3, "tickSide": "left", "reverse": true, "color": "#112233"}),
             json!({"kind": "text", "text": "A", "size": 14, "color": "#112233", "bold": true, "italic": true, "align": "center", "letterSpacing": 1, "font": "Some Family", "fallback": "serif", "rotation": 90, "wrap": true, "valign": "middle", "lineSpacing": 1.5, "case": "upper", "name": "ignored"}),

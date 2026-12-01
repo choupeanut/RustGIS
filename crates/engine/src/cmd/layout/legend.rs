@@ -8,6 +8,8 @@ pub(in crate::cmd::layout) const ONLY_LEGEND_NAMES: &str = "only legends take sh
 pub(in crate::cmd::layout) const ONLY_LEGEND_COUNTS: &str = "only legends take showCounts";
 /// A legend's order of layers given to another element.
 pub(in crate::cmd::layout) const ONLY_LEGEND_ORDER: &str = "only legends take layerOrder";
+/// The layers a legend starts its columns at, given to another element.
+pub(in crate::cmd::layout) const ONLY_LEGEND_BREAKS: &str = "only legends take columnBreaks";
 /// A fit given to an element that is neither a legend nor a scale bar, each of which reads `fit`
 /// as its own.
 pub(in crate::cmd::layout) const ONLY_FIT: &str = "only legends and scale bars take fit";
@@ -120,9 +122,10 @@ pub(in crate::cmd::layout) fn say_raster_keys(s: &mut Session, li: usize, id: u3
 /// and, in columns, at a text size of its own or under a fit, which can stop fitting, when its box
 /// or what it lists changes. A move changes neither.
 pub(in crate::cmd::layout) fn tells_legend_fit(kind: &ElementKind, p: &Value) -> bool {
-    let ElementKind::Legend { columns, text_size, fit, .. } = kind else { return false };
+    let ElementKind::Legend { columns, column_breaks, text_size, fit, .. } = kind else { return false };
     let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
-    let watched = *columns > 1 || *text_size != rustgis_map::layout::LEGEND_TEXT_PT || fit.kept() != LegendFit::Manual;
+    let watched =
+        *columns > 1 || !column_breaks.is_empty() || *text_size != rustgis_map::layout::LEGEND_TEXT_PT || fit.kept() != LegendFit::Manual;
     let refitted =
         ["w", "h", "title", "allClasses", "hideOther", "exclude", "layerOrder", "labels", "classLabels"].iter().any(|k| given(k));
     ["columns", "showNoData", "labels", "classLabels", "fit", "showLayerNames", "showCounts", "title", "subtitle", "sizes"]
@@ -130,6 +133,7 @@ pub(in crate::cmd::layout) fn tells_legend_fit(kind: &ElementKind, p: &Value) ->
         .any(|k| given(k))
         || p.get("textSize").is_some()
         || (watched && refitted)
+        || given("columnBreaks")
 }
 
 /// Says what a legend loses in its box, as `layout.publication` does for its own, or that it can't
@@ -147,6 +151,7 @@ pub(in crate::cmd::layout) fn say_legend_fit(s: &mut Session, li: usize, id: u32
         show_no_data,
         exclude,
         layer_order,
+        column_breaks,
         columns,
         labels,
         text_size,
@@ -174,6 +179,7 @@ pub(in crate::cmd::layout) fn say_legend_fit(s: &mut Session, li: usize, id: u32
     let (fit, layer_names, class_labels) = (fit.kept(), show_layer_names.shown(), class_labels.clone());
     let show_counts = show_counts.shown();
     let layer_order = layer_order.clone();
+    let column_breaks = column_breaks.clone();
     let sizes = *sizes;
     let found = shown
         .and_then(|(name, center, scale)| Some((s.project.maps.iter_mut().find(|m| m.name.eq_ignore_ascii_case(&name))?, center, scale)));
@@ -190,12 +196,14 @@ pub(in crate::cmd::layout) fn say_legend_fit(s: &mut Session, li: usize, id: u32
         text_size,
         exclude: &exclude,
         layer_order: &layer_order,
+        column_breaks: &column_breaks,
         labels: &labels,
         class_labels: &class_labels,
         show_counts,
         sizes,
     };
-    let measured = if fit == LegendFit::Manual {
+    // Broken into columns, how many it draws is the drawing's to say.
+    let measured = if fit == LegendFit::Manual && column_breaks.is_empty() {
         let n = rustgis_map::layout::legend_columns_in_range(columns);
         crate::render::layout::legend_size_asked_mm(map, at, &asked, n).map(|size| (n, overflows(size, room)))
     } else {
@@ -260,8 +268,8 @@ pub(in crate::cmd) fn say_unfitted_legends_in(
 /// What a scale bar is given that changes its labels (#2581): its text size (`null` included, which
 /// gives the default back), its units and divisions, which change what they say, and its details,
 /// which change its rows, its labels and the room they have (`null` included: a unit label given
-/// back is its abbreviation again).
-pub(in crate::cmd::layout) const BAR_FIT_KEYS: [&str; 10] = [
+/// back is its abbreviation again), and the font they are measured in.
+pub(in crate::cmd::layout) const BAR_FIT_KEYS: [&str; 12] = [
     "textSize",
     "units",
     "divisions",
@@ -272,6 +280,8 @@ pub(in crate::cmd::layout) const BAR_FIT_KEYS: [&str; 10] = [
     "unitLabelPosition",
     "decimals",
     "fit",
+    "font",
+    "fallback",
 ];
 
 /// The `"columns"` a legend is given, refused outside 1 to [`MAX_LEGEND_COLUMNS`]: the one reader
@@ -403,6 +413,43 @@ pub(in crate::cmd::layout) fn legend_exclude(
 ) -> Result<Option<Vec<String>>, String> {
     let Some(v) = p.get("exclude").filter(|v| !v.is_null()) else { return Ok(None) };
     excluded_layers(legend_map(input, l, frame)?, v).map(Some)
+}
+
+/// A legend's `columnBreaks` from `p` (#3445), read as [`legend_exclude`] reads its list: no more
+/// layers than it has columns after the first.
+pub(in crate::cmd::layout) fn legend_column_breaks(
+    input: &impl crate::cmd::InputSource,
+    l: &Layout,
+    frame: u32,
+    p: &Value,
+) -> Result<Option<Vec<String>>, String> {
+    let Some(v) = p.get("columnBreaks").filter(|v| !v.is_null()) else { return Ok(None) };
+    let names = listed_layers(legend_map(input, l, frame)?, v, "columnBreaks", "starts columns for")?;
+    if names.len() >= MAX_LEGEND_COLUMNS {
+        return Err(format!(
+            "a legend has at most {MAX_LEGEND_COLUMNS} columns: columnBreaks names {} layers at most",
+            MAX_LEGEND_COLUMNS - 1
+        ));
+    }
+    Ok(Some(names))
+}
+
+/// Refuses columns of its own, or a fit that adds them, beside the layers a legend starts its
+/// columns at: those set its columns. `breaks`, `columns` and `fit` are what the legend would end
+/// with, each with whether this command gave it; what a legend already held is refused only when
+/// the command gives it breaks.
+pub(in crate::cmd::layout) fn columns_set_by_breaks(
+    (breaks, breaks_given): (&[String], bool),
+    (columns, columns_given): (usize, bool),
+    (fit, fit_given): (LegendFit, bool),
+) -> Result<(), String> {
+    let adds = matches!(fit.kept(), LegendFit::AdjustColumns | LegendFit::AdjustColumnsAndSize);
+    if !breaks.is_empty() && (columns > 1 && (breaks_given || columns_given) || adds && (breaks_given || fit_given)) {
+        return Err(
+            r#"columnBreaks sets the legend's columns: give "columns": 1 and a fit that adds none, or take the breaks off with []"#.into(),
+        );
+    }
+    Ok(())
 }
 
 /// The layers of `map` that `v`, a legend's `exclude`, names, as the map spells them, each once.
