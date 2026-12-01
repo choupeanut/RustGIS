@@ -57,6 +57,9 @@ impl Project {
         if self.coordinate_system.is_some() || self.crs_from_first_layer {
             required.push(super::PROJECT_CRS);
         }
+        if self.saved_open_layout().is_some() {
+            required.push(super::PROJECT_OPEN_LAYOUT);
+        }
         // Saved symbology keeps its images too.
         if !required.contains(&"picture-markers") && self.styles.iter().any(|s| s.renderer.has_picture_markers()) {
             required.push("picture-markers");
@@ -172,6 +175,10 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-chart-facing", command_uses_chart_facing),
     ("layout-chart-outline", command_uses_chart_outline),
     ("layout-table-look", command_uses_table_look),
+    ("layout-table-rows", command_uses_table_rows),
+    ("layout-colorbar-labels", command_uses_colorbar_labels),
+    ("layout-north-arrow-font", command_uses_north_arrow_font),
+    ("layout-scale-bar-font", command_uses_scale_bar_font),
     ("blank-paper", command_uses_blank_paper),
     ("layout-frame-border", command_uses_frame_border),
     ("layout-section", command_uses_section),
@@ -183,6 +190,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-legend-subtitle", command_uses_legend_subtitle),
     ("layout-legend-nested-sizes", command_uses_legend_nested_sizes),
     ("layout-extent-indicators", command_uses_extent_indicators),
+    ("layout-extent-numbers", command_numbers_extents),
     ("layout-legend-order", command_uses_legend_order),
     ("layout-legend-column-breaks", command_uses_legend_column_breaks),
     ("layout-picture-source", command_uses_picture_source),
@@ -738,6 +746,33 @@ fn extent_indicators_features(e: &rustgis_map::layout::Element) -> bool {
     e.kind.has_more_extents()
 }
 
+/// A layout command that numbers a frame's extent indicators (#3394): an older reader ignores
+/// `extentNumbers`, and a frame saved with it, drawing no numbers. `false` and `null` ask for what
+/// it draws.
+fn command_numbers_extents(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.update" => params.get("extentNumbers") == Some(&Value::Bool(true)),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(params, &["\"extent_numbers\""], extent_numbers_features),
+        // It opens its `text` only, whatever else the step holds.
+        "project.openText" => params.get("text").and_then(Value::as_str).is_some_and(text_numbers_extents),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_numbers_extents)),
+        _ => false,
+    }
+}
+
+/// Whether a project's saved text requires `layout-extent-numbers`, as one saved would: its
+/// frames', its steps' and its notebooks'. Parsed only when the text names the key, either way it
+/// is written, may hide it ([`may_hide_a_key`]), or holds a step's base64 `data` ([`names_data`]).
+fn text_numbers_extents(text: &str) -> bool {
+    (["extent_numbers", "extentNumbers"].iter().any(|key| text.contains(key)) || may_hide_a_key(text) || names_data(text))
+        && Project::from_json(text).is_ok_and(|p| p.required_capabilities().contains(&"layout-extent-numbers"))
+}
+
+/// Whether a layout element is a map frame that numbers its extent indicators.
+fn extent_numbers_features(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.numbers_extents()
+}
+
 /// A layout command that nests a legend's sizes (#3347): an older reader ignores `sizes`, and a
 /// legend saved with it, drawing rows. `"rows"` and `null` ask for what it draws.
 fn command_uses_legend_nested_sizes(id: &str, params: &Value) -> bool {
@@ -1174,6 +1209,106 @@ fn command_uses_table_look(id: &str, params: &Value) -> bool {
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_table_look)),
         _ => false,
     }
+}
+
+fn tables_with_rows(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.table_uses_rows()
+}
+
+/// A layout command that sorts a table's rows or lists only the selected ones (#3409). No sort
+/// and both switches off need nothing on a new table; a saved `layout.update` isn't told what it
+/// changes, so any of the keys given requires it there, `"sort": null` aside.
+fn command_uses_table_rows(id: &str, params: &Value) -> bool {
+    let given = |k: &str| params.get(k).is_some_and(|v| !v.is_null());
+    let on = |k: &str| params.get(k).and_then(crate::cmd::bool_value) == Some(true);
+    match id {
+        "layout.addElement" => {
+            params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case("table"))
+                && (given("sort") || on("descending") || on("selectedOnly"))
+        }
+        "layout.update" => given("sort") || given("descending") || given("selectedOnly"),
+        "layout.import" | "report.existingTemplate" => {
+            imported_layout_uses(params, &["\"sort\"", "\"descending\"", "\"selected_only\""], tables_with_rows)
+        }
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_table_rows)),
+        _ => false,
+    }
+}
+
+fn colorbars_with_labels(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.colorbar_uses_labels()
+}
+
+/// A layout command that sizes a colorbar's labels or chooses their decimals (#3437). A saved
+/// `layout.update` isn't told what kind of element it changes: a `textSize` there needs
+/// `layout-text-size` and a number of `decimals` `layout-scale-bar-details`, and a reader with
+/// those but not this refuses either on a colorbar.
+fn command_uses_colorbar_labels(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" => {
+            params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case("colorbar"))
+                && (params.get("textSize").is_some_and(|v| !v.is_null() && v.as_f64() != Some(rustgis_map::layout::COLORBAR_TEXT_PT))
+                    || params
+                        .get("decimals")
+                        .is_some_and(|v| !v.is_null() && !v.as_str().is_some_and(|t| t.trim().eq_ignore_ascii_case("auto"))))
+        }
+        "layout.import" | "report.existingTemplate" => {
+            imported_layout_uses(params, &["\"text_size\"", "\"decimals\""], colorbars_with_labels)
+        }
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_colorbar_labels)),
+        _ => false,
+    }
+}
+
+fn north_arrows_with_font(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.north_arrow_uses_font()
+}
+
+/// A layout command that gives a north arrow a font (#3467). A saved `layout.update` isn't told
+/// what kind of element it changes (a text takes a font too), so it requires nothing here on
+/// purpose: a reader without this refuses a font on a north arrow when the step runs.
+fn command_uses_north_arrow_font(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" => adds_with_font(params, "northArrow"),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(params, &["\"font"], north_arrows_with_font),
+        // It opens its `text` only, whatever else the step holds.
+        "project.openText" => params.get("text").and_then(Value::as_str).is_some_and(|t| text_gives_font(t, "layout-north-arrow-font")),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_north_arrow_font)),
+        _ => false,
+    }
+}
+
+/// Whether a project's saved text requires the font `capability`, as one saved would: its
+/// elements', its steps' and its notebooks'. Parsed only when the text may name a font, may
+/// hide the key ([`may_hide_a_key`]) or holds a step's base64 `data` ([`names_data`]).
+fn text_gives_font(text: &str, capability: &str) -> bool {
+    (text.contains("font") || may_hide_a_key(text) || names_data(text))
+        && Project::from_json(text).is_ok_and(|p| p.required_capabilities().contains(&capability))
+}
+
+fn scale_bars_with_font(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.scale_bar_uses_font()
+}
+
+/// A layout command that gives a scale bar a font (#3468), read as
+/// [`command_uses_north_arrow_font`] reads a north arrow's.
+fn command_uses_scale_bar_font(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" => adds_with_font(params, "scaleBar"),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(params, &["\"font"], scale_bars_with_font),
+        "project.openText" => params.get("text").and_then(Value::as_str).is_some_and(|t| text_gives_font(t, "layout-scale-bar-font")),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_scale_bar_font)),
+        _ => false,
+    }
+}
+
+/// Whether a `layout.addElement` of a `kind` element gives it a family other than the sans.
+fn adds_with_font(params: &Value, kind: &str) -> bool {
+    params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case(kind))
+        && params
+            .get("font")
+            .and_then(Value::as_str)
+            .is_some_and(|f| rustgis_map::layout::FontFamily::from_name(f.trim()) != Some(rustgis_map::layout::FontFamily::Sans))
 }
 
 /// Whether a command carries its layout inline with an element `uses`, as `layout.import` and
@@ -1653,6 +1788,7 @@ fn project_needs_wkt(project: &Project) -> bool {
         next_table_id: _,
         gp_history: _,
         layouts: _,
+        open_layout: _,
         folders: _,
         styles: _,
         ramps: _,
@@ -1754,6 +1890,10 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(charts_facing), "layout-chart-facing"),
         (elements().any(charts_outlined), "layout-chart-outline"),
         (elements().any(tables_with_a_look), "layout-table-look"),
+        (elements().any(tables_with_rows), "layout-table-rows"),
+        (elements().any(colorbars_with_labels), "layout-colorbar-labels"),
+        (elements().any(north_arrows_with_font), "layout-north-arrow-font"),
+        (elements().any(scale_bars_with_font), "layout-scale-bar-font"),
         (elements().any(|e| e.kind.has_custom_border()), "layout-frame-border"),
         (elements().any(|e| e.kind.has_sections()), "layout-section"),
         (elements().any(|e| e.kind.is_profile()), "layout-profile"),
@@ -1764,6 +1904,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(legend_subtitle_features), "layout-legend-subtitle"),
         (elements().any(legend_nested_sizes_features), "layout-legend-nested-sizes"),
         (elements().any(extent_indicators_features), "layout-extent-indicators"),
+        (elements().any(extent_numbers_features), "layout-extent-numbers"),
         (elements().any(legend_orders_layers), "layout-legend-order"),
         (elements().any(legend_breaks_columns), "layout-legend-column-breaks"),
         (elements().any(pictures_with_files), "layout-picture-source"),
@@ -2152,6 +2293,7 @@ mod tests {
             (&["layout-chart-facing"], "layout.update", json!({"element": 1, "mirror": true})),
             (&["layout-chart-outline"], "layout.update", json!({"element": 1, "barOutline": {"width": 1}})),
             (&["layout-table-look"], "layout.update", json!({"element": 1, "header": false})),
+            (&["layout-table-rows"], "layout.update", json!({"element": 1, "selectedOnly": true})),
             (&["layout-scale-bar-details"], "layout.update", json!({"element": 1, "subdivisions": 2})),
             (&["blank-paper"], "map.basemap", json!({"name": "blank", "color": "#112233"})),
             (&["layout-frame-border"], "layout.update", json!({"element": 1, "border": {}})),
@@ -2165,6 +2307,7 @@ mod tests {
             (&["layout-legend-counts"], "layout.update", json!({"element": 1, "showCounts": true})),
             (&["layout-legend-nested-sizes"], "layout.update", json!({"element": 1, "sizes": "nested"})),
             (&["layout-extent-indicators"], "layout.addElement", json!({"kind": "extentIndicator", "frame": 1, "of": 2})),
+            (&["layout-extent-numbers"], "layout.update", json!({"element": 1, "extentNumbers": true})),
             (&["layout-legend-subtitle"], "layout.update", json!({"element": 1, "subtitle": "a"})),
             (&["layout-legend-order"], "layout.update", json!({"element": 1, "layerOrder": ["a"]})),
             (&["layout-legend-column-breaks"], "layout.update", json!({"element": 1, "columnBreaks": ["a"]})),
@@ -2237,6 +2380,9 @@ mod tests {
             (&["picture-markers", "svg-markers"], "layer.marker", json!({"image": svg})),
             (&[], "buffer", json!({"input": "Cities", "distance": 1})),
             (&[], "layout.addElement", chart),
+            (&["layout-colorbar-labels"], "layout.addElement", json!({"kind": "colorbar", "decimals": 2})),
+            (&["layout-north-arrow-font"], "layout.addElement", json!({"kind": "northArrow", "font": "serif"})),
+            (&["layout-scale-bar-font"], "layout.addElement", json!({"kind": "scaleBar", "font": "serif"})),
         ];
         let mut covered = std::collections::BTreeSet::new();
         for (capability, id, params) in samples {
@@ -2476,6 +2622,26 @@ mod tests {
         }
     }
 
+    /// A saved step that opens a project from its text requires `layout-extent-numbers` when that
+    /// project numbers a frame's outlines, header or not, in a script too; and nothing when it
+    /// doesn't.
+    #[test]
+    fn an_opened_project_that_numbers_outlines_requires_it() {
+        let text = include_str!("../../../schema/fixtures/layout_extent_numbers.rgis");
+        let mut project: Value = serde_json::from_str(text).unwrap();
+        project.as_object_mut().unwrap().remove("requires");
+        let on = project.to_string();
+        let off = on.replace("\"extent_numbers\":true", "\"extent_numbers\":false");
+        assert_ne!(on, off);
+        let needs =
+            |id: &str, params: Value| model_capabilities(&[ModelStep { tool: id.into(), params }], None).contains(&"layout-extent-numbers");
+        for (text, wanted) in [(&on, true), (&off, false), (&on.replace("extent_numbers", "extent\\u005fnumbers"), true)] {
+            assert_eq!(needs("project.openText", json!({"text": text})), wanted, "{text}");
+            let line = format!("project.openText {}", json!({"text": text}));
+            assert_eq!(needs("script.run", json!({"script": line})), wanted, "in a script: {text}");
+        }
+    }
+
     /// `report.existingTemplate` imports a layout file as `layout.import` does, so a step of it
     /// requires what a `layout.import` of the same file does (#3226), by `text` or by `data`. Every
     /// `layout_*` fixture is walked, so a capability added with one and read for `layout.import`
@@ -2518,6 +2684,10 @@ mod tests {
             "layout-chart-facing",
             "layout-chart-outline",
             "layout-table-look",
+            "layout-table-rows",
+            "layout-colorbar-labels",
+            "layout-north-arrow-font",
+            "layout-scale-bar-font",
             "layout-frame-border",
             "layout-text-size",
             "layout-scale-bar-details",
@@ -3643,6 +3813,208 @@ mod tests {
                 let saved = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
                 let expected = if required { json!(["layout-table-look"]) } else { Value::Null };
                 assert_eq!(saved.get("requires").cloned().unwrap_or(Value::Null), expected, "{id} {params}");
+            }
+        }
+    }
+
+    /// A table's sort and row switches (#3409) require `layout-table-rows`, in a saved layout and
+    /// in a saved command.
+    #[test]
+    fn table_rows_capability_follows_saved_layouts_and_commands() {
+        use rustgis_map::layout::ElementKind;
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/layout_table_rows.rgis")).unwrap();
+        let saved = serde_json::to_value(&fixture).unwrap();
+        assert_eq!(saved["requires"], json!(["layout-table-rows"]));
+        let mut clean = fixture;
+        for e in &mut clean.layouts[0].elements {
+            if let ElementKind::Table { sort, descending, selected_only, .. } = &mut e.kind {
+                (*sort, *descending, *selected_only) = (None, false, false);
+            }
+        }
+        let base = serde_json::to_value(&clean).unwrap();
+        assert!(base.get("requires").is_none(), "a plain table needs nothing");
+        for (id, params, required) in [
+            ("layout.addElement", json!({"kind": "table", "sort": "name"}), true),
+            ("layout.addElement", json!({"kind": "table", "descending": true}), true),
+            ("layout.addElement", json!({"kind": "table", "selectedOnly": true}), true),
+            ("layout.addElement", json!({"kind": "table", "sort": null, "descending": false, "selectedOnly": false}), false),
+            ("layout.update", json!({"element": 2, "descending": false}), true),
+            ("layout.update", json!({"element": 2, "sort": null, "selectedOnly": null}), false),
+            ("layout.import", json!({"text": saved["layouts"][0].to_string()}), true),
+            ("layout.import", json!({"text": base["layouts"][0].to_string()}), false),
+        ] {
+            let script = format!("{id}= {params}");
+            for value in [
+                json!([{"name": "Task", "steps": [{"title": "Table", "command": id, "params": params}]}]),
+                json!([{"name": "Script", "steps": [{"title": "Table", "command": "script.run", "params": {"script": script}}]}]),
+            ] {
+                let mut document = base.clone();
+                document["tasks"] = value;
+                let saved = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
+                let expected = if required { json!(["layout-table-rows"]) } else { Value::Null };
+                assert_eq!(saved.get("requires").cloned().unwrap_or(Value::Null), expected, "{id} {params}");
+            }
+        }
+    }
+
+    /// A colorbar's label size and decimals (#3437) require `layout-colorbar-labels`, in a saved
+    /// layout and in a saved command.
+    #[test]
+    fn colorbar_labels_capability_follows_saved_layouts_and_commands() {
+        use rustgis_map::layout::{COLORBAR_TEXT_PT, ElementKind};
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/layout_colorbar_labels.rgis")).unwrap();
+        let saved = serde_json::to_value(&fixture).unwrap();
+        assert_eq!(saved["requires"], json!(["layout-colorbar-labels"]));
+        let mut clean = fixture;
+        for e in &mut clean.layouts[0].elements {
+            if let ElementKind::Colorbar { text_size, decimals, .. } = &mut e.kind {
+                (*text_size, *decimals) = (COLORBAR_TEXT_PT, None);
+            }
+        }
+        let base = serde_json::to_value(&clean).unwrap();
+        assert!(base.get("requires").is_none(), "a plain colorbar needs nothing");
+        for (id, params, required) in [
+            ("layout.addElement", json!({"kind": "colorbar", "textSize": 12}), true),
+            ("layout.addElement", json!({"kind": "colorbar", "decimals": 0}), true),
+            ("layout.addElement", json!({"kind": "colorbar", "textSize": 8, "decimals": "auto"}), false),
+            ("layout.addElement", json!({"kind": "colorbar", "textSize": null, "decimals": null}), false),
+            ("layout.import", json!({"text": saved["layouts"][0].to_string()}), true),
+            ("layout.import", json!({"text": base["layouts"][0].to_string()}), false),
+        ] {
+            let script = format!("{id}= {params}");
+            for value in [
+                json!([{"name": "Task", "steps": [{"title": "Bar", "command": id, "params": params}]}]),
+                json!([{"name": "Script", "steps": [{"title": "Bar", "command": "script.run", "params": {"script": script}}]}]),
+            ] {
+                let mut document = base.clone();
+                document["tasks"] = value;
+                let saved = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
+                let has = saved["requires"].as_array().is_some_and(|r| r.contains(&json!("layout-colorbar-labels")));
+                assert_eq!(has, required, "{id} {params}");
+            }
+        }
+    }
+
+    /// A north arrow's font (#3467) requires `layout-north-arrow-font`, in a saved layout and in
+    /// a saved command.
+    #[test]
+    fn north_arrow_font_capability_follows_saved_layouts_and_commands() {
+        use rustgis_map::layout::{ElementKind, FontFamily};
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/layout_north_arrow_font.rgis")).unwrap();
+        let saved = serde_json::to_value(&fixture).unwrap();
+        assert_eq!(saved["requires"], json!(["layout-north-arrow-font"]));
+        let mut clean = fixture;
+        for e in &mut clean.layouts[0].elements {
+            if let ElementKind::NorthArrow { font, font_name, .. } = &mut e.kind {
+                (*font, *font_name) = (FontFamily::Sans, None);
+            }
+        }
+        let base = serde_json::to_value(&clean).unwrap();
+        assert!(base.get("requires").is_none(), "a plain north arrow needs nothing");
+        // Project texts a step opens: without the header an older reader would drop the font.
+        let mut headerless = saved.clone();
+        headerless.as_object_mut().unwrap().remove("requires");
+        let mut generic = headerless.clone();
+        generic["layouts"][0]["elements"][1]["kind"]["NorthArrow"].as_object_mut().unwrap().remove("font_name");
+        // Its key written with an escape, in a project whose name doesn't spell it.
+        let mut escaped = headerless.clone();
+        escaped["name"] = json!("Arrow");
+        let escaped = escaped.to_string().replace("\"font", "\"\\u0066ont");
+        let stepped = |params: Value| {
+            let mut p = base.clone();
+            p["tasks"] = json!([{"name": "Inner", "steps": [{"title": "Add", "command": "layout.addElement", "params": params}]}]);
+            p.to_string()
+        };
+        for (id, params, required) in [
+            ("project.openText", json!({"text": headerless.to_string()}), true),
+            ("project.openText", json!({"text": saved.to_string()}), true),
+            ("project.openText", json!({"text": generic.to_string()}), true),
+            ("project.openText", json!({"text": escaped}), true),
+            ("project.openText", json!({"text": stepped(json!({"kind": "northArrow", "font": "serif"}))}), true),
+            ("project.openText", json!({"text": stepped(json!({"kind": "text", "font": "serif"}))}), false),
+            ("project.openText", json!({"text": base.to_string()}), false),
+            // Left out on purpose: it names no element kind, and a text takes a font too.
+            ("layout.update", json!({"element": 2, "font": "serif"}), false),
+            ("layout.addElement", json!({"kind": "northArrow", "font": "serif"}), true),
+            ("layout.addElement", json!({"kind": "northArrow", "font": "DejaVu Serif"}), true),
+            ("layout.addElement", json!({"kind": "northArrow", "font": "sans-serif"}), false),
+            ("layout.addElement", json!({"kind": "northArrow", "font": null}), false),
+            ("layout.addElement", json!({"kind": "text", "font": "serif"}), false),
+            ("layout.import", json!({"text": saved["layouts"][0].to_string()}), true),
+            ("layout.import", json!({"text": base["layouts"][0].to_string()}), false),
+        ] {
+            let script = format!("{id} {params}");
+            for value in [
+                json!([{"name": "Task", "steps": [{"title": "Arrow", "command": id, "params": params}]}]),
+                json!([{"name": "Script", "steps": [{"title": "Arrow", "command": "script.run", "params": {"script": script}}]}]),
+            ] {
+                let mut document = base.clone();
+                document["tasks"] = value;
+                let saved = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
+                let has = saved["requires"].as_array().is_some_and(|r| r.contains(&json!("layout-north-arrow-font")));
+                assert_eq!(has, required, "{id} {params}");
+            }
+        }
+    }
+
+    /// A scale bar's font (#3468) requires `layout-scale-bar-font`, in a saved layout and in
+    /// a saved command.
+    #[test]
+    fn scale_bar_font_capability_follows_saved_layouts_and_commands() {
+        use rustgis_map::layout::{ElementKind, FontFamily};
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/layout_scale_bar_font.rgis")).unwrap();
+        let saved = serde_json::to_value(&fixture).unwrap();
+        assert_eq!(saved["requires"], json!(["layout-scale-bar-font"]));
+        let mut clean = fixture;
+        for e in &mut clean.layouts[0].elements {
+            if let ElementKind::ScaleBar { font, font_name, .. } = &mut e.kind {
+                (*font, *font_name) = (FontFamily::Sans, None);
+            }
+        }
+        let base = serde_json::to_value(&clean).unwrap();
+        assert!(base.get("requires").is_none(), "a plain scale bar needs nothing");
+        // Project texts a step opens: without the header an older reader would drop the font.
+        let mut headerless = saved.clone();
+        headerless.as_object_mut().unwrap().remove("requires");
+        let mut generic = headerless.clone();
+        generic["layouts"][0]["elements"][1]["kind"]["ScaleBar"].as_object_mut().unwrap().remove("font_name");
+        // Its key written with an escape, in a project whose name doesn't spell it.
+        let mut escaped = headerless.clone();
+        escaped["name"] = json!("Bar");
+        let escaped = escaped.to_string().replace("\"font", "\"\\u0066ont");
+        let stepped = |params: Value| {
+            let mut p = base.clone();
+            p["tasks"] = json!([{"name": "Inner", "steps": [{"title": "Add", "command": "layout.addElement", "params": params}]}]);
+            p.to_string()
+        };
+        for (id, params, required) in [
+            ("project.openText", json!({"text": headerless.to_string()}), true),
+            ("project.openText", json!({"text": saved.to_string()}), true),
+            ("project.openText", json!({"text": generic.to_string()}), true),
+            ("project.openText", json!({"text": escaped}), true),
+            ("project.openText", json!({"text": stepped(json!({"kind": "scaleBar", "font": "serif"}))}), true),
+            ("project.openText", json!({"text": stepped(json!({"kind": "text", "font": "serif"}))}), false),
+            ("project.openText", json!({"text": base.to_string()}), false),
+            // Left out on purpose: it names no element kind, and a text takes a font too.
+            ("layout.update", json!({"element": 2, "font": "serif"}), false),
+            ("layout.addElement", json!({"kind": "scaleBar", "font": "serif"}), true),
+            ("layout.addElement", json!({"kind": "scaleBar", "font": "DejaVu Serif"}), true),
+            ("layout.addElement", json!({"kind": "scaleBar", "font": "sans-serif"}), false),
+            ("layout.addElement", json!({"kind": "scaleBar", "font": null}), false),
+            ("layout.addElement", json!({"kind": "text", "font": "serif"}), false),
+            ("layout.import", json!({"text": saved["layouts"][0].to_string()}), true),
+            ("layout.import", json!({"text": base["layouts"][0].to_string()}), false),
+        ] {
+            let script = format!("{id} {params}");
+            for value in [
+                json!([{"name": "Task", "steps": [{"title": "Bar", "command": id, "params": params}]}]),
+                json!([{"name": "Script", "steps": [{"title": "Bar", "command": "script.run", "params": {"script": script}}]}]),
+            ] {
+                let mut document = base.clone();
+                document["tasks"] = value;
+                let saved = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
+                let has = saved["requires"].as_array().is_some_and(|r| r.contains(&json!("layout-scale-bar-font")));
+                assert_eq!(has, required, "{id} {params}");
             }
         }
     }

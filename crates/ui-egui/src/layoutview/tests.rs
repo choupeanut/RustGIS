@@ -35,7 +35,18 @@ fn inked(paper: Rgba, background: Option<Rgba>, under: impl FnOnce(&mut Layout),
     let id = layout.add(
         "Table",
         (10.0, 10.0, 40.0, 40.0),
-        ElementKind::Table { frame: 1, layer: "Cities".into(), rows: 3, color: None, fields: Vec::new(), text_size: 8.0, header: true },
+        ElementKind::Table {
+            frame: 1,
+            layer: "Cities".into(),
+            rows: 3,
+            color: None,
+            fields: Vec::new(),
+            text_size: 8.0,
+            header: true,
+            sort: None,
+            descending: false,
+            selected_only: false,
+        },
     );
     layout.element_mut(id).unwrap().background = background.map(Background::filled);
     over(&mut layout);
@@ -1460,6 +1471,127 @@ fn a_text_element_takes_italic_alignment_and_spacing() {
     assert_eq!(said, !rustgis_engine::render::fonts::serif_available());
 }
 
+/// A north arrow's Font in the Format pane (#3467): Serif picked from the list is stored as one
+/// undoable step.
+#[test]
+fn a_north_arrows_font_is_picked_in_the_format_pane() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    use rustgis_engine::map::layout::{ElementKind, FontFamily};
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Compass"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let arrow = app.session.project.layouts[li].elements.iter().find(|e| e.name == "North Arrow").unwrap().id;
+    app.layout.selected = Some(arrow);
+    let family = move |app: &RustGisApp| match &app.session.project.layouts[li].element(arrow).unwrap().kind {
+        ElementKind::NorthArrow { font, .. } => *font,
+        other => panic!("{other:?}"),
+    };
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 900.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            with_format(app, ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    assert_eq!(family(h.state()), FontFamily::Sans);
+    h.get_by_role_and_label(Role::ComboBox, "Font").click();
+    h.run_steps(2);
+    h.get_by_label("Serif").click();
+    h.run_steps(3);
+    assert_eq!(family(h.state()), FontFamily::Serif);
+    // Said where no serif is installed, and only there.
+    let said = h.query_by_label_contains("No serif font is installed").is_some();
+    assert_eq!(said, !rustgis_engine::render::fonts::serif_available());
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(family(h.state()), FontFamily::Sans, "one step undoes it");
+}
+
+/// A scale bar's Font in the Format pane (#3468): Serif picked from the list is stored as one
+/// undoable step.
+#[test]
+fn a_scale_bars_font_is_picked_in_the_format_pane() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    use rustgis_engine::map::layout::{ElementKind, FontFamily};
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Scale"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let bar = app.session.project.layouts[li].elements.iter().find(|e| e.name == "Scale Bar").unwrap().id;
+    app.layout.selected = Some(bar);
+    let family = move |app: &RustGisApp| match &app.session.project.layouts[li].element(bar).unwrap().kind {
+        ElementKind::ScaleBar { font, .. } => *font,
+        other => panic!("{other:?}"),
+    };
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 900.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            with_format(app, ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    assert_eq!(family(h.state()), FontFamily::Sans);
+    h.get_by_role_and_label(Role::ComboBox, "Font").click();
+    h.run_steps(2);
+    h.get_by_label("Serif").click();
+    h.run_steps(3);
+    assert_eq!(family(h.state()), FontFamily::Serif);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(family(h.state()), FontFamily::Sans, "one step undoes it");
+}
+
+/// A family this computer hasn't doesn't widen a scale bar's Format pane (#3468): its long name
+/// is cut in the list and its note wraps in the column the pane already has.
+#[test]
+fn a_scale_bars_missing_font_does_not_widen_the_format_pane() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Scale"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let bar = app.session.project.layouts[li].elements.iter().find(|e| e.name == "Scale Bar").unwrap().id;
+    app.layout.selected = Some(bar);
+    // The families indexed, so a name is shown as not installed from the first frame.
+    rustgis_engine::render::families::installed();
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(320.0, 1100.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            with_format(app, ui);
+        },
+        app,
+    );
+    h.run_steps(4);
+    // The right edge of the pane's column of fields, as the unit label's field fills it.
+    let column = h.get_by_role_and_label(Role::TextInput, "Unit label").rect().right();
+    let change = json!({"element": bar, "font": "A Family Nobody Has Installed 3468", "fallback": "serif"});
+    h.state_mut().run("layout.update", change).unwrap();
+    h.run_steps(4);
+    for rect in [
+        h.get_by_role_and_label(Role::ComboBox, "Font").rect(),
+        h.get_by_label_contains("This font isn't installed here").rect(),
+        h.get_by_role_and_label(Role::TextInput, "Unit label").rect(),
+    ] {
+        assert!(rect.right() <= column + 0.5, "{rect:?} past {column}");
+    }
+}
+
 /// A text element's "Wrap to the box" (#2346): off as it is added, on when ticked, as one
 /// undoable step, and off again.
 #[test]
@@ -1679,6 +1811,52 @@ fn a_table_takes_its_header_and_text_size_in_the_format_pane() {
     h.run();
     assert_eq!(size(&h), 14.0);
     assert_eq!(h.state().session.undo_depth(), undo + 1, "one step");
+}
+
+/// A colorbar's text size is typed and its decimals picked in the Format pane through
+/// layout.update, each one undo step (#3437).
+#[test]
+fn a_colorbar_takes_its_text_size_and_decimals_in_the_format_pane() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    use rustgis_engine::map::layout::ElementKind;
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Keyed", "template": "map"})).unwrap();
+    let bar = app.run("layout.addElement", json!({"kind": "colorbar"})).unwrap()["element"].as_u64().unwrap() as u32;
+    let li = app.session.active_layout.unwrap();
+    app.layout.selected = Some(bar);
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 900.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            with_format(app, ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    let set = |h: &egui_kittest::Harness<'_, RustGisApp>| match &h.state().session.project.layouts[li].element(bar).unwrap().kind {
+        ElementKind::Colorbar { text_size, decimals, .. } => (*text_size, *decimals),
+        _ => panic!("a colorbar"),
+    };
+    let undo = h.state().session.undo_depth();
+    h.get_by_role_and_label(Role::SpinButton, "Text size").focus();
+    h.run();
+    h.event(egui::Event::Text("14".into()));
+    h.run();
+    h.key_press(egui::Key::Enter);
+    h.run();
+    assert_eq!(set(&h), (14.0, None));
+    assert_eq!(h.state().session.undo_depth(), undo + 1, "one step");
+    h.get_by_role_and_label(Role::ComboBox, "Decimals").click_accesskit();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "2").click_accesskit();
+    h.run_steps(3);
+    assert_eq!(set(&h), (14.0, Some(2)));
+    assert_eq!(h.state().session.undo_depth(), undo + 2, "one step");
 }
 
 /// A scale bar's details are set in the Format pane through layout.update, each one undo step.
@@ -2149,6 +2327,44 @@ fn an_overview_frame_removes_one_of_several_extent_indicators() {
     assert_eq!(left.iter().map(|i| i.of).collect::<Vec<_>>(), [main]);
     assert!(h.query_by_label("Extent Indicator").is_some(), "one again");
     assert_eq!(h.get_all_by_label("Remove Extent Indicator").count(), 1);
+}
+
+/// A frame with an extent indicator has a "Number them" box (#3394), which numbers its outlines;
+/// without one it has none.
+#[test]
+fn an_overview_frame_numbers_its_extent_indicators() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Overview"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let main = app.session.project.layouts[li].first_frame().unwrap();
+    let inset = app.run("layout.addFrame", json!({"x": 200, "y": 150, "w": 60, "h": 40})).unwrap()["element"].as_u64().unwrap() as u32;
+    app.layout.selected = Some(inset);
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 1100.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            with_format(app, ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    assert!(h.query_by_label("Number them").is_none(), "nothing to number yet");
+    h.state_mut().run("layout.addElement", json!({"kind": "extentIndicator", "frame": inset, "of": main})).unwrap();
+    h.run_steps(3);
+    let numbered = |app: &RustGisApp| {
+        serde_json::to_value(&app.session.project.layouts[li].element(inset).unwrap().kind).unwrap()["MapFrame"]["extent_numbers"] == true
+    };
+    h.get_by_label("Number them").click();
+    h.run_steps(3);
+    assert!(numbered(h.state()));
+    h.get_by_label("Number them").click();
+    h.run_steps(3);
+    assert!(!numbered(h.state()), "and off again");
 }
 
 /// A frame's Section Lines section (#2863) adds one each way, renames it, says one isn't drawn
@@ -3046,6 +3262,10 @@ fn a_legends_layer_filter_finds_its_own_text() {
         assert!(h.query_by_role_and_label(Role::CheckBox, "Waterways (Rivers)").is_some(), "{typed}");
         assert!(h.query_by_role_and_label(Role::CheckBox, "Cities").is_none(), "{typed}");
     }
+    // Its own text or its name, not the two as the row shows them.
+    type_layer_filter(&mut h, "(riv");
+    assert!(h.query_by_label("No layers match your search.").is_some());
+    type_layer_filter(&mut h, "river");
     // The layer keeps its name for every legend and command, so its box sets `labels` under it.
     h.get_by_label("Show the labels of Rivers").click();
     h.run_steps(3);
@@ -4074,4 +4294,295 @@ fn the_layout_view_checks_its_pictures_once_a_change() {
     h.run_steps(3);
     assert_eq!(said(&h), 2, "a change checks them again");
     assert_eq!(h.state().layout.pictures_checked, Some((li, h.state().session.revision)));
+}
+
+/// A refused series read must not turn the chart's fallback reach into a saved maximum.
+#[test]
+fn a_chart_keeps_automatic_maximum_when_its_series_cannot_be_read() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Charts", "template": "map"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    app.run("layout.series", json!({"layer": "Countries"})).unwrap();
+    let id = app.run("layout.addElement", json!({"kind": "chart", "layer": "Countries", "field": "pop_est"})).unwrap()["element"]
+        .as_u64()
+        .unwrap() as u32;
+    app.layout.selected = Some(id);
+    // Model a partial retained index; the engine tests exercise actual source windows.
+    app.session.map_mut().layers.iter_mut().find(|l| l.name == "Countries").unwrap().dataset.windowed = true;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(420.0, 1800.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            let layout = app.session.project.layouts[li].clone();
+            egui::ScrollArea::vertical().show(ui, |ui| super::properties(app, ui, &layout, li));
+        },
+        app,
+    );
+    let maximum = |h: &egui_kittest::Harness<RustGisApp>| match &h.state().session.project.layouts[li].element(id).unwrap().kind {
+        ElementKind::Chart { max, .. } => *max,
+        _ => panic!("a chart"),
+    };
+    h.run_steps(2);
+    let mark = h.state().session.notice_mark();
+    h.get_by_role_and_label(Role::CheckBox, "Maximum").click();
+    h.run_steps(3);
+    assert_eq!(maximum(&h), None, "a refused read must not persist the 100 fallback");
+    assert!(h.state().session.notices_since(mark).iter().any(|n| n.text.contains("Load All Features")));
+    h.state_mut().session.map_mut().layers.iter_mut().find(|l| l.name == "Countries").unwrap().dataset.windowed = false;
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::CheckBox, "Maximum").click();
+    h.run_steps(3);
+    assert!(maximum(&h).is_some_and(|n| n > 100.0), "complete data supplies its actual reach");
+}
+
+/// With column breaks set, the Format pane's Columns box and the fits that add columns are
+/// disabled, as the command refuses them (#3445); the other fits stay pickable.
+#[test]
+fn a_legends_column_breaks_disable_columns_and_the_fits_that_add_them() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{NodeT, Queryable};
+    use rustgis_engine::map::layout::ElementKind;
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Key", "template": "map"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let legend = app.session.project.layouts[li].elements.iter().find(|e| matches!(e.kind, ElementKind::Legend { .. })).unwrap().id;
+    app.layout.selected = Some(legend);
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 900.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            with_format(app, ui);
+        },
+        app,
+    );
+    let disabled = |h: &mut egui_kittest::Harness<'_, RustGisApp>| {
+        h.run_steps(3);
+        let columns = h.get_by_role_and_label(Role::SpinButton, "Columns").accesskit_node().is_disabled();
+        h.get_by_role_and_label(Role::ComboBox, "Fit").click();
+        h.run_steps(2);
+        let fits = ["Manual", "Shrink the text", "Add columns", "Add columns, then shrink the text"]
+            // The combo shows the current fit's text too: the last of the two is its row.
+            .map(|item| h.query_all_by_label(item).last().unwrap().accesskit_node().is_disabled());
+        h.key_press(egui::Key::Escape);
+        h.run_steps(3);
+        (columns, fits)
+    };
+    assert_eq!(disabled(&mut h), (false, [false; 4]), "without breaks, as ever");
+    h.state_mut().run("layout.update", json!({"element": legend, "columnBreaks": ["Rivers"]})).unwrap();
+    let depth = h.state().session.undo_depth();
+    assert_eq!(disabled(&mut h), (true, [false, false, true, true]));
+    assert_eq!(h.state().session.undo_depth(), depth, "showing them sends nothing");
+    h.state_mut().run("layout.update", json!({"element": legend, "columnBreaks": []})).unwrap();
+    assert_eq!(disabled(&mut h), (false, [false; 4]), "the breaks taken off");
+}
+
+/// The sample's layers, as a legend draws them, with `more` copies of the first to reach past the
+/// column limit, and its legend selected in the Format pane with the Layers section open.
+fn a_legend_to_break(more: usize) -> (egui_kittest::Harness<'static, RustGisApp>, usize, u32, Vec<String>) {
+    use egui_kittest::kittest::Queryable;
+    use rustgis_engine::map::Drawn;
+    use rustgis_engine::map::layout::ElementKind;
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Key", "template": "map"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let legend = app.session.project.layouts[li].elements.iter().find(|e| matches!(e.kind, ElementKind::Legend { .. })).unwrap().id;
+    for i in 0..more {
+        let mut layer = app.session.map().layers[0].clone();
+        layer.name = format!("Copy {i}");
+        app.session.map_mut().layers.push(layer);
+    }
+    let map = app.session.map();
+    let drawn: Vec<String> = map
+        .stack()
+        .into_iter()
+        .map(|d| match d {
+            Drawn::Layer(i) => map.layers[i].name.clone(),
+            Drawn::Tile(i) => map.tiles[i].name.clone(),
+        })
+        .collect();
+    app.layout.selected = Some(legend);
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 1400.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            with_format(app, ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    h.get_by_label("Layers").click();
+    h.run_steps(10);
+    (h, li, legend, drawn)
+}
+
+/// A legend's column breaks, columns and fit.
+fn legend_breaks(
+    h: &egui_kittest::Harness<'_, RustGisApp>,
+    li: usize,
+    legend: u32,
+) -> (Vec<String>, usize, rustgis_engine::map::layout::LegendFit) {
+    match &h.state().session.project.layouts[li].element(legend).unwrap().kind {
+        rustgis_engine::map::layout::ElementKind::Legend { column_breaks, columns, fit, .. } => (column_breaks.clone(), *columns, *fit),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The «starts a column» check of `name`: whether it's ticked, and whether it's disabled.
+fn break_check(h: &egui_kittest::Harness<'_, RustGisApp>, name: &str) -> (bool, bool) {
+    use egui::accesskit::{Role, Toggled};
+    use egui_kittest::kittest::{NodeT, Queryable};
+    let label = format!("{name} starts a column");
+    let node = h.get_by_role_and_label(Role::CheckBox, &label);
+    let node = node.accesskit_node();
+    (node.toggled() == Some(Toggled::True), node.is_disabled())
+}
+
+fn press_break(h: &mut egui_kittest::Harness<'_, RustGisApp>, name: &str) {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    h.get_by_role_and_label(Role::CheckBox, &format!("{name} starts a column")).click();
+    h.run_steps(3);
+}
+
+/// Each layer's check in the Layers section starts a column at it, or stops, in one undo step, the
+/// breaks written in the order drawn (#3445). Opening and filtering send nothing.
+#[test]
+fn a_legends_layers_start_columns_from_the_format_pane() {
+    let (mut h, li, legend, drawn) = a_legend_to_break(0);
+    let depth = h.state().session.undo_depth();
+    for name in &drawn {
+        assert_eq!(break_check(&h, name), (false, name == &drawn[0]), "{name}");
+    }
+    assert_eq!(h.state().session.undo_depth(), depth, "opening sends nothing");
+    press_break(&mut h, &drawn[2]);
+    assert_eq!(legend_breaks(&h, li, legend).0, [drawn[2].clone()]);
+    assert_eq!(h.state().session.undo_depth(), depth + 1);
+    press_break(&mut h, &drawn[1]);
+    assert_eq!(legend_breaks(&h, li, legend).0, drawn[1..3]);
+    assert_eq!(break_check(&h, &drawn[1]), (true, false));
+    press_break(&mut h, &drawn[1]);
+    assert_eq!(legend_breaks(&h, li, legend).0, [drawn[2].clone()]);
+    press_break(&mut h, &drawn[2]);
+    assert!(legend_breaks(&h, li, legend).0.is_empty());
+    assert_eq!(h.state().session.undo_depth(), depth + 4);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.run_steps(3);
+    assert_eq!(break_check(&h, &drawn[2]), (true, false), "undone");
+}
+
+/// The first break takes the columns and a fit that adds them with it, in the one step.
+#[test]
+fn a_legends_first_break_takes_its_columns_and_fit_in_one_step() {
+    use rustgis_engine::map::layout::LegendFit;
+    for (fit, kept) in [("adjustColumns", LegendFit::Manual), ("adjustColumnsAndSize", LegendFit::AdjustSize)] {
+        let (mut h, li, legend, drawn) = a_legend_to_break(0);
+        h.state_mut().run("layout.update", json!({"element": legend, "columns": 3, "fit": fit})).unwrap();
+        h.run_steps(3);
+        let before = legend_breaks(&h, li, legend);
+        let depth = h.state().session.undo_depth();
+        press_break(&mut h, &drawn[1]);
+        assert_eq!(legend_breaks(&h, li, legend), (vec![drawn[1].clone()], 1, kept), "{fit}");
+        assert_eq!(h.state().session.undo_depth(), depth + 1, "{fit}");
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        h.run_steps(3);
+        assert_eq!(legend_breaks(&h, li, legend), before, "{fit}");
+    }
+}
+
+/// The unticked checks that can't start a column are disabled: a layer left out, the first listed,
+/// and the rest once five hold a break. A break goes with its layer as it moves, one already set can
+/// always come off, and Reset leaves them.
+#[test]
+fn a_legends_break_checks_are_disabled_where_no_column_can_start() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let (mut h, li, legend, drawn) = a_legend_to_break(4);
+    assert!(drawn.len() >= 7, "{drawn:?}");
+    // The top layer left out: the next is the first listed.
+    h.get_by_role_and_label(Role::CheckBox, &drawn[0]).click();
+    h.run_steps(3);
+    assert_eq!(break_check(&h, &drawn[0]), (false, true), "left out");
+    assert_eq!(break_check(&h, &drawn[1]), (false, true), "first listed");
+    for name in &drawn[2..7] {
+        press_break(&mut h, name);
+    }
+    assert_eq!(legend_breaks(&h, li, legend).0, drawn[2..7]);
+    h.get_by_role_and_label(Role::CheckBox, &drawn[0]).click();
+    h.run_steps(3);
+    assert_eq!(break_check(&h, &drawn[1]), (false, true), "at the limit");
+    assert_eq!(break_check(&h, &drawn[2]), (true, false), "one set can be taken off");
+    // Moved to the top, a layer keeps its break and its check is disabled.
+    for _ in 0..2 {
+        h.get_by_label(&format!("Move {} up", drawn[2])).click();
+        h.run_steps(3);
+    }
+    assert_eq!(break_check(&h, &drawn[2]), (true, false), "first, its break kept");
+    // Left out, it keeps its break too, still to be taken off.
+    h.get_by_role_and_label(Role::CheckBox, &drawn[3]).click();
+    h.run_steps(3);
+    assert_eq!(break_check(&h, &drawn[3]), (true, false), "left out, its break kept");
+    h.get_by_label("Reset").click();
+    h.run_steps(3);
+    assert_eq!(legend_breaks(&h, li, legend).0.len(), 5, "Reset leaves the breaks");
+    for _ in 0..2 {
+        h.get_by_label(&format!("Move {} up", drawn[2])).click();
+        h.run_steps(3);
+    }
+    press_break(&mut h, &drawn[2]);
+    assert_eq!(legend_breaks(&h, li, legend).0, drawn[3..7]);
+    assert_eq!(break_check(&h, &drawn[2]), (false, true), "off, the first starts none again");
+}
+
+/// Under a filter, a check keeps the breaks of the rows hidden.
+#[test]
+fn a_legends_break_under_a_filter_keeps_the_hidden_ones() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let (mut h, li, legend, drawn) = a_legend_to_break(8);
+    press_break(&mut h, &drawn[1]);
+    let depth = h.state().session.undo_depth();
+    let filter = h.get_by_role_and_label(Role::TextInput, "Filter layers");
+    filter.focus();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::TextInput, "Filter layers").type_text(&drawn[2]);
+    h.run_steps(3);
+    assert!(h.query_by_role_and_label(Role::CheckBox, &format!("{} starts a column", drawn[1])).is_none());
+    assert_eq!(h.state().session.undo_depth(), depth, "filtering sends nothing");
+    press_break(&mut h, &drawn[2]);
+    assert_eq!(legend_breaks(&h, li, legend).0, drawn[1..3]);
+}
+
+/// Remove Column Breaks, beside the disabled Columns box, clears every break in one step, one on a
+/// layer with no row of its own too; without breaks there is no button.
+#[test]
+fn a_legends_column_breaks_are_all_removed_from_the_pane() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{NodeT, Queryable};
+    let (mut h, li, legend, drawn) = a_legend_to_break(0);
+    assert!(h.query_by_label("Remove Column Breaks").is_none(), "nothing to remove");
+    h.state_mut().run("layout.update", json!({"element": legend, "columnBreaks": ["Rivers"]})).unwrap();
+    // On the map still, but no longer listed, as a raster drawn on a ramp: no row for it.
+    h.state_mut().session.map_mut().layers.iter_mut().find(|l| l.name == "Rivers").unwrap().graphics = true;
+    h.run_steps(3);
+    assert!(drawn.iter().any(|n| n == "Rivers"));
+    assert!(h.query_by_role_and_label(Role::CheckBox, "Rivers starts a column").is_none());
+    // In a row of its own: beside the box it widened the pane past its edge, 1200 here.
+    let button = h.get_by_label("Remove Column Breaks").rect();
+    let columns = h.get_by_role_and_label(Role::SpinButton, "Columns").rect();
+    assert!(button.max.x <= 1200.0 && button.min.y >= columns.max.y, "{button:?} {columns:?}");
+    let depth = h.state().session.undo_depth();
+    h.get_by_label("Remove Column Breaks").click();
+    h.run_steps(3);
+    assert!(legend_breaks(&h, li, legend).0.is_empty());
+    assert_eq!(h.state().session.undo_depth(), depth + 1);
+    assert!(!h.get_by_role_and_label(Role::SpinButton, "Columns").accesskit_node().is_disabled());
+    assert!(h.query_by_label("Remove Column Breaks").is_none());
 }

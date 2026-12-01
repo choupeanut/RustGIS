@@ -2477,8 +2477,15 @@ fn render_pass(
         let mut snapshot = map.clone();
         let mut snapshot_budget = SnapshotBudget::new(complete_snapshot_limit());
         for layer in &mut snapshot.layers {
-            if !complete_layers.contains(&layer.id) || layer.source.as_ref().and_then(|s| s.chunk_source()).is_none() {
+            if !complete_layers.contains(&layer.id) {
                 layer.source = None;
+                continue;
+            }
+            if layer.source.as_ref().and_then(|s| s.chunk_source()).is_none() {
+                // Keep a window's row-position proof or refusal, without sharing its pending read.
+                if let Some(source) = &mut layer.source {
+                    source.detach_read();
+                }
                 continue;
             }
             if !needs_tilted_snapshot(map, layer, &complete_layers, depth_scale) {
@@ -2499,7 +2506,7 @@ fn render_pass(
                 return None;
             }
             if let Some(source) = map.layer_mut(layer.id).and_then(|l| l.source.as_mut()) {
-                source.clear_error();
+                source.clear_whole_draw_error();
             }
             layer.selection = features.iter().enumerate().filter_map(|(r, f)| ids.contains(&f.id).then_some(r)).collect();
             layer.source = None;
@@ -2977,7 +2984,7 @@ fn render_tilted(
                             .and_then(|s| s.chunk_source())
                             .is_some()
                 });
-            if complete {
+            if failed_source.is_some() || complete {
                 map.label_lock = lock;
                 return None;
             }
@@ -5522,6 +5529,16 @@ fn render_frame(
         }
         let source = layer.source.as_ref().and_then(|s| s.chunk_source());
         let complete_source = source.is_some();
+        // A complete chunk traversal can draw even if the window refused row numbering.
+        // A window-only export must report that refusal.
+        if full_res_rasters
+            && !complete_source
+            && layer.source.as_ref().is_some_and(|source| source.error.is_some())
+            && layer.definition_query.as_deref().is_some_and(rustgis_data::query::reads_row_number)
+        {
+            *failed_source = Some(layer.instance_id());
+            return None;
+        }
         // LOD is chosen for the entire layer, not separately for each chunk. Both the
         // activation threshold and the required saving must match an ordinary whole read.
         let thin_tol = view.lod_tolerance();
@@ -6265,6 +6282,15 @@ fn render_frame(
                         .and_then(|c| if globe.is_some() { Some(c) } else { flat.forward_checked(c) })
                         .and_then(|c| ctx.screen(c))
                 };
+                // Features a lock holds at a place round their polygon (#3484), which may still be
+                // in view once the polygon has left it.
+                let locked_rounds: std::collections::HashSet<u64> = lock
+                    .iter()
+                    .filter(|_| any_inside)
+                    .flat_map(|locks| locks.iter())
+                    .filter(|((layer, ..), place)| *layer == lid && place.place >= 2)
+                    .map(|((_, feature, ..), _)| *feature)
+                    .collect();
                 for (row, g) in geoms.iter().enumerate() {
                     let Some(g) = g else { continue };
                     if rows.get(row) != Some(&true) {
@@ -6300,7 +6326,8 @@ fn render_frame(
                         ((any_along && matches!(g, Geometry::Line(_))) || (any_inside && matches!(g, Geometry::Polygon(_))))
                             && extent_in_view()
                     };
-                    if point.is_none() && !reaches_view() && !moved_here() {
+                    let held_round = || matches!(g, Geometry::Polygon(_)) && locked_rounds.contains(&label_id(row));
+                    if point.is_none() && !reaches_view() && !moved_here() && !held_round() {
                         continue;
                     }
                     let is_point = g.kind() == GeometryType::Point;
@@ -6762,11 +6789,23 @@ fn render_frame(
                                 };
                                 there.is_some_and(on_shown)
                             };
+                            // Whether its label point is in the view shown.
+                            let own_seen = point.is_some() && in_view((x as f32, y as f32));
+                            // Its part's rings as shown, whole and cut to the view: each thinned once.
+                            // The box round it is the whole one's, which the search inside thins first.
+                            let rings: [std::cell::OnceCell<_>; 2] = Default::default();
+                            let ringed = |clip: bool| {
+                                rings[usize::from(clip)].get_or_init(|| area_labels::shown_rings(ctx, g, shown, clip)).as_ref()
+                            };
+                            let pole = |clip: bool| area_labels::pole(ctx, ringed(clip)?.clone(), bw / bh, shown);
+                            // The place a search found, in the view shown, and whether it searched
+                            // the part in view: what the places further inside are counted from.
+                            let mut search_origin = None;
                             // Where it goes first, when that isn't its label point: locked there,
                             // the map place it was locked at (not what a search finds now, as along
                             // a flat stretch many places are as good); not locked, the pole, when a
                             // search finds one in view, or with its label point out of view too, the
-                            // pole of its part in view (#3276). Locked at the place after, neither.
+                            // pole of its part in view (#3276). Locked at a later place, neither.
                             let first = match locked_at {
                                 _ if !tries => None,
                                 Some(0) => {
@@ -6778,45 +6817,136 @@ fn render_frame(
                                     Some((x as f32, y as f32)).filter(|&at| point.is_some() || in_view(at))
                                 }
                                 Some(_) => None,
-                                None => area_labels::pole(ctx, g, bw / bh, shown, false)
-                                    .filter(|&(_, (px, py))| on_shown((f64::from(px), f64::from(py))))
-                                    .or_else(|| {
-                                        let own_seen = point.is_some() && in_view((x as f32, y as f32));
-                                        if own_seen { None } else { area_labels::pole(ctx, g, bw / bh, shown, true) }
-                                    })
-                                    .map(|(here, _)| here),
+                                None => {
+                                    let whole = pole(false);
+                                    let inside = whole
+                                        .filter(|&(_, (px, py))| on_shown((f64::from(px), f64::from(py))))
+                                        .map(|found| (found, false))
+                                        .or_else(|| if own_seen { None } else { pole(true).map(|found| (found, true)) });
+                                    // (With none in view, the whole one's: places near it may be.)
+                                    search_origin = inside.or(whole.map(|found| (found, false))).map(|((_, there), clip)| (there, clip));
+                                    inside.map(|((here, _), _)| here)
+                                }
                             };
                             // Its label point, where that is a place for it: not one out of view
                             // when it has a place in view.
-                            let own = point.is_some() && (first.is_none() || locked_at.is_some() || in_view((x as f32, y as f32)));
-                            if tries && !own && first.is_none() {
+                            let own = point.is_some() && (first.is_none() || locked_at.is_some() || own_seen);
+                            // Locked at a later place, it needs neither of the first two.
+                            let locked_later = locked_at.is_some_and(|place| place >= 2);
+                            if tries && !own && first.is_none() && !locked_later {
                                 continue;
                             }
                             // A callout's line goes back to the place inside when the label point
                             // isn't in view.
                             if let Some((fx, fy)) = first
-                                && !(point.is_some() && in_view((x as f32, y as f32)))
+                                && !own_seen
                             {
                                 anchor = Some((f64::from(fx), f64::from(fy)));
                             }
-                            // The first place and the label point on the map, while the lock is
-                            // taken (never from a tilted view), for it to keep.
-                            if tries && display.locked && lock.is_none() && !matches!(labels_to, Labels::Tilted(..)) {
-                                let on_map = |(x, y): (f32, f32)| match &globe {
-                                    Some(globe) => globe.inverse(f64::from(x), f64::from(y)),
-                                    None => flat.inverse(view.camera.to_map(f64::from(x), f64::from(y), view.width, view.height)),
+                            // A place in the frame's points on the map, and one on the map on the screen.
+                            let on_map = |(x, y): (f32, f32)| match &globe {
+                                Some(globe) => globe.inverse(f64::from(x), f64::from(y)),
+                                None => flat.inverse(view.camera.to_map(f64::from(x), f64::from(y), view.width, view.height)),
+                            };
+                            // After the first two places, those a point's label tries, in that order.
+                            // A name wider or taller than the box of its part goes round that box
+                            // (#3484), each as far off the box's side or corner. One that fits stays
+                            // on its own polygon, off whose box it would read as another's: it goes
+                            // a text box away from the first place, then two, where the whole of it
+                            // is inside the polygon and in view (#3500). All upright in the view
+                            // shown, and none for a label turned by its expression, whose box this
+                            // isn't. A place not tried, or with none on the map for a lock to keep
+                            // (past the globe's edge), keeps its slot.
+                            let mut later = Vec::new();
+                            if let Some(place) = locked_at.filter(|_| tries && locked_later) {
+                                // Locked there: the map place it was locked at, as the first is,
+                                // and like it no label where that has no place in this view.
+                                let target = map.label_lock_line_anchors.get(&key).copied().and_then(|anchor| match &globe {
+                                    Some(globe) => globe.forward(anchor),
+                                    None => flat.forward(anchor).map(|p| view.to_screen(p)),
+                                });
+                                let Some((x, y)) = target else { continue };
+                                // The slots before it (the label point's is the first), then its own.
+                                later.resize(usize::from(place) - 2, LabelPlace::from((f32::NAN, f32::NAN)));
+                                later.push(LabelPlace::from((x as f32, y as f32)));
+                            } else if tries
+                                && turned.is_none()
+                                && locked_at.is_none()
+                                && let Some((left, top, right, bottom)) = ringed(false).and_then(|r| area_labels::around(r))
+                            {
+                                // A place in the view shown as one in the frame's points.
+                                let slot = |there: Option<(f32, f32)>| {
+                                    let here = there.and_then(|(px, py)| match shown {
+                                        Some(to) => to
+                                            .camera
+                                            .try_to_map(f64::from(px), f64::from(py), to.width, to.height)
+                                            .map(|m| ctx.view.to_screen(m))
+                                            .map(|(x, y)| (x as f32, y as f32)),
+                                        None => Some((px, py)),
+                                    });
+                                    LabelPlace::from(here.filter(|&at| on_map(at).is_some()).unwrap_or((f32::NAN, f32::NAN)))
                                 };
+                                // Which way each goes, across and down.
+                                let ways: Vec<_> = LabelPlacement::Center
+                                    .alternatives()
+                                    .map(|p| {
+                                        let sign = |d: f32| {
+                                            if d < 0.0 {
+                                                -1.0
+                                            } else if d > 0.0 {
+                                                1.0
+                                            } else {
+                                                0.0
+                                            }
+                                        };
+                                        let (dx, dy) = p.offset(0.0, 0.0, 0.0, false);
+                                        (p, sign(dx), sign(dy))
+                                    })
+                                    .collect();
+                                let (w, h) = (bw * label_factor, bh * label_factor);
+                                if w > right - left || h > bottom - top {
+                                    let along = |way: f32, lo: f32, hi: f32| (lo + hi) / 2.0 + way * (hi - lo) / 2.0;
+                                    later.extend(ways.iter().map(|&(p, x, y)| {
+                                        let there = place_at((along(x, left, right), along(y, top, bottom)), p);
+                                        slot(Some(there).filter(|&(x, y)| on_shown((f64::from(x), f64::from(y)))))
+                                    }));
+                                } else if let Some(((x0, y0), clip)) = search_origin
+                                    && let Some(rings) = ringed(clip)
+                                {
+                                    let holds = area_labels::holds(rings.clone(), (w, h));
+                                    // Clear of a label of its size at the place before.
+                                    let (across, down) = (w + 2.0 * class.clearance, h + 2.0 * class.clearance);
+                                    // (Two opposite corners stand for the box: the view is a rectangle.)
+                                    let seen = |(x, y): (f32, f32)| {
+                                        [(x - w / 2.0, y - h / 2.0), (x + w / 2.0, y + h / 2.0)]
+                                            .into_iter()
+                                            .all(|(x, y)| on_shown((f64::from(x), f64::from(y))))
+                                    };
+                                    for boxes in [1.0, 2.0] {
+                                        later.extend(ways.iter().map(|&(_, x, y)| {
+                                            let there = place_at((x0 + x * boxes * across, y0 + y * boxes * down), class.placement);
+                                            slot(Some(there).filter(|&at| seen(at) && holds(at)))
+                                        }));
+                                    }
+                                }
+                            }
+                            // Each place on the map, while the lock is taken (never from a tilted
+                            // view): it keeps the one it took.
+                            if tries && display.locked && lock.is_none() && !matches!(labels_to, Labels::Tilted(..)) {
                                 let label_point = (x as f32, y as f32);
                                 let mut anchors = vec![on_map(first.unwrap_or(label_point))];
-                                if own {
-                                    anchors.push(on_map(label_point));
+                                if own || !later.is_empty() {
+                                    anchors.push(own.then(|| on_map(label_point)).flatten());
                                 }
+                                anchors.extend(later.iter().map(|p: &LabelPlace| on_map((p.x, p.y))));
                                 line_places = Some(LinePlaces { anchors, ..Default::default() });
                             }
                             // The label point is the place after the first, so a lock that took it
-                            // there finds it.
-                            if tries && own {
-                                line_alternatives.push(LabelPlace { x: lx, y: ly, angle: turned, glyphs: Vec::new() });
+                            // there finds it; without it, its slot stays before the later ones.
+                            if tries && (own || !later.is_empty()) {
+                                let (x, y) = if own { (lx, ly) } else { (f32::NAN, f32::NAN) };
+                                line_alternatives.push(LabelPlace { x, y, angle: turned, glyphs: Vec::new() });
+                                line_alternatives.append(&mut later);
                             }
                             let (px, py) = first.map_or((lx, ly), |first| place_at(first, class.placement));
                             places.push((0, px, py, turned, Vec::new()));
@@ -7212,7 +7342,7 @@ fn render_frame(
                 return None;
             }
             if let Some(source) = &mut layer.source {
-                source.clear_error();
+                source.clear_whole_draw_error();
             }
         } else if let Err(e) = draw_chunk(layer, 0) {
             if !declined {
@@ -7631,7 +7761,7 @@ fn layer_masks(
                             return None;
                         }
                         if let Some(source) = map.layers.get_mut(mi).and_then(|l| l.source.as_mut()) {
-                            source.clear_error();
+                            source.clear_whole_draw_error();
                         }
                     } else if let Some(ml) = map.layers.get_mut(mi) {
                         if ctx.globe.is_some() {
@@ -9096,6 +9226,8 @@ thread_local! {
     /// Set on the interface's thread ([`on_the_interface_thread`]), and while the Layout view's
     /// page is drawn: frames don't wait for cast shadows (see [`without_shadow_wait`]).
     static NO_SHADOW_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set while a publication preview's page is drawn (see [`without_tile_wait`]).
+    static NO_TILE_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// A frame drawn at full resolution had cast shadows still to come (see [`shadows_said`]).
     static SHADOWS_TO_COME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Why layers drawn on this thread were drawn without their cast shadows, each said once (see
@@ -9190,6 +9322,20 @@ pub(crate) fn without_shadow_wait<T>(f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// Runs `f` (a publication preview's page) with its frames drawn with the tiles that have come,
+/// rather than waiting for the others.
+pub(crate) fn without_tile_wait<T>(f: impl FnOnce() -> T) -> T {
+    /// Puts the flag back however `f` ends: a panic caught above it leaves the wait on.
+    struct Before(bool);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            let _ = NO_TILE_WAIT.try_with(|c| c.set(self.0));
+        }
+    }
+    let _before = Before(NO_TILE_WAIT.with(|c| c.replace(true)));
+    f()
+}
+
 /// Runs `f`, which draws one frame, and whether that frame had cast shadows still to come; what
 /// frames before it said is kept for [`shadows_said`].
 pub(crate) fn frame_with_shadows_to_come<T>(f: impl FnOnce() -> T) -> (T, bool) {
@@ -9281,6 +9427,9 @@ fn complete_passes(map: &mut Map, view: &View, record: bool, failed_source: &mut
     // What had come when it drew: what lands meanwhile is news to the wait.
     let mut drawn_at = rustgis_tiles::cache::generation();
     let mut r = render_cpu(map, view, true, record, failed_source, env)?;
+    if NO_TILE_WAIT.with(std::cell::Cell::get) {
+        return Some(r);
+    }
     let start = web_time::Instant::now();
     let budget = web_time::Duration::from_secs(60);
     let mut idle = 0;
@@ -9485,6 +9634,8 @@ fn render_exported(map: &mut Map, view: &View) -> Result<Rendered, String> {
 
 /// The size of the tile layers' credits, in points.
 pub(crate) const ATTRIBUTION_SIZE: f32 = 9.0;
+/// How far in from the right edge they end, in points.
+pub(crate) const ATTRIBUTION_MARGIN: f32 = 4.0;
 
 /// The tile layers' credits as [`draw_attribution`] writes them, and their whole width in points;
 /// none when there are none.
@@ -9501,7 +9652,7 @@ pub(crate) fn attribution_text(attribution: &[String]) -> Option<(String, f32)> 
 /// `right` points further in from its right edge: one wider than the canvas is centred as if it
 /// were the canvas's width, so it runs past both edges.
 pub(crate) fn attribution_center(w: f32, tw: f32, right: f32) -> f32 {
-    w - right - tw.min(w) / 2.0 - 4.0
+    w - right - tw.min(w) / 2.0 - ATTRIBUTION_MARGIN
 }
 
 /// The tile layers' credits, small, in the bottom-right corner: `inset` points further in (up
@@ -10655,6 +10806,14 @@ mod tests {
         let a = beach.angle.expect("turned").to_degrees();
         // The coast runs up to the right on the screen (y down: along -45°); square to it, 45°.
         assert!((a.rem_euclid(180.0) - 45.0).abs() < 0.5, "{a}");
+    }
+
+    /// A preview's drawing that panics leaves the tile wait as it was.
+    #[test]
+    fn a_panicking_preview_leaves_the_tile_wait_on() {
+        let panicked = std::panic::catch_unwind(|| without_tile_wait(|| panic!("a drawing's bug")));
+        assert!(panicked.is_err());
+        assert!(!NO_TILE_WAIT.with(std::cell::Cell::get));
     }
 
     /// A drawing that panics (a command's panic is caught) leaves nothing noted: reads outside a
