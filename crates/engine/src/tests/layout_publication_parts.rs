@@ -455,13 +455,12 @@ fn the_publication_legend_fixture_opens_and_keeps_its_requirement() {
 }
 
 /// A title wider than a side column's box wraps (#3129), and its lines past the first take the
-/// room of the rows, which the sheet then says it left out: a title of two lines in a panel's one
-/// column used to say only that it was wider than its box.
+/// room of the rows, which the sheet then says it left out. A title that wraps is not "too wide".
 #[test]
 fn a_publication_legend_title_wrapped_in_its_box_says_the_rows_it_loses() {
     let (_, r) = sheet(json!({"legend": {"title": "A legend title ".repeat(2), "columns": 1}, "style": "panel"}));
     let said = r["warnings"].to_string();
-    assert!(said.contains("the legend's title is wider than its box: shorten it"), "{said}");
+    assert!(!said.contains("title is wider than its box"), "{said}");
     assert!(said.contains("the legend lists more than fits its box: its last rows or the ends of long labels are left out"), "{said}");
     // A title that fits its box in one line loses nothing to it.
     let (_, r) = sheet(json!({"legend": {"title": "Key", "columns": 1}, "style": "panel"}));
@@ -485,15 +484,35 @@ fn a_publication_legend_title_line_left_out_does_not_say_a_drawn_row_is_lost() {
     assert!(!said.contains("the legend lists more than fits its box"), "{said}");
 }
 
+/// The lines of a title its box has no height for are said by the text-loss notice, as
+/// `layout.add` says them (#3129); a title that fits says no such notice.
 #[test]
-fn a_publication_legend_title_wider_than_its_box_is_named() {
+fn a_publication_legend_says_the_title_lines_its_box_cannot_hold() {
+    let notices = |title: &str| {
+        let mut w = world();
+        let seen = w.notices_since(0).len();
+        publish(&mut w, json!({"legend": {"title": title, "columns": 1}, "profile": "figure-1col"})).unwrap();
+        w.notices_since(0)[seen..].iter().map(|n| n.text.clone()).collect::<Vec<_>>().join("\n")
+    };
+    // A 200-character title in a one-column figure's legend: the box holds only the first lines.
+    let said = notices(&"W".repeat(200));
+    assert!(said.contains("don't fit its box and aren't"), "{said}");
+    assert!(said.contains("Legend"), "{said}");
+    for title in ["Key", "A legend title"] {
+        let said = notices(title);
+        assert!(!said.contains("fit its box and aren't"), "{title}: {said}");
+    }
+}
+
+#[test]
+fn a_publication_legend_title_wider_than_its_box_wraps_and_blames_neither_rows_nor_itself() {
     let long = "A very long legend title ".repeat(8);
     for (columns, style) in [(1, "classic"), (2, "classic"), (1, "panel")] {
         let (_, r) = sheet(json!({"legend": {"title": long, "columns": columns}, "style": style}));
         let said = r["warnings"].to_string();
-        assert!(said.contains("the legend's title is wider than its box: shorten it"), "{columns} {style}: {said}");
-        // The title is named, not the rows' columns as wider than the box; its lines, wrapped to the
-        // box (#3129), take the rows' room, which is said.
+        assert!(!said.contains("title is wider than its box"), "{columns} {style}: {said}");
+        // The rows' columns aren't blamed for the title's width; its lines, wrapped to the box
+        // (#3129), take the rows' room, which is said.
         assert!(!said.contains("columns are wider"), "{columns} {style}: {said}");
         assert!(said.contains("its last rows"), "{columns} {style}: {said}");
     }
@@ -663,7 +682,7 @@ fn a_publication_legend_wider_than_its_box_is_said_under_a_wider_title_too() {
     let long = "A very long legend title ".repeat(8);
     let (_, r) = sheet(json!({"legend": {"title": long, "columns": 6}, "style": "panel"}));
     let said = r["warnings"].to_string();
-    assert!(said.contains("the legend's title is wider than its box"), "{said}");
+    assert!(!said.contains("title is wider than its box"), "{said}");
     assert!(said.contains("the legend's columns are wider than its box"), "{said}");
 }
 

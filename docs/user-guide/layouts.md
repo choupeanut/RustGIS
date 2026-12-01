@@ -528,7 +528,9 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     map, the frame's scale changed); the drawing itself fits again on every draw, as below.
   - **Title** (`"title"`): a title wider than the legend's box wraps to it, as a colorbar's does,
     and the rows start under its last line, so a long title leaves them less room (said as above).
-    Lines that don't fit the box's height are left out, and the cut-off notice counts the legend.
+    Lines that don't fit the box's height are left out, and the cut-off notice counts the legend. The
+    lines that don't fit are the ones past the first: a box shorter than one line still draws the first.
+    A publication's legend says them too, when its box has no height for the title's lines.
   - **Fit** (`"fit"`): what gives way when the rows don't fit the box. **Manual** (`"manual"`, the
     default) keeps the text's size and the columns and leaves out the last rows, as legends always
     have. **Shrink the text** (`"adjustSize"`) draws the rows' text a quarter point smaller at a
