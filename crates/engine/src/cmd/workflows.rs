@@ -26,7 +26,7 @@ pub fn commands() -> Vec<C> {
             r#"{"threads"?: the most threads one piece of work uses, 1–1024, for the whole process and not saved with the project (null: the default, the cores up to 16); without it, the setting is only said}"#,
         ),
         C::new("gp.gallery", "Tool Gallery", "Analyze › Portal", gallery).roles(&[]).effects(crate::policy::Effects::NONE).view().params(r#"{"kind": "ready"|"feature"|"raster"}"#),
-        C::new("model.new", "ModelBuilder", "Analyze › Geoprocessing", new_model).roles(&[crate::ParamRole { key: "steps", role: crate::Role::ModelSteps }, crate::ParamRole { key: "graph", role: crate::Role::ModelGraph }]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved).with(crate::policy::Effect::Files)).params(
+        C::new("model.new", "Model Designer", "Analyze › Geoprocessing", new_model).roles(&[crate::ParamRole { key: "steps", role: crate::Role::ModelSteps }, crate::ParamRole { key: "graph", role: crate::Role::ModelGraph }]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved).with(crate::policy::Effect::Files)).params(
             r#"{"name"?: string, "graph"?: {"nodes": [{"id", "kind": "input"|"tool"|"output", "x", "y" (optional), an input's "layer", a tool's "tool" and "params", an output's "name"}], "edges": [{"from", "fromPort": "out", "to", "toPort": a tool's layer parameter | "in" (output)}]}, "steps"?: [{"tool": id, "params": {…, "%1" for step 1's output}}], "fromHistory"?: bool, "imported"?: bool (from a file: its tools may not touch files)}"#,
         ),
         C::new("model.save", "Save Model", "Analyze › Geoprocessing", save_model).roles(&[crate::ParamRole { key: "graph", role: crate::Role::ModelGraph }]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved))
@@ -57,17 +57,17 @@ pub fn commands() -> Vec<C> {
         C::new("script.run", "Run Script", "Analyze › Geoprocessing", run_script).roles(&[crate::ParamRole { key: "script", role: crate::Role::Script }]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Automation))
             .params(r#"{"script": "one command per line: id {json}; # comments"}"#),
         C::new("raster.function", "Raster Functions", "Analyze › Raster", raster_function).inputs(function_inputs).roles(&[]).effects(crate::policy::Effects::NONE).params(
-            r#"{"layer": raster, "function": "slope"|"aspect"|"hillshade"|"ndvi"|"bandMath"|"remap"|"threshold"|"resample", "units"?: "degrees"|"percent" (slope only; default degrees; percent is 100 × tan(angle in radians)), "band"?: 1-based, "expression"?: "(b4-b3)/(b4+b3)", "ranges"?: [[lo, hi, value]] (lo inclusive, hi exclusive; [21, 22, 1] maps integer class 21 to 1), "value"?: number, "keep"?: bool (remap: keep unmatched cells), "nir"?, "red"?: band numbers (ndvi; default 4 and 3), "azimuth"?, "altitude"?, "zFactor"?, "target"?: raster (resample onto its grid), "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#,
+            r#"{"layer": raster name|id, "function": "slope"|"aspect"|"hillshade"|"ndvi"|"bandMath"|"remap"|"threshold"|"resample", "units"?: "degrees"|"percent" (slope only; default degrees; percent is 100 × tan(angle in radians)), "band"?: 1-based, "expression"?: "(b4-b3)/(b4+b3)", "ranges"?: [[lo, hi, value]] (lo inclusive, hi exclusive; [21, 22, 1] maps integer class 21 to 1), "value"?: number, "keep"?: bool (remap: keep unmatched cells), "nir"?, "red"?: band numbers (ndvi; default 4 and 3), "azimuth"?, "altitude"?, "zFactor"?, "target"?: raster (resample onto its grid), "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#,
         ),
         C::new("raster.functionChain", "Function Editor", "Analyze › Raster", function_chain).inputs(chain_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
-            .params(r#"{"layer": raster, "steps": [{"function", … (as raster.function; slope units: "degrees" (default) or "percent")}], "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#),
+            .params(r#"{"layer": raster name|id, "steps": [{"function", … (as raster.function; slope units: "degrees" (default) or "percent")}], "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#),
         C::new("analysis.suitability", "Suitability Modeler", "Analyze › Workflows", suitability).inputs(suitability_inputs).roles(&[]).effects(crate::policy::Effects::NONE).params(
-            r#"{"criteria": [{"layer": raster, "band"?: 1-based, "ranges": [[lo, hi, score]] (lo inclusive, hi exclusive; [21, 22, 1] scores integer class 21 as 1), "weight": number}], "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#,
+            r#"{"criteria": [{"layer": raster name|id, "band"?: 1-based, "ranges": [[lo, hi, score]] (lo inclusive, hi exclusive; [21, 22, 1] scores integer class 21 as 1), "weight": number}], "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#,
         ),
         C::new("analysis.viewshed", "Visibility Analysis", "Analyze › Workflows", viewshed).roles(&[]).effects(crate::policy::Effects::NONE)
-            .params(r#"{"layer": elevation raster, "lon", "lat", "band"?: 1-based, "height"?: observer metres, 0 to 10,000 (default 1.7), "radius"?: metres (default: the whole raster), "heights"?: "nearest" (default) | "bilinear" (the ground along each ray), "name"?: output, "ran"?: (internal: a viewshed the app has worked out)}"#),
+            .params(r#"{"layer": elevation raster name|id, "lon", "lat", "band"?: 1-based, "height"?: observer metres, 0 to 10,000 (default 1.7), "radius"?: metres (default: the whole raster), "heights"?: "nearest" (default) | "bilinear" (the ground along each ray), "name"?: output, "ran"?: (internal: a viewshed the app has worked out)}"#),
         C::new("analysis.lineOfSight", "Line Of Sight", "Analyze › Workflows", line_of_sight).roles(&[]).effects(crate::policy::Effects::NONE).params(
-            r#"{"layer": elevation raster, "from": [lon, lat], "to": [lon, lat], "band"?: 1-based, "observerHeight"?: m, "targetHeight"?: m, "name"?: output}"#,
+            r#"{"layer": elevation raster name|id, "from": [lon, lat], "to": [lon, lat], "band"?: 1-based, "observerHeight"?: m, "targetHeight"?: m, "name"?: output}"#,
         ),
         C::new("analysis.interpolate", "Geostatistical Wizard", "Analyze › Workflows", interpolate).roles(&[]).effects(crate::policy::Effects::NONE).params(
             r#"{"layer": points, "field": numeric field, "crs"?: projected coordinate system ("EPSG:32616") to make it in (default the environment's, else the layer's projected system, else degrees; "EPSG:4326" for degrees), "cellSize"?: in degrees, or in the units of the crs, "power"?: 2, "neighbors"?: 12, "name"?: output, "ran"?: (internal: a surface the app has worked out)}"#,
@@ -126,8 +126,9 @@ fn raster_of(s: &Session, name: &str) -> Result<Input, String> {
 #[derive(Clone)]
 pub(crate) struct Input {
     held: std::sync::Arc<Raster>,
-    /// The layer's name and its file, for one read in place from a file on this computer.
-    file: Option<(String, String)>,
+    layer_name: String,
+    /// The local file, for a raster read in place.
+    file: Option<String>,
 }
 
 impl Input {
@@ -137,8 +138,8 @@ impl Input {
         let rl = context.map().layer_by_name(name).and_then(|l| Some((l, l.raster.as_ref()?)));
         let (l, rl) = rl.ok_or_else(|| format!("no raster layer '{name}'"))?;
         let held = rl.data.clone().ok_or_else(|| format!("no raster layer '{name}'"))?;
-        let file = rl.path.clone().filter(|_| rl.tiled).map(|path| (l.name.clone(), path));
-        Ok(Input { held, file })
+        let file = rl.path.clone().filter(|_| rl.tiled);
+        Ok(Input { held, layer_name: l.name.clone(), file })
     }
 
     /// The raster the layer holds: for one read in place from a file, its overview, with the
@@ -150,7 +151,7 @@ impl Input {
     /// The layer's name and its file, for a layer read in place from a file on this computer.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn file(&self) -> Option<(&str, &str)> {
-        self.file.as_ref().map(|(name, path)| (name.as_str(), path.as_str()))
+        self.file.as_deref().map(|path| (self.layer_name.as_str(), path))
     }
 
     /// The raster the work reads: within a run ([`reading_files`]), a layer read in place from a
@@ -159,11 +160,11 @@ impl Input {
     /// any other layer, the raster the layer holds.
     pub(crate) fn read(&self) -> Result<Read, String> {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some((name, path)) = &self.file
+        if let Some((name, path)) = self.file()
             && RUN_READS.with(|r| r.borrow().is_some())
         {
             let kept = RUN_READS.with(|r| {
-                r.borrow().as_ref().and_then(|read| read.iter().find(|k| k.path.as_ref() == Some(path)).and_then(|k| k.kept.clone()))
+                r.borrow().as_ref().and_then(|read| read.iter().find(|k| k.path.as_deref() == Some(path)).and_then(|k| k.kept.clone()))
             });
             let (raster, count) = match kept {
                 Some(k) => k,
@@ -172,7 +173,7 @@ impl Input {
                     let note = super::gp::ReadNote::of(name, &raster);
                     RUN_READS.with(|r| {
                         if let Some(read) = r.borrow_mut().as_mut() {
-                            read.push(RunRead { path: Some(path.clone()), kept: Some((raster.clone(), count.clone())), note });
+                            read.push(RunRead { path: Some(path.to_owned()), kept: Some((raster.clone(), count.clone())), note });
                         }
                     });
                     (raster, count)
@@ -201,7 +202,7 @@ impl Input {
     /// other layer, give [`Input::read`].
     pub(crate) fn read_part(&self, part: rustgis_data::raster::Part, share: usize) -> Result<Read, String> {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some((name, path)) = &self.file
+        if let Some((name, path)) = self.file()
             && RUN_READS.with(|r| r.borrow().is_some())
             && let Some((read, count)) = super::gp::read_tiled_part(name, path, part, share, &self.held)?
         {
@@ -1109,7 +1110,7 @@ fn new_model(s: &mut Session, p: &Value) -> CmdResult {
             }
         }
     }
-    // Steps stay steps (ModelBuilder shows them as a graph, and saves one).
+    // Steps stay steps (Model Designer shows them as a graph, and saves one).
     let mut name = base.clone();
     let mut i = 1;
     while s.project.models.iter().any(|m| m.name.eq_ignore_ascii_case(&name)) {
@@ -1130,7 +1131,7 @@ fn new_model(s: &mut Session, p: &Value) -> CmdResult {
     let cut = kept < length;
     if cut {
         s.notify(
-            format!("ModelBuilder: a model has that name already, so the name given is cut to {kept} characters to fit \" {i}\""),
+            format!("Model Designer: a model has that name already, so the name given is cut to {kept} characters to fit \" {i}\""),
             false,
         );
     }
@@ -1454,13 +1455,13 @@ fn model_file(s: &mut Session, p: &Value, out: super::exports::Output<'_>) -> Re
 }
 
 /// Runs a model saved as steps (no graph) in order, putting each step's output layer name in place
-/// of `%n` anywhere in the parameters, as models always ran before ModelBuilder drew graphs.
+/// of `%n` anywhere in the parameters, as models always ran before Model Designer drew graphs.
 fn run_steps(s: &mut Session, model: Model) -> CmdResult {
     if model.steps.is_empty() {
         return Err(format!("{} has no steps", model.name));
     }
     // A model that came in a file (an opened project, or an imported tool) may not touch files.
-    // Each step is checked as the `gp.run` it is, tool and all, as ModelBuilder's graphs are.
+    // Each step is checked as the `gp.run` it is, tool and all, as Model Designer's graphs are.
     if !s.item_trusted("model", &model.name)
         && let Some((i, st)) = model
             .steps
@@ -1787,9 +1788,9 @@ fn raster_function(s: &mut Session, p: &Value) -> CmdResult {
 
 /// What a raster function reads of the session, and the work that applies it.
 fn function_work(s: &Session, p: &Value) -> Result<Work, String> {
-    let src = raster_of(s, ps(p, "layer").ok_or("layer is required")?)?;
+    let src = raster_of(s, super::imagery::raster_name(s.map(), p)?)?;
     let target = resample_target(s, p)?;
-    let name = out_name(p, format!("{}_{}", src.held().name, ps(p, "function").unwrap_or("")))?;
+    let name = out_name(p, format!("{}_{}", src.layer_name, ps(p, "function").unwrap_or("")))?;
     let defaults = s.raster_defaults.clone();
     let mut p = p.clone();
     // Read here, on the command's thread, where an unreadable value is said (#1600); only a remap
@@ -1969,7 +1970,7 @@ fn function_chain(s: &mut Session, p: &Value) -> CmdResult {
 /// What a chain of raster functions reads of the session (its raster, and each resample's
 /// target), and the work that applies them.
 fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String> {
-    let src = raster_of(s, ps(p, "layer").ok_or("layer is required")?)?;
+    let src = raster_of(s, super::imagery::raster_name(s.map(), p)?)?;
     let mut steps = p.get("steps").and_then(Value::as_array).ok_or("steps is required")?.clone();
     if steps.is_empty() || steps.len() > 20 {
         return Err("give 1 to 20 steps".into());
@@ -1984,60 +1985,58 @@ fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String> {
         .enumerate()
         .map(|(i, st)| resample_target(s, st).map_err(|e| format!("step {} ({}): {e}", i + 1, func(st))))
         .collect::<Result<_, _>>()?;
-    let named = Some(out_name(p, String::new())?).filter(|n| !n.is_empty());
+    let names: Vec<_> = steps.iter().map(func).collect();
+    let out = out_name(p, format!("{}_{}", src.layer_name, names.join("_")))?;
     let defaults = s.raster_defaults.clone();
     // A file too large to read whole at its full size: a block at a time (#2865), with the cells
     // around each that its steps over a cell's neighbours read, one each; a chain that can't be
     // made so ([`super::in_blocks::chain_halo`]) reads the file as before.
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(halo) = super::in_blocks::chain_halo(&steps) {
-        let names: Vec<String> = steps.iter().map(func).collect();
-        let out = named.clone().unwrap_or_else(|| format!("{}_{}", src.held().name, names.join("_")));
-        if let Some(blocks) = super::in_blocks::plan(s, &src, &out)? {
-            let last = steps.last().cloned().unwrap_or_default();
-            let shape = function_shape(&last);
-            return Ok(Box::new(move || {
-                let met = std::cell::RefCell::new(BlockRemaps::default());
-                let made = blocks.with_halo(halo).run_window(
-                    |block, ground, core| {
-                        let mut remaps = Remaps::default();
-                        let mut cur: Option<Raster> = None;
-                        for (i, st) in steps.iter().enumerate() {
-                            let input = cur.as_ref().unwrap_or(block);
-                            // Earlier outputs in the remaining halo feed later terrain steps.
-                            let halo: usize = steps
-                                .iter()
-                                .skip(i + 1)
-                                .filter_map(|st| ps(st, "function").and_then(super::in_blocks::function_halo))
-                                .map(|v| v as usize)
-                                .sum();
-                            let kept = [
-                                core[0].saturating_sub(halo),
-                                core[1].saturating_sub(halo),
-                                core[2].saturating_add(halo).min(input.width as usize),
-                                core[3].saturating_add(halo).min(input.height as usize),
-                            ];
-                            let pixels = apply_function(input, st, None, &mut remaps, Some(ground), Some((kept, halo > 0)))
-                                .map_err(|e| format!("step {} ({}): {e}", i + 1, func(st)))?;
-                            cur = Some(derive_function(input, &input.name, st, pixels)?);
-                        }
-                        met.borrow_mut().add(remaps);
-                        let cur = cur.ok_or("the chain made no raster")?;
-                        Ok(cur.bands.into_iter().next().map(|b| b.data).unwrap_or_default())
-                    },
-                    shape,
-                )?;
-                let made = also(made, met.into_inner().met().then());
-                Ok(if is_hillshade(&last) { hillshade_look(made, &defaults) } else { made })
-            }));
-        }
+    if let Some(halo) = super::in_blocks::chain_halo(&steps)
+        && let Some(blocks) = super::in_blocks::plan(s, &src, &out)?
+    {
+        let last = steps.last().cloned().unwrap_or_default();
+        let shape = function_shape(&last);
+        return Ok(Box::new(move || {
+            let met = std::cell::RefCell::new(BlockRemaps::default());
+            let made = blocks.with_halo(halo).run_window(
+                |block, ground, core| {
+                    let mut remaps = Remaps::default();
+                    let mut cur: Option<Raster> = None;
+                    for (i, st) in steps.iter().enumerate() {
+                        let input = cur.as_ref().unwrap_or(block);
+                        // Earlier outputs in the remaining halo feed later terrain steps.
+                        let halo: usize = steps
+                            .iter()
+                            .skip(i + 1)
+                            .filter_map(|st| ps(st, "function").and_then(super::in_blocks::function_halo))
+                            .map(|v| v as usize)
+                            .sum();
+                        let kept = [
+                            core[0].saturating_sub(halo),
+                            core[1].saturating_sub(halo),
+                            core[2].saturating_add(halo).min(input.width as usize),
+                            core[3].saturating_add(halo).min(input.height as usize),
+                        ];
+                        let pixels = apply_function(input, st, None, &mut remaps, Some(ground), Some((kept, halo > 0)))
+                            .map_err(|e| format!("step {} ({}): {e}", i + 1, func(st)))?;
+                        cur = Some(derive_function(input, &input.name, st, pixels)?);
+                    }
+                    met.borrow_mut().add(remaps);
+                    let cur = cur.ok_or("the chain made no raster")?;
+                    Ok(cur.bands.into_iter().next().map(|b| b.data).unwrap_or_default())
+                },
+                shape,
+            )?;
+            let made = also(made, met.into_inner().met().then());
+            Ok(if is_hillshade(&last) { hillshade_look(made, &defaults) } else { made })
+        }));
     }
     Ok(Box::new(move || {
         let src = src.read()?;
         // Each step's output, the next step's input; the first step reads the raster itself, not
         // a copy of it.
         let mut cur: Option<Raster> = None;
-        let mut names = Vec::new();
         let mut remaps = Remaps::default();
         for (i, (st, target)) in steps.iter().zip(&targets).enumerate() {
             let f = func(st);
@@ -2048,10 +2047,9 @@ fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String> {
             // Only a resample takes another raster's grid; otherwise the grid is the current one.
             let next = derive_function(target.as_deref().unwrap_or(input), &input.name, st, pixels)?;
             cur = Some(next);
-            names.push(f);
         }
         let mut cur = cur.ok_or("the chain made no raster")?;
-        cur.name = named.unwrap_or_else(|| format!("{}_{}", cur.name, names.join("_")));
+        cur.name = out;
         // A chain that ends in a hillshade is drawn as one.
         let mut m = match steps.last() {
             Some(last) if is_hillshade(last) => made_hillshade(cur, &defaults)?,
@@ -2073,10 +2071,10 @@ fn suitability_work(s: &Session, p: &Value) -> Result<Work, String> {
     if crit.is_empty() || crit.len() > 20 {
         return Err("give 1 to 20 criteria".into());
     }
-    let first = raster_of(s, criterion_layer(crit.first().ok_or("give 1 to 20 criteria")?)?)?;
+    let first = raster_of(s, criterion_layer(s.map(), crit.first().ok_or("give 1 to 20 criteria")?)?)?;
     let mut criteria = Vec::new();
     for c in crit {
-        let r = raster_of(s, criterion_layer(c)?)?;
+        let r = raster_of(s, criterion_layer(s.map(), c)?)?;
         let band = band_of(c, r.held())?;
         let ranges: Vec<(f64, f64, f64)> = c
             .get("ranges")
@@ -2131,7 +2129,7 @@ fn viewshed(s: &mut Session, p: &Value) -> CmdResult {
 
 /// What a viewshed reads of the session, and the work that makes it.
 fn viewshed_work(s: &Session, p: &Value) -> Result<Work, String> {
-    let dem = raster_of(s, ps(p, "layer").ok_or("layer is required")?)?;
+    let dem = raster_of(s, super::imagery::raster_name(s.map(), p)?)?;
     let at = Coord::new(f(p, "lon").ok_or("lon is required")?, f(p, "lat").ok_or("lat is required")?);
     let band = band_of(p, dem.held())?;
     // A radius given is checked here; the raster's own reach is taken as the work reads it.
@@ -2154,8 +2152,8 @@ fn viewshed_work(s: &Session, p: &Value) -> Result<Work, String> {
         }
         Some(other) => return Err(format!("heights must be \"nearest\" or \"bilinear\", not {other}")),
     };
-    let name = out_name(p, format!("{}_viewshed", dem.held().name))?;
-    let dem_name = dem.held().name.clone();
+    let name = out_name(p, format!("{}_viewshed", dem.layer_name))?;
+    let dem_name = dem.layer_name.clone();
     Ok(Box::new(move || {
         let dem = dem.read()?;
         let (cx, cy) = dem.cell_size_ground_m();
@@ -2236,7 +2234,7 @@ fn viewshed_work(s: &Session, p: &Value) -> Result<Work, String> {
 /// split where it turns visible or hidden, with its profile. On the app's thread, so a layer read
 /// in place from a file is read from the overview it holds.
 fn line_of_sight(s: &mut Session, p: &Value) -> CmdResult {
-    let dem = raster_of(s, ps(p, "layer").ok_or("layer is required")?)?.held;
+    let dem = raster_of(s, super::imagery::raster_name(s.map(), p)?)?.held;
     let name = out_name(p, "Line of Sight".into())?;
     let (a, b2) = (point(p, "from")?, point(p, "to")?);
     let band = band_of(p, &dem)?;
@@ -2965,20 +2963,20 @@ fn resample_target_name(p: &Value) -> Result<Option<&str>, String> {
 /// Binds the actual primary raster and conditional resampling template.
 fn function_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
     let s = input;
-    super::Inputs::named(s.map(), [ps(p, "layer").ok_or("layer is required")?].into_iter().chain(resample_target_name(p)?))
+    super::Inputs::named(s.map(), [super::imagery::raster_name(s.map(), p)?].into_iter().chain(resample_target_name(p)?))
 }
 /// Collects each function's actual target choice in step order.
 fn chain_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
     let s = input;
-    let mut names = vec![ps(p, "layer").ok_or("layer is required")?];
+    let mut names = vec![super::imagery::raster_name(s.map(), p)?];
     for step in p.get("steps").and_then(Value::as_array).ok_or("steps is required")? {
         names.extend(resample_target_name(step)?);
     }
     super::Inputs::named(s.map(), names)
 }
 /// Parses the literal raster selector used by each suitability criterion.
-fn criterion_layer(p: &Value) -> Result<&str, String> {
-    ps(p, "layer").ok_or_else(|| "each criterion names a raster layer".into())
+fn criterion_layer<'a>(map: &'a rustgis_map::Map, p: &'a Value) -> Result<&'a str, String> {
+    super::given_layer_name(map, p, "layer")?.ok_or_else(|| "each criterion names a raster layer".into())
 }
 /// Binds the same ordered criterion raster names used by the suitability executor.
 fn suitability_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
@@ -2988,7 +2986,7 @@ fn suitability_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<supe
         .and_then(Value::as_array)
         .ok_or("criteria is required")?
         .iter()
-        .map(criterion_layer)
+        .map(|c| criterion_layer(s.map(), c))
         .collect::<Result<Vec<_>, _>>()?;
     super::Inputs::named(s.map(), names)
 }
