@@ -573,7 +573,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   - **Subtitle** (`"subtitle"`, none by default; up to 200 characters): one line under the title,
     not bold, at the rows' text size and in the legend's ink; without a title it is the first
     line. The rows start under it, so a box holds one row less, which the fit and its warnings
-    count; a fit shrinks the rows, not the subtitle. Like the title, a line wider than the box
+    count; a fit shrinks the rows, not the subtitle. A line wider than the box
     runs past it. `""` takes it away.
   - **Sizes** (`"sizes"`, picked in the Format pane or set with a command): how the legend draws the rows that show a point
     layer's marker sizes, those of Proportional Symbols and those a layer sized by a field lists
@@ -781,7 +781,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   is not clipped. Reduce the size, add line breaks, turn on **Wrap to the box**, or resize or move
   the element to keep all its text;
   when every text it names is already wrapped (a legend's and a colorbar's titles always are), the
-  notice suggests only the size and the box. Lines left out below a text's
+  notice suggests only the size and the box, and for colorbars alone a larger colorbar or a
+  shorter title. Lines left out below a text's
   box are said as soon as they are: `layout.addElement` and `layout.update` warn how many lines
   don't fit when they set a text, its size, font or fallback font, bold, italic, alignment,
   spacing, line spacing, case, wrap or box, or show it, and the Format pane shows the count under
