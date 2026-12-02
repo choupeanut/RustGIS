@@ -14411,6 +14411,7 @@ fn a_legend_titled_past_its_box_says_the_rows_the_wrapped_title_takes() {
         class_labels: &NO_CLASS_LABELS,
         show_counts: false,
         one_row: false,
+        patch: (16.0, 9.0),
         sizes: Default::default(),
     };
     let rows = legend_sizes(&mut s, frame, &asked)[0];
