@@ -161,6 +161,12 @@ fn letter(c: char) -> bool {
     c.is_alphabetic() && !rtl_script(c)
 }
 
+/// A character the toolkit's direction guess reads as right to left: a letter of a right-to-left
+/// script, or a Persian or Arabic digit.
+fn rtl_strong(c: char) -> bool {
+    rtl_script(c) || matches!(c as u32, 0x0660..=0x0669 | 0x06F0..=0x06F9)
+}
+
 /// What the toolkit's direction guess makes of a character: `Some(true)` — of a
 /// right-to-left script, the line start that is laid out back to front (the digits
 /// of the Arabic block included, for their script is Arabic); `Some(false)` — of a
@@ -168,7 +174,7 @@ fn letter(c: char) -> bool {
 /// its own (digits, punctuation, marks, controls), which the guess skips.
 #[must_use]
 pub fn strong(c: char) -> Option<bool> {
-    if rtl_script(c) || matches!(c as u32, 0x0660..=0x0669 | 0x06F0..=0x06F9) {
+    if rtl_strong(c) {
         Some(true)
     } else if c.is_alphabetic() {
         Some(false)
@@ -189,7 +195,14 @@ fn closing(c: char) -> bool {
 /// script, or a Persian or Arabic digit (see [`strong`]). A cheap check before any work.
 #[must_use]
 pub fn has_rtl(s: &str) -> bool {
-    s.chars().any(|c| strong(c) == Some(true))
+    s.chars().any(rtl_strong)
+}
+
+/// Whether `s` holds a letter of a right-to-left script: text that reads backwards in a line laid
+/// out front to back. Persian and Arabic digits don't count: they read in logical order there.
+#[must_use]
+pub fn has_rtl_letter(s: &str) -> bool {
+    s.chars().any(rtl_script)
 }
 
 /// Whether `s` starts, past characters of no script of their own, with one of a
