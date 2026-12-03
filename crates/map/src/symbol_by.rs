@@ -422,8 +422,8 @@ impl<'a> Styler<'a> {
         if size == 0.0 {
             return Cow::Owned(Vec::new());
         }
-        // The size the marks are drawn for: a Proportional renderer's base symbol's (it sizes the
-        // symbol per feature, not the marks), else the feature's class's.
+        // The size the marks are set for: a Proportional renderer's base symbol's (each feature's
+        // proportional size then scales them against it), else the feature's class's.
         let base = match &self.layer.renderer {
             crate::Renderer::Proportional { .. } => self.layer.renderer.base_symbol().size,
             _ => self.base_symbol(row).size,
@@ -550,8 +550,8 @@ mod tests {
         // Sized 0: none.
         l.symbol_by.size = Some("0".into());
         assert!(l.styler(None).marks(0, &l.line_strokes).is_empty());
-        // Proportional symbols size the symbol per feature, not the marks: they scale against the
-        // renderer's base size.
+        // Proportional symbols scale the marks with each feature's size, against the renderer's
+        // base size.
         let base_sym = l.symbol(0);
         l.renderer = crate::Renderer::Proportional {
             field: "pop".into(),
