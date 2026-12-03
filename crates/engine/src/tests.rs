@@ -47605,6 +47605,48 @@ fn a_pasted_group_keeps_its_layers_in_drawing_order_around_a_subgroup() {
     assert_eq!((members(m, "Q"), members(m, "R")), (n[1..4].to_vec(), vec![n[2].clone()]));
 }
 
+/// A layer pasted into a group that has layers of its own goes in at the group's top, above them;
+/// a clipboard that holds a group's layers apart (only a hand-built one can) is gathered (#3353).
+#[test]
+fn a_paste_gathers_a_group_a_foreign_layer_splits_and_goes_in_at_the_top_of_a_group() {
+    let mut s = world();
+    let m = s.map();
+    let (a, x, b) = (m.layers[0].name.clone(), m.layers[1].name.clone(), m.layers[2].name.clone());
+    let names =
+        |m: &rustgis_map::Map, ids: &[u32]| m.layers.iter().filter(|l| ids.contains(&l.id)).map(|l| l.name.clone()).collect::<Vec<_>>();
+    // Into a group with layers of its own: above them, in the order copied.
+    s.run("group.add", &json!({"name": "G", "layers": [&b]})).unwrap();
+    s.run("layer.copy", &json!({"layer": [&a, &x]})).unwrap();
+    s.run("layer.paste", &json!({"group": "G"})).unwrap();
+    let m = s.map();
+    let g = m.groups.iter().find(|g| g.name == "G").map(|g| g.id).unwrap();
+    let inside = names(m, &m.group_layers(g));
+    assert_eq!(inside, [format!("{a} copy"), format!("{x} copy"), b.clone()]);
+    // A clipboard with a group's layers apart: P holds the first and last, the middle one is its own.
+    let mut s = world();
+    s.run("group.add", &json!({"name": "P", "layers": [&a, &b]})).unwrap();
+    s.run("layer.copy", &json!({"group": "P", "layer": [&x]})).unwrap();
+    if let Some(clip) = s.layer_clipboard.as_mut() {
+        let at = |clip: &crate::cmd::layer_copy::LayerClip, n: &str| clip.layers.iter().position(|l| l.name == n).unwrap();
+        let (mid, last) = (at(clip, &x), at(clip, &b));
+        clip.layers.swap(mid, last);
+        let order: Vec<&str> = clip.layers.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(order, [a.as_str(), x.as_str(), b.as_str()]);
+    }
+    s.run("map.new", &json!({"name": "Second"})).unwrap();
+    s.run("layer.paste", &Value::Null).unwrap();
+    let m = s.map();
+    let p = m.groups.iter().find(|g| g.name == "P").map(|g| g.id).unwrap();
+    let spots: Vec<usize> = m.layers.iter().enumerate().filter(|(_, l)| m.group_layers(p).contains(&l.id)).map(|(i, _)| i).collect();
+    assert_eq!(spots.len(), 2);
+    assert_eq!(
+        spots.last().copied(),
+        spots.first().map(|i| i + 1),
+        "P's layers stay together: {:?}",
+        m.layers.iter().map(|l| &l.name).collect::<Vec<_>>()
+    );
+}
+
 /// Large elevation models come as tiles in a projected coordinate system (#155): mosaic them on
 /// their own grid, clip by a polygon layer, share one stretch, and say when a raster is an overview.
 #[test]
