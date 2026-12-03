@@ -1414,6 +1414,13 @@ impl Layer {
         kind != GeometryType::None && (self.geometry_type() == kind || self.geometry_kinds.contains(&self.dataset.features, kind))
     }
 
+    /// Whether the layer's points can be obstacles for labels (#3526): it has points, draws them
+    /// (not a graphics, cluster or heat map layer), so an obstacle weight above 0 means something.
+    /// The one rule for `labels.placement`'s `obstacleWeight` and the Labeling pane's row.
+    pub fn takes_obstacle_weight(&self) -> bool {
+        !self.graphics && self.aggregation.is_none() && self.has_geometry(GeometryType::Point)
+    }
+
     /// Copies of every geometry in a map projection's coordinates (`key` names the projection),
     /// rebuilt lazily when the geometry or the projection changes. Points a projection can't show
     /// become NaN, which the renderer skips; features across a world projection's edge are cut
@@ -2498,7 +2505,7 @@ impl Map {
     pub fn file_paths_mut(&mut self) -> Vec<(&mut String, bool)> {
         let mut paths = Vec::new();
         for tile in &mut self.tiles {
-            if tile.archive_file().is_some() {
+            if tile.local_file().is_some() {
                 paths.push((&mut tile.url, false));
             }
         }

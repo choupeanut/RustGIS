@@ -719,6 +719,11 @@ pub trait FeatureSource: Send + Sync {
     fn remote(&self) -> Option<std::sync::Arc<remote::Remote>> {
         None
     }
+    /// Keeps only the fields `names` names, in that order, leaving the others unread, for a source
+    /// that can (a Parquet table, #3539): `false` for one that reads them all.
+    fn keep_fields(&mut self, _names: &[String]) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// Opens a file through its provider. `layer` names a table in a GeoPackage (default: the first).
@@ -846,6 +851,15 @@ pub fn open_url_blocking(url: &str) -> Result<Box<dyn FeatureSource>> {
     let file = remote::file(url);
     let f = file.clone();
     remote::drive_blocking(file, std::sync::Arc::new(move || open_file_now(f.clone())))
+}
+
+/// A Parquet table by its web address, read by range with only the columns `fields` names, waiting
+/// for it ([`parquet::read_table_now`], #3539): `None` for a file with a geometry column.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_table_url_blocking(url: &str, fields: Option<Vec<String>>) -> Result<Option<(Dataset, ReadReport)>> {
+    let file = remote::file(url);
+    let (f, name) = (file.clone(), url_name(file.url()));
+    remote::drive_blocking(file, std::sync::Arc::new(move || parquet::read_table_now(&f, &name, fields.as_deref())))
 }
 
 /// What a [`query_url`] read: the fields (the file's, then the nested columns asked for) and the

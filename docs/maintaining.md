@@ -340,6 +340,14 @@ north arrow with a font other than the sans require it too. A saved `layout.impo
 `project.openText` whose project needs it. A saved `layout.update` doesn't: it names no element
 kind, and an older reader refuses a font on a north arrow when the step runs.
 
+Projects with a layout scale bar whose halo is on (`halo.on` on a scale bar) require
+`layout-scale-bar-halo`, so an older reader refuses them instead of drawing the labels bare and
+saving the bar again without (#3633). Saved `layout.addElement` commands for a scale bar with
+`"halo": true` require it too, as do a saved `layout.import` or `report.existingTemplate` carrying
+such a bar and a saved `project.openText` whose project needs it. A saved `layout.update` doesn't,
+for the reason given for a north arrow's font. A halo turned off keeps its colour and width without
+requiring it: an older reader draws the same bar and, saving it again, forgets only those.
+
 Projects with a layout scale bar whose labels have a font of their own (`font` or `font_name` on a
 scale bar) require `layout-scale-bar-font`, so an older reader refuses them instead of drawing the
 sans-serif and saving the bar again without (#3468). Saved `layout.addElement` commands for a scale
@@ -407,6 +415,15 @@ Projects with a legend whose line and polygon patches aren't at their default si
 default and saving the legend again without the size (#3559). Saved `layout.addElement` and
 `layout.update` commands whose `patchWidth` or `patchHeight` is a number other than the default
 require it too; `null` and the defaults need nothing. A saved `layout.import` or
+`report.existingTemplate` carrying such a legend requires it as well, and a layout file
+(`.rgislayout`) with one lists it in its header.
+
+Projects with a legend in a font of its own (`font` other than the sans, or `font_name`, on a
+legend element) require `layout-legend-font`, so an older reader refuses them instead of drawing
+its texts in the sans and saving the legend again without the font (#3639). Saved
+`layout.addElement` commands that add a legend with a `font` other than the sans require it too. A
+saved `layout.update` isn't told what kind of element it changes, so it requires nothing: an older
+reader refuses a font on a legend when the step runs. A saved `layout.import` or
 `report.existingTemplate` carrying such a legend requires it as well, and a layout file
 (`.rgislayout`) with one lists it in its header.
 

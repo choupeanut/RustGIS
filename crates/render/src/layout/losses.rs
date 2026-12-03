@@ -186,7 +186,7 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                 }
                 // Its title at the size it is drawn at, its legend's text size (#2581), in the
                 // lines it is wrapped to and draws in its box's height (#3129).
-                ElementKind::Legend { title, frame, text_size, color, .. } => {
+                ElementKind::Legend { title, frame, text_size, color, font, font_name, .. } => {
                     // A legend drawn without ink draws no title, as a text without ink.
                     if color.is_some_and(|c| c.a() == 0) {
                         return None;
@@ -199,7 +199,7 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                     (
                         lines.join("\n"),
                         size,
-                        text::Face { bold: true, ..Default::default() },
+                        text::Face { bold: true, ..legend_face(*font, font_name.as_deref()) },
                         TextAlign::Left,
                         0.0,
                         0.0,
@@ -302,7 +302,7 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                 cy += px * 1.25 * block.1;
             }
             // A legend's subtitle, one line under its title, can run off the page too (#3324).
-            if let ElementKind::Legend { title, subtitle, text_size, .. } = &e.kind
+            if let ElementKind::Legend { title, subtitle, text_size, font, font_name, .. } = &e.kind
                 && !subtitle.is_empty()
             {
                 let size = legend_size(*text_size);
@@ -315,7 +315,8 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                     title_block(legend_title_drawn(lines.len(), r.height(), size, ppp), size, ppp)
                 };
                 let cy = r.y() + head + row / 2.0;
-                let ink = text::styled_bounds(subtitle, LEGEND_LABEL_PT * size * 1.33 * ppp, text::Face::default(), 0.0);
+                let face = legend_face(*font, font_name.as_deref());
+                let ink = text::styled_bounds(subtitle, LEGEND_LABEL_PT * size * 1.33 * ppp, face, 0.0);
                 off_page |= ink.is_some_and(|ink| {
                     r.x() + ink.left() < 0.0 || r.x() + ink.right() > w as f32 || cy + ink.top() < 0.0 || cy + ink.bottom() > h as f32
                 });

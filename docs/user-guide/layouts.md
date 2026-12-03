@@ -99,7 +99,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     no heading, and it can be left out) and the review, as it takes no style, accent or other text.
     A field left empty is left out (for the credit line, the reference and the headings, the
     command's default applies); the title is the exception: empty, it means no title. A layout the
-    command refuses is said, and the wizard stays open. The window can be resized. Its steps are
+    command refuses is said, and the wizard stays open. A mosaic sheet has a **Panels** step after
+    the style (below). The window can be resized. Its steps are
     listed on the left, and a click goes to one; a narrow screen leaves the list out, and the
     heading still says which step this is.
   - **The map**: the `extent` given (or the view) fitted north-up, without tilt, at a round scale,
@@ -285,7 +286,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     A figure leaves the style to its caption. In the menu, each sheet opens a list of those seven
     styles, each saying what it looks like, in its default accent (`"accent"` in the command
     picks another).
-  - **A mosaic** (`"style": "mosaic"`, from a script or the assistant; not in the menu) is a
+  - **A mosaic** (`"style": "mosaic"`, from a script or the Layout Wizard; not in the one-click menu) is a
     classic sheet whose map area holds a key map and 1 to 6 detail maps of the same map, listed in
     `"panels"` as `[west, south, east, north]` in degrees. The key map takes the left of a wide
     area, or the top of a tall one, with the grid, legend, scale bar, north arrow and locator; the
@@ -294,6 +295,13 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     **Extent indicators**). Without `"extent"` the key map holds every panel with a little room
     around them; the panels whose middle lies outside what the key map shows, which it can't
     number, are named in one warning. Panels stay in degrees where `"extent"` is given with `"crs"`.
+    The Layout Wizard offers it as the eighth style, with a **Panels** step after it: 1 to 6 panels,
+    each its west, south, east and north in degrees (on any map) or a bookmark of the map, an
+    optional label and an optional scale. A bookmark is followed by its name, as `layout.publication`
+    takes it: one updated, or made again under that name, moves the panel. On a mosaic its Map
+    step's first choice reads **Around the panels**, and the review lists the panels; one whose
+    sides are out of order, or whose bookmark was deleted or renamed, or was picked in a map or
+    project since switched or renamed, is said in its step, and Create says which and makes nothing.
     A panel may also be an object: `{"extent": [w, s, e, n]}` or `{"bookmark": "name"}` (what that
     bookmark of the map covers, as a map view of the app's size shows it: the sheet can differ
     where the view's size does), with a `"label"` and a `"scale"` if it
@@ -477,7 +485,12 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   length and height and moves down, and right, in its box to make room for larger labels, which
   reach no further past its top and left than the default size's, and `null` gives the default
   back) and the **Font** of its numbers and unit (sans-serif by default), with its **Fallback**,
-  both chosen as a text's are; its labels are measured in it, a wider family taking more room
+  both chosen as a text's are; its labels are measured in it, a wider family taking more room.
+  Over a dark or busy map, tick **Halo** to draw one behind the numbers and unit (not the bar): its
+  **Halo color** is automatic (white behind dark text, dark behind light) unless picked, and its
+  **Halo width** is how far it reaches beyond the letters (0 to 10 points, 1 by default). From a
+  command, `"halo":true`, `"haloColor"` and `"haloWidth"`, as `labels.style` takes them; turned
+  off, the colour and width are kept. PDF and SVG keep the halo as text
   (`"style":"line","units":"miles","divisions":2,"color":"#1F4E79","textSize":12,"font":"serif"`). A box too
   small for its labels and bar (too short, which draws the bar below it, too narrow for its last
   label, or so narrow that a larger last label runs into the first), or a label that runs off the
@@ -543,7 +556,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     short fills each column in turn and leaves out the last rows (a **Fit**, below, can change
     that).
     A legend says when its box loses rows or closes its columns up when it is given `"columns"`,
-    `"textSize"` (`null` included), `"showNoData"`, `"labels"`, `"classLabels"`, `"fit"`, `"showLayerNames"`, `"showCounts"`, `"title"`, `"subtitle"`, `"sizes"`, `"patchWidth"` or `"patchHeight"`, and,
+    `"textSize"` (`null` included), `"showNoData"`, `"labels"`, `"classLabels"`, `"fit"`, `"showLayerNames"`, `"showCounts"`, `"title"`, `"subtitle"`, `"sizes"`, `"patchWidth"`, `"patchHeight"`, `"font"` or `"fallback"`, and,
     in columns, at a text size of its own or with a fit, when its box, the order of its layers or
     what it lists changes. A legend in one column at the default size and with no fit is told so
     only when given one of those. A manual legend is checked when it is added or changed, as it always has been, not again
@@ -584,7 +597,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     keep the size the map draws them at, and the block is never split between columns. Class rows
     stay as rows.
   - **Patch size** (`"patchWidth"` 4 to 100 and `"patchHeight"` 3 to 100, in points at the default
-    text size; 16 and 9 unless set): how wide and how tall the patch of a line or polygon row, or of a classified raster's class, is.
+    text size; 16 and 9 unless set; **Patch width** and **Patch height** in the Format pane):
+    how wide and how tall the patch of a line or polygon row, or of a classified raster's class, is.
     They grow and shrink with the legend's text size, as its rows do. A taller patch makes the
     rows of lines, polygons and raster classes taller (a row is never shorter than the default's), and a wider one
     widens the column of patches, so the labels stay lined up. A point symbol keeps the size the
@@ -593,6 +607,11 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     markers and labels move with the widened column. The column is as wide as the patch even for a
     legend of point layers only, which draws no patch: the width is the legend's, so it leaves that
     room before the labels. `null` leaves each as it is.
+  - **Font** (`"font"` and `"fallback"`, sans-serif by default): the family of all its texts, the
+    title, subtitle, layer names, class labels and counts, chosen as a text's is (`"font":"serif"`,
+    or a family's name, kept and drawn in its `"fallback"` where it isn't installed). The columns, a **Fit** and the
+    warnings about a legend that doesn't fit measure in it, so a wider family takes more room. A
+    web layer's legend picture and a publication's legend don't change.
   - **Layer names** (`"showLayerNames"`, on by default): off, the name over each layer's classes,
     and over a web layer's legend picture, is left off. A layer drawn in one symbol keeps its name
     beside its swatch, since that is what labels it; classes that carry no label of their own

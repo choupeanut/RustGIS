@@ -77,8 +77,10 @@ mod mapview;
 mod markerimages;
 mod markerpick;
 pub use markerpick::{MarkerImage, marker_file_too_large};
-#[cfg(all(test, target_os = "linux"))]
-mod layout_reach;
+/// The check that every control and line of text on a surface can be reached, for this crate's
+/// tests and, through the `testing` feature, the phone's.
+#[cfg(all(any(test, feature = "testing"), target_os = "linux"))]
+pub mod layout_reach;
 mod matchcount;
 mod measure_units;
 mod modeldesigner;
@@ -874,7 +876,7 @@ pub(crate) fn fetch_within(
     timeout: Option<std::time::Duration>,
     ceiling: Reach,
 ) -> Slot<Result<(Vec<u8>, Reach), String>> {
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(any(test, feature = "testing"), target_os = "linux"))]
     crate::layout_reach::downloaded();
     let slot: Slot<Result<(Vec<u8>, Reach), String>> = Slot::default();
     let land = slot.clone();
@@ -5759,14 +5761,37 @@ impl RustGisApp {
             "ui.pane.presentation" => toggle_right(&mut self.ui, RightPane::Presentation),
             "ui.pane.notebook" => toggle_right(&mut self.ui, RightPane::Notebook),
             // `{"ask": text}` opens the pane and sends the text.
-            "ui.pane.assistant" => match p.get("ask").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()) {
-                Some(text) => {
-                    // Sent on the next frame, as a suggestion is.
-                    self.assistant.ask(text)?;
-                    self.ui.open_right(RightPane::Assistant);
+            "ui.pane.assistant" => {
+                let ask = p.get("ask").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty());
+                let connect = match p.get("connect") {
+                    None | Some(Value::Bool(false)) => false,
+                    Some(Value::Bool(true)) => true,
+                    Some(_) => return Err(tl!("ui.pane.assistant's connect is true or false").to_string()),
+                };
+                match ask {
+                    Some(_) if connect => return Err(tl!("ui.pane.assistant takes ask or connect, not both").to_string()),
+                    Some(text) => {
+                        // Sent on the next frame, as a suggestion is, where the conversation shows.
+                        self.assistant.ask(text)?;
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            self.connect.view = false;
+                        }
+                        self.ui.open_right(RightPane::Assistant);
+                    }
+                    // "Connect my agent", the pane's view for an agent the user already has.
+                    None if connect => {
+                        #[cfg(target_arch = "wasm32")]
+                        return Err(tl!("Connecting your own agent needs the desktop app: a web page can't be reached by it.").to_string());
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            connectui::open_view(self);
+                            self.ui.open_right(RightPane::Assistant);
+                        }
+                    }
+                    None => toggle_right(&mut self.ui, RightPane::Assistant),
                 }
-                None => toggle_right(&mut self.ui, RightPane::Assistant),
-            },
+            }
             "ui.pane.shares" => toggle_right(&mut self.ui, RightPane::Shares),
             // Share As: to a file (recorded under Status › Jobs), or a download in the browser.
             "ui.share" => {
@@ -6566,7 +6591,8 @@ impl RustGisApp {
             }
             // How the bytes are read, as `layer.addData` takes it (a command asking by
             // address, such as a plugin's: the dialog gives none of these).
-            for k in ["x", "y", "wkt", "delimiter", "paperSpace", "blocks", "stream", "as"] {
+            // "fields": a Parquet table's columns read (#3539).
+            for k in ["x", "y", "wkt", "delimiter", "paperSpace", "blocks", "stream", "as", "fields"] {
                 if let Some(v) = p.get(k).filter(|v| !v.is_null()) {
                     q[k] = v.clone();
                 }
@@ -10021,6 +10047,38 @@ mod record_tests {
                 assert_eq!(layer.connection, id.as_str().unwrap());
             }
         }
+    }
+
+    /// A Parquet table the app downloads whole keeps the columns asked for ("fields", #3539): the
+    /// download is added with them, not with every column.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_downloaded_parquet_table_keeps_the_fields_asked_for() {
+        let _turn = crate::fetching::turn();
+        use rustgis_engine::data::{Dataset, Feature, Field, FieldType, GeometryType, Value as Cell};
+        use rustgis_engine::render::rustgis_tiles::cache;
+        use std::io::{Read, Write};
+        let mut ds = Dataset::new("t", GeometryType::None, vec![Field::new("a", FieldType::Integer), Field::new("b", FieldType::Text)]);
+        ds.features.push(Feature { id: 1, geometry: None, attrs: vec![Cell::Int(7), Cell::Text("x".into())] });
+        let body = rustgis_engine::data::source::parquet::write(&ds).unwrap();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", server.local_addr().unwrap());
+        let reply = std::thread::spawn(move || {
+            let mut stream = crate::fetching::accept(&server).unwrap();
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            let mut chunk = [0; 1024];
+            let _ = stream.read(&mut chunk).unwrap();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+            stream.write_all(&body).unwrap();
+        });
+        let mut app = RustGisApp::with_sample();
+        app.run("ui.addUrl", json!({"url": format!("{origin}/kept.parquet"), "whole": true, "fields": ["b"]})).unwrap();
+        cache::wait(std::time::Duration::from_secs(5));
+        app.poll_data_downloads();
+        reply.join().unwrap();
+        let table = app.session.project.tables.iter().find(|t| t.name == "kept").expect("the table");
+        let names: Vec<&str> = table.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["b"]);
     }
 }
 
