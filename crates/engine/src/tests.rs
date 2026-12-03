@@ -14467,6 +14467,7 @@ fn a_legend_titled_past_its_box_says_the_rows_the_wrapped_title_takes() {
         one_row: false,
         patch: (16.0, 9.0),
         sizes: Default::default(),
+        font: Default::default(),
     };
     let rows = legend_sizes(&mut s, frame, &asked)[0];
     let title = crate::render::layout::legend_title_mm(9.0);
