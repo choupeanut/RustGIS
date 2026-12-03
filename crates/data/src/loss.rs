@@ -215,6 +215,12 @@ loss_codes! {
         "Curves, circles, rotated boxes or edges that follow the Earth's curve were read, drawn or written as straight segments.",
         "Keep the source file where exact curves matter: RustGIS draws curves as straight segments."
     ),
+    ApproximatedResolution => (
+        "approximated.resolution",
+        Approximated,
+        "A page was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 60 million pixels in all (25 million in the browser).",
+        "Export a smaller page to keep the resolution asked, or ask for the dpi the notice gives."
+    ),
     AssumedNullMarker => (
         "assumed.null-marker",
         Assumed,
