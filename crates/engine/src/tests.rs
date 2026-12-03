@@ -48150,8 +48150,14 @@ fn project_info_gives_a_filtered_layers_shown_count_and_extent() {
     let (shown, all) = (l["shownExtent"].as_array().unwrap(), whole["extent"].as_array().unwrap());
     assert!(shown[0].as_f64() > all[0].as_f64() && shown[2].as_f64() < all[2].as_f64(), "{l}");
     assert!(l.get("shownOf").is_none(), "a layer held in memory counts them all: {l}");
-    // Zoom To Layer frames that box.
+    // Zoom To Layer frames that box: the view covers it and is narrower than the whole layer.
+    s.view_size = (1000.0, 600.0);
     s.run("layer.zoomTo", &json!({"layer": "Countries"})).unwrap();
+    let view = s.run("info.project", &json!({"nameFilter": "Countries"})).unwrap()["extent"].clone();
+    let side = |v: &Value, i: usize| v[i].as_f64().unwrap();
+    assert!(side(&view, 0) <= side(&l["shownExtent"], 0) && side(&view, 1) <= side(&l["shownExtent"], 1), "{view} {l}");
+    assert!(side(&view, 2) >= side(&l["shownExtent"], 2) && side(&view, 3) >= side(&l["shownExtent"], 3), "{view} {l}");
+    assert!(side(&view, 2) - side(&view, 0) < side(&whole["extent"], 2) - side(&whole["extent"], 0), "{view} {whole}");
     // A query that matches nothing, and one that doesn't read (it hides nothing).
     s.run("layer.definitionQuery", &json!({"layer": "Countries", "where": "continent = 'Atlantis'"})).unwrap();
     let none = layer(&mut s);
@@ -48182,6 +48188,8 @@ fn project_info_counts_a_filtered_streamed_layer_by_what_is_loaded() {
     let info = s.run("info.project", &json!({"nameFilter": "scan"})).unwrap();
     let scan = &info["layers"][0];
     assert_eq!((&scan["features"], &scan["streamed"]), (&json!(200), &json!(true)), "{scan}");
+    // Nothing is loaded yet, so counting the loaded rows differs from counting the file's.
+    assert!(scan["loaded"].as_u64() < scan["features"].as_u64(), "{scan}");
     assert_eq!((&scan["shown"], &scan["shownOf"]), (&scan["loaded"], &json!("loaded")), "{scan}");
     assert!(scan.get("shownExtent").is_some(), "{scan}");
     let _ = std::fs::remove_dir_all(dir);
