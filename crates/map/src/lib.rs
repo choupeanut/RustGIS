@@ -3206,6 +3206,32 @@ impl Map {
         self.settle_tiles();
     }
 
+    /// Puts the layers `ids` back in this order, in the places they now take in the drawing
+    /// order, the other layers staying where they are (#3353). An id this map lacks is ignored, a
+    /// repeated one counts at its first place, and a layer not in `ids` is never moved.
+    pub fn restore_order(&mut self, ids: &[u32]) {
+        let mut rank: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+        for (i, id) in ids.iter().enumerate() {
+            rank.entry(*id).or_insert(i);
+        }
+        let slots: Vec<usize> = self.layers.iter().enumerate().filter(|(_, l)| rank.contains_key(&l.id)).map(|(i, _)| i).collect();
+        let rank_at = |layers: &[Layer], i: usize| layers.get(i).and_then(|l| rank.get(&l.id)).copied().unwrap_or(usize::MAX);
+        if slots.windows(2).all(|w| match w {
+            [a, b] => rank_at(&self.layers, *a) <= rank_at(&self.layers, *b),
+            _ => true,
+        }) {
+            return;
+        }
+        // Moving: the tile layers drawn over them keep their place.
+        self.release_tiles(ids);
+        let mut run: Vec<Layer> = slots.iter().rev().map(|i| self.layers.remove(*i)).collect();
+        run.sort_by_key(|l| rank.get(&l.id).copied().unwrap_or(usize::MAX));
+        for (slot, layer) in slots.into_iter().zip(run) {
+            self.layers.insert(slot, layer);
+        }
+        self.settle_tiles();
+    }
+
     /// Makes a project file's groups whole (#836): a parent that is the group itself, missing,
     /// in a loop or past [`MAX_GROUP_DEPTH`] levels is dropped (the group goes to the top
     /// level), and each group's layers are gathered together, the outermost groups first.
@@ -4393,6 +4419,26 @@ mod tests {
         let mut layer = Layer::new_streamed(1, source::SourceLayer::from_path("sites.fgb", None, handle));
         layer.dataset.fields = saved.iter().map(|name| Field::new(*name, FieldType::Integer)).collect();
         layer
+    }
+
+    #[test]
+    fn restore_order_reorders_only_the_listed_layers_in_their_places() {
+        let mut m = Map::new("m");
+        let ids: Vec<u32> =
+            ["a", "b", "c", "d", "e"].iter().map(|n| m.add_layer(Layer::new(0, Dataset::new(*n, GeometryType::Point, vec![])))).collect();
+        let names = |m: &Map| m.layers.iter().map(|l| l.name.as_str()).collect::<String>();
+        let at = |n: &str| m.layers.iter().find(|l| l.name == n).map(|l| l.id).unwrap_or(0);
+        assert_eq!(names(&m), "edcba", "added on top");
+        let (a, c, e) = (at("a"), at("c"), at("e"));
+        // The layers listed, in the places they take now (the first, third and last); d and b stay.
+        m.restore_order(&[a, c, e]);
+        assert_eq!(names(&m), "adcbe");
+        // Already in order, nothing listed, ids the map lacks, a repeated id: nothing breaks.
+        for list in [vec![a, c, e], vec![], vec![999, 1000], vec![c, c, 999]] {
+            m.restore_order(&list);
+            assert_eq!(names(&m), "adcbe", "{list:?}");
+        }
+        assert_eq!(m.layers.len(), ids.len());
     }
 
     #[test]

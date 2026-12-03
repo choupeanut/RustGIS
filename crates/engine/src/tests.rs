@@ -47539,6 +47539,72 @@ fn a_copied_group_pastes_with_its_subgroups() {
     assert_eq!(m.group_layers(target).len(), 4);
 }
 
+/// Pasting a group (or adding a group's layer file) keeps the drawing order when a subgroup sits
+/// between the parent's own layers (#3353): adding the parent first gathered its layers before the
+/// subgroup existed, dropping the subgroup's layers below the parent's later ones.
+#[test]
+fn a_pasted_group_keeps_its_layers_in_drawing_order_around_a_subgroup() {
+    let mut s = world();
+    // The sample has four layers: a fifth, a copy of one, for the deeper arrangement.
+    let mut extra = s.map().layers[0].clone();
+    extra.name = "Extra".into();
+    extra.dataset.name = "Extra".into();
+    s.map_mut().add_layer(extra);
+    let n: Vec<String> = s.map().layers.iter().map(|l| l.name.clone()).take(5).collect();
+    assert_eq!(n.len(), 5);
+    let names = |m: &rustgis_map::Map| m.layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
+    let members = |m: &rustgis_map::Map, g: &str| -> Vec<String> {
+        let id = m.groups.iter().find(|x| x.name == g).map(|x| x.id).unwrap();
+        m.group_layers(id).iter().filter_map(|l| m.layer(*l)).map(|l| l.name.clone()).collect()
+    };
+    let nested = |s: &mut Session| {
+        s.run("group.add", &json!({"name": "P", "layers": [&n[0], &n[1], &n[2], &n[3], &n[4]]})).unwrap();
+        s.run("group.add", &json!({"name": "Q", "parent": "P", "layers": [&n[1], &n[2], &n[3]]})).unwrap();
+        s.run("group.add", &json!({"name": "R", "parent": "Q", "layers": [&n[2]]})).unwrap();
+    };
+    // The issue's arrangement: P holds A, Q (with B) and C.
+    s.run("group.add", &json!({"name": "P", "layers": [&n[0], &n[1], &n[2]]})).unwrap();
+    s.run("group.add", &json!({"name": "Q", "parent": "P", "layers": [&n[1]]})).unwrap();
+    s.run("layer.copy", &json!({"group": "P"})).unwrap();
+    s.run("map.new", &json!({"name": "Second"})).unwrap();
+    let r = s.run("layer.paste", &Value::Null).unwrap();
+    assert_eq!(names(s.map()), n[..3], "pasted in the copied order");
+    assert_eq!(r["layers"].as_array().map(Vec::len), Some(3));
+    let m = s.map();
+    assert_eq!((m.groups.len(), members(m, "P")), (2, n[..3].to_vec()));
+    assert_eq!(members(m, "Q"), [n[1].clone()]);
+    // One undo step takes the paste back.
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert!(s.map().layers.is_empty());
+    // A deeper arrangement: a subgroup inside the subgroup, between two layers of each level.
+    let mut s = world();
+    let mut extra = s.map().layers[0].clone();
+    extra.name = "Extra".into();
+    extra.dataset.name = "Extra".into();
+    s.map_mut().add_layer(extra);
+    nested(&mut s);
+    assert_eq!(names(s.map())[..5], n[..]);
+    s.run("layer.copy", &json!({"group": "P"})).unwrap();
+    s.run("map.new", &json!({"name": "Second"})).unwrap();
+    s.run("layer.paste", &Value::Null).unwrap();
+    let m = s.map();
+    assert_eq!(names(m), n[..]);
+    assert_eq!(members(m, "P"), n[..]);
+    assert_eq!(members(m, "Q"), n[1..4]);
+    assert_eq!(members(m, "R"), [n[2].clone()]);
+    // A group file added back, which places the same way.
+    let path = std::env::temp_dir().join(format!("rustgis-3353-{}.rgislyr", std::process::id()));
+    let at = path.to_string_lossy().to_string();
+    s.run("map.activate", &json!({"name": s.project.maps[0].name.clone()})).unwrap();
+    s.run("layer.save", &json!({"group": "P", "path": at})).unwrap();
+    s.run("map.new", &json!({"name": "Third"})).unwrap();
+    s.run("layer.addLayerFile", &json!({"path": at})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let m = s.map();
+    assert_eq!(names(m), n[..]);
+    assert_eq!((members(m, "Q"), members(m, "R")), (n[1..4].to_vec(), vec![n[2].clone()]));
+}
+
 /// Large elevation models come as tiles in a projected coordinate system (#155): mosaic them on
 /// their own grid, clip by a polygon layer, share one stretch, and say when a raster is an overview.
 #[test]
