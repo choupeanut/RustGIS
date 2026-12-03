@@ -182,7 +182,7 @@ pub(in crate::cmd::layout) fn say_legend_fit(s: &mut Session, li: usize, id: u32
         _ => None,
     };
     // The title wraps to the box (#3129), and a subtitle takes a row under it: the rows have what is left.
-    let head = crate::render::layout::legend_title_block_mm(title, (e.w, e.h), *text_size)
+    let head = crate::render::layout::legend_title_block_in_mm(title, (e.w, e.h), *text_size, (*font, font_name.as_deref()))
         + crate::render::layout::legend_head_mm("", subtitle, *text_size);
     let room = (e.w, e.h - head);
     let (all_classes, hide_other, show_no_data, exclude, columns, labels, text_size) =

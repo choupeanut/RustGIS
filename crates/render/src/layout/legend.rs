@@ -1383,7 +1383,7 @@ pub(super) fn legend_missing(
     let mut y = r.y();
     if !title.is_empty() {
         // Wrapped to the box (#3129), as a colorbar's is: the rows start under its last line.
-        let lines = legend_title_lines(title, f64::from(r.width()) / (f64::from(ppp) * PT_PER_MM), opts.text_size);
+        let lines = legend_title_lines_in(title, f64::from(r.width()) / (f64::from(ppp) * PT_PER_MM), opts.text_size, opts.face);
         let drawn = legend_title_drawn(lines.len(), r.height(), opts.size, ppp);
         let line = LEGEND_ROW * opts.size * ppp;
         let pitch = title_pitch(opts.size, ppp);
@@ -1830,10 +1830,17 @@ pub(super) fn title_block(lines: usize, size: f32, ppp: f32) -> f32 {
 /// resolution whatever it is drawn at, in a legend whose text is `text_size` points. A title with
 /// no text is one empty line, which takes the room it always took; none for no title.
 pub fn legend_title_lines(title: &str, width_mm: f64, text_size: f64) -> Vec<String> {
+    legend_title_lines_in(title, width_mm, text_size, text::Face::default())
+}
+
+/// [`legend_title_lines`] of a legend whose texts are in `face` (its title is that face's bold,
+/// as it is drawn), so a wider family wraps where the sans doesn't.
+pub(super) fn legend_title_lines_in(title: &str, width_mm: f64, text_size: f64, face: text::Face) -> Vec<String> {
     if title.is_empty() {
         return Vec::new();
     }
-    let lines = title_lines(title, width_mm, f64::from(LEGEND_TITLE_PT * legend_size(text_size)));
+    let bold = text::Face { bold: true, ..face };
+    let lines = title_lines(title, width_mm, f64::from(LEGEND_TITLE_PT * legend_size(text_size)), bold);
     if lines.is_empty() { vec![String::new()] } else { lines }
 }
 
@@ -1856,7 +1863,17 @@ pub(super) fn legend_title_drawn(lines: usize, height: f32, size: f32, ppp: f32)
 /// whose text is `text_size` points: [`legend_title_mm`] for one line, a line's pitch more for each
 /// line it wraps to that the box has the height to draw (#3129). 0 for no title.
 pub fn legend_title_block_mm(title: &str, (w, h): (f64, f64), text_size: f64) -> f64 {
-    let lines = legend_title_lines(title, w, text_size).len();
+    legend_title_block_in_mm(title, (w, h), text_size, (Default::default(), None))
+}
+
+/// [`legend_title_block_mm`] of a legend in `font` (a family, and the installed one it names).
+pub fn legend_title_block_in_mm(
+    title: &str,
+    (w, h): (f64, f64),
+    text_size: f64,
+    font: (rustgis_map::layout::FontFamily, Option<&str>),
+) -> f64 {
+    let lines = legend_title_lines_in(title, w, text_size, legend_face(font.0, font.1)).len();
     if lines == 0 {
         return 0.0;
     }

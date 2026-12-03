@@ -194,7 +194,7 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                     let ElementKind::MapFrame { map, .. } = &layout.element(*frame)?.kind else { return None };
                     map_index(maps, map)?;
                     let size = LEGEND_TITLE_PT * legend_size(*text_size);
-                    let lines = legend_title_lines(title, e.w, *text_size);
+                    let lines = legend_title_lines_in(title, e.w, *text_size, legend_face(*font, font_name.as_deref()));
                     let fits = legend_title_drawn(lines.len(), r.height(), legend_size(*text_size), ppp);
                     (
                         lines.join("\n"),
@@ -311,7 +311,7 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                 let head = if title.is_empty() {
                     0.0
                 } else {
-                    let lines = legend_title_lines(title, e.w, *text_size);
+                    let lines = legend_title_lines_in(title, e.w, *text_size, legend_face(*font, font_name.as_deref()));
                     title_block(legend_title_drawn(lines.len(), r.height(), size, ppp), size, ppp)
                 };
                 let cy = r.y() + head + row / 2.0;

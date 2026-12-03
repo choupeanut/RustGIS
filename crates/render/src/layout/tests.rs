@@ -10226,3 +10226,23 @@ fn a_scale_bars_halo_reaches_its_width_in_points() {
     let wider = leftmost(6.0) as i32 - leftmost(12.0) as i32;
     assert!((7..=9).contains(&wider), "6 points are 8 pixels, not {wider}");
 }
+
+/// A legend's title wraps in the legend's own face (#3129, #3639): a width the sans takes a title
+/// in on one line, a serif that is wider takes in two, so the title still wraps inside the box.
+#[test]
+fn a_legends_title_wraps_in_its_own_font() {
+    let title = "Population density per square kilometre";
+    let serif = legend_face(rustgis_map::layout::FontFamily::Serif, None);
+    let wide = |face: text::Face| f64::from(text::measure_in(title, LEGEND_TITLE_PT * legend_size(9.0), text::Face { bold: true, ..face }));
+    let (sans_w, serif_w) = (wide(text::Face::default()), wide(serif));
+    // Whichever of the two is wider, a box as wide as the narrower one's title wraps in the wider.
+    let (narrow, broad) = if serif_w > sans_w { (text::Face::default(), serif) } else { (serif, text::Face::default()) };
+    assert!((serif_w - sans_w).abs() > 4.0, "the faces measure alike: {serif_w} {sans_w}");
+    let box_mm = wide(narrow).min(serif_w.max(sans_w)) / PT_PER_MM + 0.5 / PT_PER_MM;
+    assert_eq!(legend_title_lines_in(title, box_mm, 9.0, narrow).len(), 1);
+    let lines = legend_title_lines_in(title, box_mm, 9.0, broad);
+    assert!(lines.len() >= 2, "{lines:?}");
+    assert_eq!(lines.join(" "), title);
+    // The default face is the sans a legend always drew in.
+    assert_eq!(legend_title_lines(title, box_mm, 9.0), legend_title_lines_in(title, box_mm, 9.0, text::Face::default()));
+}
