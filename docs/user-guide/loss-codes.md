@@ -240,7 +240,7 @@ A page was drawn at a lower resolution than asked, because a page holds at most 
 
 **Where you see it:** exporting a layout (`layout.export`, Export Layout, Print) or viewing one for the Assistant, when its page at the dpi asked would pass those limits (an A2 page at 300 dpi in the browser). A PNG is drawn at the lower dpi; in a PDF or SVG, its pictures and the detail of its vectors are.
 
-**What to do:** Export a smaller page to keep the resolution asked, or ask for the dpi the notice gives.
+**What to do:** Export a smaller page to keep the resolution asked. When the notice gives 36 dpi or more, you can also ask for that dpi; a lower request is raised to 36 dpi, so the notice comes back.
 
 ## Assumed
 
