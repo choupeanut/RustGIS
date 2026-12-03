@@ -182,6 +182,27 @@ mod tests {
     }
 
     #[test]
+    fn a_message_of_digits_alone_is_put_in_display_form() {
+        let chars = |s: &str| s.chars().count() as f32;
+        // The toolkit lays out a line that starts with a Persian or Arabic digit back to front,
+        // so a message of those digits alone is rewritten as one that holds a letter is.
+        assert_eq!(visual("۱۲۳"), "۳۲۱");
+        assert_eq!(visual("١٢٣"), "٣٢١");
+        assert_eq!(visual("۱۲۳\nabc"), "۳۲۱\nabc");
+        assert_ne!(super::visual("۱۲۳"), "۱۲۳", "the form is marked, so it can be put back");
+        assert_eq!(fit("۱۲۳ ۴۵۶", 30.0, &chars), "۶۵۴ ۳۲۱");
+        // One digit reads the same either way; ASCII digits and left-to-right lines stay.
+        assert_eq!(visual("۱"), "۱");
+        assert_eq!(visual("123"), "123");
+        assert_eq!(visual("abc ۱۲۳"), "abc ۱۲۳");
+        assert_eq!(visual(""), "");
+        // A line that holds a mark of its data's own stays as it is.
+        assert_eq!(super::visual("\u{2063}۱۲۳"), "\u{2063}۱۲۳");
+        assert!(super::has_rtl("۱۲۳") && super::has_rtl("١٢٣"));
+        assert!(!super::has_rtl("123") && !super::has_rtl("abc"));
+    }
+
+    #[test]
     fn a_row_of_digits_alone_is_put_in_display_form() {
         let chars = |s: &str| s.chars().count() as f32;
         // Persian and Arabic digits are laid out back to front, with no letter beside them.

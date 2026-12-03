@@ -185,10 +185,11 @@ fn closing(c: char) -> bool {
     matches!(c, ')' | ']' | '}' | '»' | '›')
 }
 
-/// Whether any right-to-left text is in `s`: a cheap check before any work.
+/// Whether any text the toolkit lays out right to left is in `s`: a letter of a right-to-left
+/// script, or a Persian or Arabic digit (see [`strong`]). A cheap check before any work.
 #[must_use]
 pub fn has_rtl(s: &str) -> bool {
-    s.chars().any(rtl_script)
+    s.chars().any(|c| strong(c) == Some(true))
 }
 
 /// Whether `s` starts, past characters of no script of their own, with one of a
@@ -217,7 +218,7 @@ pub fn visual(s: &str) -> String {
 /// One line of [`visual`]. Display forms put into it (a translated part of a message) are put
 /// back in logical order first, so the line is shaped as a whole. A line that starts
 /// left-to-right, or still holds a mark (its data's), comes back as it is. A line of Persian or
-/// Arabic digits alone is back to front too, though [`has_rtl`] finds no letter in it.
+/// Arabic digits alone is back to front too.
 #[must_use]
 pub fn visual_line(line: &str) -> String {
     let logical = unmark_line(line, true);
