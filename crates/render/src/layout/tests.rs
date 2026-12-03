@@ -5471,6 +5471,8 @@ fn a_legends_title_lines_past_its_box_are_left_out_and_said() {
             show_counts: Default::default(),
             sizes: Default::default(),
             subtitle: String::new(),
+            font: Default::default(),
+            font_name: None,
         };
         let id = l.add("Legend", (10.0, 10.0, w, h), kind);
         (l, id)
@@ -5539,6 +5541,8 @@ fn a_legends_subtitle_is_checked_under_its_wrapped_title() {
             show_counts: Default::default(),
             sizes: Default::default(),
             subtitle: "Wg".into(),
+            font: Default::default(),
+            font_name: None,
         };
         l.add("Legend", (0.0, 0.0, w, h), kind);
         text_losses(&l, &[Map::new("m")], 96.0, &info)
@@ -5606,6 +5610,8 @@ fn a_transparent_legends_title_is_not_lost_text() {
             show_counts: Default::default(),
             sizes: Default::default(),
             subtitle: String::new(),
+            font: Default::default(),
+            font_name: None,
         };
         l.add("Legend", (0.0, 0.0, 100.0 / PT_PER_MM, 6.0), kind);
         text_losses(&l, &[Map::new("m")], 96.0, &info)
