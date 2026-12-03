@@ -61,7 +61,7 @@ fn layout_bytes_for(
 /// millimetres from the page's top left), drawn at that `dpi` rather than cut out of the whole
 /// page: what the assistant's `view_map` shows of a layout. It says what exporting the page says
 /// of it: texts cut off, named fonts still being read, frames drawn without their cast shadows,
-/// pictures drawn as a grey box, charts' notices.
+/// pictures drawn as a grey box, charts' notices, and a whole page drawn at a lower dpi than asked.
 pub fn layout_png(s: &mut Session, li: usize, dpi: f64, region: Option<[f64; 4]>) -> Result<Vec<u8>, String> {
     let img = layout_page(s, li, dpi, region, |layout, maps, info| match region {
         Some(r) => rustgis_render::layout::render_region(layout, maps, dpi, info, r),

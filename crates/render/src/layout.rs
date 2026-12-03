@@ -325,7 +325,7 @@ pub fn page_scale_notice(layout: &Layout, dpi: f64, format: &str) -> Option<Stri
         return None;
     }
     let dpi_of = |k: f64| k * 96.0 / PT_PER_MM;
-    // A whole dpi short is only rounding, as Capture To Clipboard says it.
+    // The dpi drawn at is floored, as Capture To Clipboard says it; the one asked is rounded.
     let (drawn, wanted) = (dpi_of(k).floor(), dpi_of(asked).round());
     let limits = format!("a page holds at most {MAX_SIDE:.0} pixels a side and {:.0} million pixels in all", MAX_PIXELS / 1e6);
     Some(if format == "PNG" {
