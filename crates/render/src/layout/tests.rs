@@ -6735,23 +6735,25 @@ fn a_map_label_under_a_grid_label_is_left_out() {
         glyphs: Vec::new(),
         background: None,
     };
-    let finished = |labels: Vec<crate::PlacedLabel>, unplaced: Vec<crate::PlacedLabel>, grid: Option<&Grid>| {
-        let img = crate::Rendered {
-            pixmap: white(),
-            labels,
-            unplaced,
-            attribution: Vec::new(),
-            tiles_pending: false,
-            data_pending: false,
-            tile_errors: Vec::new(),
-            absent: Vec::new(),
-            partial: Vec::new(),
-            pending_in_place: Vec::new(),
-            recorded: None,
-            label_layers: Default::default(),
+    let finished_with =
+        |labels: Vec<crate::PlacedLabel>, unplaced: Vec<crate::PlacedLabel>, layers: crate::LabelLayers, grid: Option<&Grid>| {
+            let img = crate::Rendered {
+                pixmap: white(),
+                labels,
+                unplaced,
+                attribution: Vec::new(),
+                tiles_pending: false,
+                data_pending: false,
+                tile_errors: Vec::new(),
+                absent: Vec::new(),
+                partial: Vec::new(),
+                pending_in_place: Vec::new(),
+                recorded: None,
+                label_layers: layers,
+            };
+            finish_frame(img, &map, ppp, grid.map(|g| (&map, &view, g, false)), &[], None).0.into_pixmap()
         };
-        finish_frame(img, &map, ppp, grid.map(|g| (&map, &view, g, false)), &[], None).0.into_pixmap()
-    };
+    let finished = |labels, unplaced, grid: Option<&Grid>| finished_with(labels, unplaced, Default::default(), grid);
     let over = label("Trinidad and Tobago", (x0 + x1) / 2.0, (y0 + y1) / 2.0);
     let clear = label("Trinidad and Tobago", fw as f32 / 2.0, fh as f32 / 2.0);
     let bare = finished(Vec::new(), Vec::new(), Some(&grid));
@@ -6763,6 +6765,28 @@ fn a_map_label_under_a_grid_label_is_left_out() {
         finished(Vec::new(), Vec::new(), None).data(),
         "with no grid, it is drawn"
     );
+    // Graphics text (the labels placed first, before the map's own) is always drawn, over a grid label too.
+    let fixed = crate::LabelLayers { fixed: 1, ..Default::default() };
+    assert!(
+        finished_with(vec![over.clone()], Vec::new(), fixed, Some(&grid)).data() != bare.data(),
+        "a text graphic under a grid label is drawn"
+    );
+    // A label with an icon whose text isn't optional stays whole (its icon is in the map already);
+    // when its text is optional, the text is left out and the icon stays.
+    let icon = crate::PlacedIcon {
+        image: std::sync::Arc::new(Pixmap::new(1, 1).unwrap()),
+        x: 0.0,
+        y: 0.0,
+        w: 1.0,
+        h: 1.0,
+        angle: None,
+        alpha: 1.0,
+    };
+    let mut pair = over.clone();
+    pair.icon = Some(icon);
+    assert!(finished(vec![pair.clone()], Vec::new(), Some(&grid)).data() != bare.data(), "a text its icon needs is drawn");
+    pair.collide.text_optional = true;
+    assert!(finished(vec![pair], Vec::new(), Some(&grid)).data() == bare.data(), "an optional text is left out");
     // The red preview of a label that found no room is left out too.
     assert!(finished(Vec::new(), vec![over], Some(&grid)).data() == bare.data(), "a preview under a grid label is left out");
     // A label with no clearance whose box starts a third of the grid label's halo past its letters
