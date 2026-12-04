@@ -10456,8 +10456,8 @@ fn render_drawing_inner(map: &mut Map, view: &View, failed_source: &mut Option<u
 
 /// Leaves out the placed `labels` whose text would fall under any of the `over` boxes (points: left,
 /// top, right, bottom), such as a layout frame's grid labels (#3359), `layers` kept in step. A label
-/// left out for want of room is thinning, as on any map, not a loss. Only the text is tested: an
-/// icon is already drawn into the map.
+/// left out for want of room is thinning, as on any map, not a loss. Only the label's text is tested,
+/// with its padding and halo ([`label_boxes`]): an icon is already drawn into the map.
 pub(crate) fn leave_out_labels_over(labels: &mut Vec<PlacedLabel>, layers: &mut LabelLayers, over: &[[f32; 4]]) {
     if over.is_empty() {
         return;
