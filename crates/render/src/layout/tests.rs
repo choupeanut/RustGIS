@@ -6696,6 +6696,71 @@ fn a_frames_attribution_keeps_clear_of_its_grid_labels() {
     }
 }
 
+/// A frame's map label that would fall under one of its grid's labels is left out, and the grid's
+/// label is drawn whole (#3359); a label clear of them, or on a frame with no grid, is drawn.
+#[test]
+fn a_map_label_under_a_grid_label_is_left_out() {
+    use rustgis_map::layout::Grid;
+    let (fw, fh, ppp) = (80.0 * PT_PER_MM, 80.0 * PT_PER_MM, 2.0);
+    let map = Map::new("m");
+    let view =
+        View { width: fw, height: fh, pixels_per_point: ppp, camera: frame_camera(&map, Coord::new(0.0, 0.0), 2e8, 0.0, 0.0), sky: false };
+    let white = || {
+        let mut pm = Pixmap::new((fw * ppp) as u32, (fh * ppp) as u32).unwrap();
+        pm.fill(tiny_skia::Color::WHITE);
+        pm
+    };
+    let grid = Grid { step: 30.0, color: Rgba::new(0, 0, 0, 0), ..Grid::default() };
+    let mut scratch = Canvas::from_pixmap(white());
+    let boxes = draw_grid(&mut scratch, &map, &view, &grid, false);
+    let (_, [x0, y0, x1, y1]) = *boxes.iter().find(|(e, _)| *e == Edge::Bottom).unwrap();
+    let label = |text: &str, x: f32, y: f32| crate::PlacedLabel {
+        text: text.into(),
+        x,
+        y,
+        size: 10.0,
+        color: Rgba::rgb(0, 0, 0),
+        halo: None,
+        halo_width: None,
+        bold: false,
+        icon: None,
+        align: 0.0,
+        framed: false,
+        italic: false,
+        spacing: 0.0,
+        font: None,
+        line_align: rustgis_map::layout::TextAlign::Left,
+        angle: None,
+        collide: Default::default(),
+        glyphs: Vec::new(),
+        background: None,
+    };
+    let finished = |labels: Vec<crate::PlacedLabel>, grid: Option<&Grid>| {
+        let img = crate::Rendered {
+            pixmap: white(),
+            labels,
+            unplaced: Vec::new(),
+            attribution: Vec::new(),
+            tiles_pending: false,
+            data_pending: false,
+            tile_errors: Vec::new(),
+            absent: Vec::new(),
+            partial: Vec::new(),
+            pending_in_place: Vec::new(),
+            recorded: None,
+            label_layers: Default::default(),
+        };
+        finish_frame(img, &map, ppp, grid.map(|g| (&map, &view, g, false)), &[], None).0.into_pixmap()
+    };
+    let over = label("Trinidad and Tobago", (x0 + x1) / 2.0, (y0 + y1) / 2.0);
+    let clear = label("Trinidad and Tobago", fw as f32 / 2.0, fh as f32 / 2.0);
+    let bare = finished(Vec::new(), Some(&grid));
+    // (Compared as a bool: a failed `assert_eq!` would print both pictures.)
+    assert!(finished(vec![over.clone()], Some(&grid)).data() == bare.data(), "the label under a grid label is left out");
+    assert_ne!(finished(vec![clear], Some(&grid)).data(), bare.data(), "a label clear of the grid's labels is drawn");
+    assert_ne!(finished(vec![over], None).data(), finished(Vec::new(), None).data(), "with no grid, it is drawn");
+}
+
 /// The pixels of a `w` × `h` point frame its credit darkens once finished in `shape`, and
 /// whether each lies inside that shape.
 fn credit_pixels((w, h): (f32, f32), credit: &str, shape: &FrameShape) -> Vec<(u32, u32, bool)> {

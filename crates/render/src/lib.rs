@@ -10454,6 +10454,33 @@ fn render_drawing_inner(map: &mut Map, view: &View, failed_source: &mut Option<u
     pm.into_drawing().ok_or_else(|| "could not complete the drawing".to_string())
 }
 
+/// Leaves out the placed `labels` whose text would fall under any of the `over` boxes (points: left,
+/// top, right, bottom), such as a layout frame's grid labels (#3359), `layers` kept in step. A label
+/// left out for want of room is thinning, as on any map, not a loss. Only the text is tested: an
+/// icon is already drawn into the map.
+pub(crate) fn leave_out_labels_over(labels: &mut Vec<PlacedLabel>, layers: &mut LabelLayers, over: &[[f32; 4]]) {
+    if over.is_empty() {
+        return;
+    }
+    let keep: Vec<bool> = labels
+        .iter()
+        .map(|l| {
+            let under = |b: &[f32; 4]| over.iter().any(|o| b[0] < o[2] && o[0] < b[2] && b[1] < o[3] && o[1] < b[3]);
+            !label_boxes(l).0.iter().any(under)
+        })
+        .collect();
+    if keep.iter().all(|k| *k) {
+        return;
+    }
+    // The layers run alongside the labels when they are kept at all.
+    if layers.placed.len() == labels.len() {
+        let mut at = keep.iter();
+        layers.placed.retain(|_| at.next().copied().unwrap_or(true));
+    }
+    let mut at = keep.iter();
+    labels.retain(|_| at.next().copied().unwrap_or(true));
+}
+
 /// A map layer's name as a recording's layer is named (#1815): a layer with none is named after
 /// its id, as a layout element with none is after its kind.
 fn layer_name(layer: &rustgis_map::Layer) -> String {
@@ -10757,6 +10784,29 @@ mod tests {
             glyphs: Vec::new(),
             background: None,
         }
+    }
+
+    /// Labels under a layout grid's labels are left out (#3359), each layer id kept with its label;
+    /// a label at no place, or none to leave out, changes nothing.
+    #[test]
+    fn labels_under_boxes_are_left_out_with_their_layers() {
+        let over = [[0.0, 0.0, 30.0, 30.0]];
+        let mut labels = vec![label("Under", 10.0, None, 0.0), label("Clear", 200.0, None, 0.0)];
+        let mut layers = LabelLayers { placed: vec![1, 2], unplaced: Vec::new() };
+        leave_out_labels_over(&mut labels, &mut layers, &over);
+        assert_eq!(labels.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["Clear"]);
+        assert_eq!(layers.placed, [2]);
+        // Layers not kept (an empty list) stay empty; no boxes leave every label.
+        let mut labels = vec![label("Under", 10.0, None, 0.0), label("Clear", 200.0, None, 0.0)];
+        let mut layers = LabelLayers::default();
+        leave_out_labels_over(&mut labels, &mut layers, &[]);
+        assert_eq!(labels.len(), 2);
+        leave_out_labels_over(&mut labels, &mut layers, &over);
+        assert!(layers.placed.is_empty() && labels.len() == 1);
+        // Hostile places and boxes: kept, no panic.
+        let mut labels = vec![label("Lost", f32::NAN, None, 0.0), label("Far", f32::INFINITY, None, f32::NAN)];
+        leave_out_labels_over(&mut labels, &mut LabelLayers::default(), &[[f32::NAN, 0.0, f32::INFINITY, 1e30]]);
+        assert_eq!(labels.len(), 2);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

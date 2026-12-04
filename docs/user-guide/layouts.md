@@ -384,6 +384,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   running along the edge, and their **Label size** (`"labelSize"`, 4 to 100 points, 8 by default;
   their room from the frame's edge and a measured grid's MGRS square names follow in proportion,
   labels that would then touch, or that reach further in than the frame is across, are left out,
+  as is a map label that would fall under one,
   and `null` gives the default back). From a command:
   `layout.addElement={"kind":"grid","step":0.5,"style":"ticks","format":"dms","edges":["top","bottom","left","right"],"labelOrientation":"vertical"}`
   (given again, it changes only the options it names), or `layout.update` with
