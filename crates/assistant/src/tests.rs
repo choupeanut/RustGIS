@@ -1564,12 +1564,18 @@ fn mcp_tells_relay_agents_the_user_is_watching() {
     assert!(text.starts_with(private["instructions"].as_str().unwrap()) && text.contains("watch the map"), "{text}");
 }
 
-/// The server's instructions teach the help first, "ignores" as a mistake and full paths, and
+/// The server's instructions teach the help first, what an "ignores" notice means and full paths, and
 /// name every built-in skill (#3393).
 #[test]
 fn mcp_instructions_teach_the_help_and_name_every_skill() {
     let text = mcp::Server::default().instructions();
-    for rule in ["read its params in search_commands", "ignores", "notices", "~ is not expanded"] {
+    for rule in [
+        "read its params in search_commands",
+        "ignores",
+        "already ran without those keys",
+        "do not repeat the same change",
+        "~ is not expanded",
+    ] {
         assert!(text.contains(rule), "{rule}: {text}");
     }
     for skill in crate::skills::built_in() {

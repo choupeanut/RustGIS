@@ -37,7 +37,7 @@ const INSTRUCTIONS: &str = "RustGIS is a desktop GIS. This server holds one Rust
 - read_features reads attribute rows of a layer or a standalone table, with a where clause.\n\
 - search_docs and read_doc look things up in the RustGIS documentation.\n\
 - Before you use a command for the first time, read its params in search_commands, and pass only the keys it lists.\n\
-- A notice \"<command> ignores …\" in a result's notices means those keys did nothing: correct them and run the command again. Read every result's notices.\n\
+- A notice \"<command> ignores …\" in a result's notices means the command already ran without those keys: do not repeat the same change, and pass only the keys it lists in later calls. Read every result's notices.\n\
 - File paths: give them in full. ~ is not expanded, and a relative path is read from the working folder.\n\
 - Skills are step-by-step guides. Read one before a task it covers, with prompts/get or the resource rustgis://skills/<name>: thematic-map (style a layer by its data and export the map), explore-data (questions about a layer's data), print-layout (for a printable layout, read this first), geoprocessing (run and chain tools), add-data (open files, web addresses and databases), share-web-map (web maps, layers and images as files).\n\
 Open data with the layer.addData command ({\"path\": …}) and save with project.saveAs ({\"path\": \"*.rgis\"}); \

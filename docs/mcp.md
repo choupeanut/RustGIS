@@ -372,7 +372,7 @@ as MCP prompts (`prompts/list` and `prompts/get`), and also as resources (`rustg
 can read for its model, since most clients show prompts only to the user. Every built-in documentation page is also a
 resource (`rustgis://docs/cli.md`, `rustgis://docs/user-guide/maps.md`…) that a client can attach
 to a conversation. The server's instructions tell the model to read a command's parameters in `search_commands`
-before its first use, to treat an "ignores" notice as a mistake, to give file paths in full, and name the skills. Successful JSON tool results use the default
+before its first use, to read an "ignores" notice as a command that already ran without those keys (so it isn't repeated), to give file paths in full, and name the skills. Successful JSON tool results use the default
 [tool-output budget](user-guide/assistant.md#tool-output-limits): an estimated 10,000 tokens
 per result. Read large documentation results in sections or continue with `next_offset`.
 
