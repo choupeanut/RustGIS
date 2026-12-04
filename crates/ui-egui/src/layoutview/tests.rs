@@ -3908,6 +3908,72 @@ fn a_capture_keeps_the_text_being_typed() {
     assert_eq!(text, "Typed");
 }
 
+/// A map frame with a measured grid and two section lines, A and B, in a new layout.
+fn frame_with_grid_and_sections() -> (RustGisApp, usize, u32) {
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Typing"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let frame = app.session.project.layouts[li].elements.iter().find(|e| matches!(e.kind, super::ElementKind::MapFrame { .. })).unwrap().id;
+    app.run("layout.update", json!({"layout": li, "element": frame, "grid": {"type": "measured"}})).unwrap();
+    for _ in 0..2 {
+        app.run("layout.addElement", json!({"layout": li, "kind": "section", "frame": frame})).unwrap();
+    }
+    (app, li, frame)
+}
+
+/// A frame's section names and its grid's CRS.
+fn names_and_crs(app: &RustGisApp, li: usize, frame: u32) -> (Vec<String>, Option<String>) {
+    match &app.session.project.layouts[li].element(frame).unwrap().kind {
+        super::ElementKind::MapFrame { sections, grid, .. } => {
+            (sections.iter().map(|s| s.name.clone()).collect(), grid.as_ref().and_then(|g| g.crs.clone()))
+        }
+        k => panic!("{k:?}"),
+    }
+}
+
+/// A section line's name and a grid's CRS being typed are saved when their element stops being
+/// shown, as the other Format boxes' text is, or refused with the command's reason (#3406).
+#[test]
+fn a_section_lines_typed_name_and_a_grids_crs_are_saved_when_their_element_goes() {
+    let (mut app, li, frame) = frame_with_grid_and_sections();
+    super::follow_project(&mut app);
+    let (names, _) = names_and_crs(&app, li, frame);
+    assert_eq!(names.len(), 2, "{names:?}");
+    let depth = app.session.undo_depth();
+    app.layout.typing.insert((li, frame, "section A".into()), " North ".into());
+    app.layout.typing.insert((li, frame, "crs".into()), " EPSG:25832 ".into());
+    app.layout.drawn = None;
+    super::save_drafts(&mut app);
+    let (saved, crs) = names_and_crs(&app, li, frame);
+    assert_eq!(saved, vec!["North".to_string(), names[1].clone()]);
+    assert_eq!(crs.as_deref(), Some("EPSG:25832"));
+    assert!(app.layout.typing.is_empty());
+    assert_eq!(app.session.undo_depth(), depth + 2, "one step each");
+
+    // Unchanged text sends nothing.
+    app.layout.typing.insert((li, frame, "section A".into()), "North".into());
+    app.layout.typing.insert((li, frame, "crs".into()), "EPSG:25832".into());
+    super::save_drafts(&mut app);
+    assert_eq!(app.session.undo_depth(), depth + 2, "unchanged");
+
+    // A refused name (another section line's, in any case) leaves the name and says why.
+    let mark = app.session.notice_mark();
+    let other = saved[1].to_lowercase();
+    app.layout.typing.insert((li, frame, "section A".into()), other);
+    super::save_drafts(&mut app);
+    assert_eq!(names_and_crs(&app, li, frame).0, saved);
+    assert_eq!(app.session.notices_since(mark).iter().filter(|n| n.error).count(), 1);
+    assert!(app.layout.typing.is_empty());
+
+    // Emptied, the CRS goes back to the default; the frame being shown keeps its box's text.
+    app.layout.typing.insert((li, frame, "crs".into()), "".into());
+    app.layout.drawn = Some((li, frame));
+    super::save_drafts(&mut app);
+    assert_eq!(names_and_crs(&app, li, frame).1.as_deref(), Some("EPSG:25832"), "still being typed");
+    super::commit_drafts(&mut app);
+    assert_eq!(names_and_crs(&app, li, frame).1, None, "a command that draws the page saves it");
+}
+
 /// Text being typed for a layout's element stays that layout's when the layouts change places
 /// (a move, a removal, a copy, an undo), however that came (the app, an agent through the
 /// session itself, a script): it never reaches the element of the same id in the layout now
