@@ -59,6 +59,9 @@ pub struct TableCut {
     pub cols: (usize, usize),
     /// The field it sorts by that its layer no longer has: its rows come in the layer's order.
     pub lost_sort: Option<String>,
+    /// The layer it lists when that is read in place and holds only part of its source's
+    /// features (#3449): the rows its map frame read for its view.
+    pub in_place: Option<String>,
 }
 
 impl TableCut {
@@ -69,7 +72,8 @@ impl TableCut {
 }
 
 /// The tables of `layout` drawn at `dpi` whose boxes don't hold the rows and columns they are
-/// asked to show (#3416), or whose sort field is gone (#3409). A hidden table, one with none of
+/// asked to show (#3416), whose sort field is gone (#3409), or whose layer is read in place and holds
+/// only part of its rows (#3449). A hidden table, one with none of
 /// its box on the page and one drawn as a placeholder (no frame, map or layer) show nothing to
 /// count, and no table is counted while the series index can't be read, as the page isn't drawn
 /// then. Each table's layer has its definition query read over it, once a call, besides the read
@@ -109,8 +113,10 @@ fn cut_of(layout: &Layout, e: &rustgis_map::layout::Element, maps: &[Map], dpi: 
     let shown_cols = (fit.cols.min(asked), asked);
     // Spelled as stored, as the rows are ordered.
     let lost_sort = sort.as_ref().filter(|name| ds.fields.iter().all(|f| f.name != **name)).cloned();
-    let table = TableCut { id: e.id, name: e.name.clone(), layout: None, rows: shown_rows, cols: shown_cols, lost_sort };
-    (table.is_cut() || table.lost_sort.is_some()).then_some(table)
+    // A layer read in place lists the features its frame read, unless it already holds them all.
+    let in_place = (shown.is_streamed() && shown.feature_count().is_none_or(|n| n > ds.features.len() as u64)).then(|| shown.name.clone());
+    let table = TableCut { id: e.id, name: e.name.clone(), layout: None, rows: shown_rows, cols: shown_cols, lost_sort, in_place };
+    (table.is_cut() || table.lost_sort.is_some() || table.in_place.is_some()).then_some(table)
 }
 
 /// A table as a notice names it: by name and id, and in a report by its layout.
@@ -129,9 +135,30 @@ fn listed(tables: &[&TableCut], said: impl Fn(&TableCut) -> String) -> String {
 }
 
 /// What to say of the tables [`tables_cut`] found: one notice for those whose boxes leave rows or
-/// columns out, and one for those whose sort field is gone.
+/// columns out, one for those whose sort field is gone, and one for those whose layer is read in
+/// place.
 pub fn table_notices(found: &[TableCut]) -> impl Iterator<Item = String> {
-    [table_cut_notice(found), table_sort_notice(found)].into_iter().flatten()
+    [table_cut_notice(found), table_sort_notice(found), table_in_place_notice(found)].into_iter().flatten()
+}
+
+/// One notice for the tables whose layer is read in place, each with that layer. `None` when there
+/// are none.
+fn table_in_place_notice(found: &[TableCut]) -> Option<String> {
+    let partial: Vec<&TableCut> = found.iter().filter(|t| t.in_place.is_some()).collect();
+    let layer = |t: &TableCut| notice_cut(t.in_place.as_deref().unwrap_or_default()).to_string();
+    match partial.as_slice() {
+        [] => None,
+        [t] => Some(format!(
+            "Table {}: its layer \"{}\" is read in place, so it lists only the rows its map frame has read for its view; use Load All Features (layer.loadAll) to list every row",
+            named(t),
+            layer(t)
+        )),
+        _ => Some(format!(
+            "{} tables list only part of layers read in place, the rows their map frames have read for their views: {}; use Load All Features (layer.loadAll) to list every row",
+            partial.len(),
+            listed(&partial, |t| format!("{} of \"{}\"", named(t), layer(t)))
+        )),
+    }
 }
 
 /// One notice for the tables whose sort field is gone, each with that field. `None` when there are
