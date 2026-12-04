@@ -6804,6 +6804,41 @@ fn a_map_label_under_a_grid_label_is_left_out() {
     assert!(finished(vec![beside], Vec::new(), Some(&grid)).data() == bare.data(), "a label under the grid label's halo is left out");
 }
 
+/// A tilted frame keeps its text graphics too: they go through the tilted placement, and are drawn
+/// over a grid label all the same (#3359).
+#[test]
+fn a_text_graphic_in_a_tilted_frame_is_drawn_over_a_grid_label() {
+    use rustgis_data::Value;
+    use rustgis_map::layout::Grid;
+    let (fw, fh, ppp) = (80.0 * PT_PER_MM, 80.0 * PT_PER_MM, 2.0);
+    let map = Map::new("m");
+    let view =
+        View { width: fw, height: fh, pixels_per_point: ppp, camera: frame_camera(&map, Coord::new(0.0, 0.0), 2e8, 0.0, 30.0), sky: false };
+    let grid = Grid { step: 30.0, color: Rgba::new(0, 0, 0, 0), ..Grid::default() };
+    let mut scratch = Canvas::from_pixmap(Pixmap::new((fw * ppp) as u32, (fh * ppp) as u32).unwrap());
+    let boxes = draw_grid(&mut scratch, &map, &view, &grid, false);
+    let (_, [x0, y0, x1, y1]) = *boxes.iter().find(|(e, _)| *e == Edge::Bottom).unwrap();
+    // The map point under the middle of that grid label, in the tilted view.
+    let at =
+        rustgis_geom::merc_to_lonlat(view.camera.to_map(f64::from((x0 + x1) / 2.0), f64::from((y0 + y1) / 2.0), view.width, view.height));
+    let drawn = |text: bool| {
+        let mut m = Map::new("m");
+        if text {
+            let id = m.add_graphics("Graphics");
+            if let Some(l) = m.layer_mut(id) {
+                l.dataset.push(
+                    Some(rustgis_data::Geometry::Point(at)),
+                    vec![Value::Text("text".into()), Value::Text("Trinidad and Tobago".into())],
+                );
+            }
+        }
+        let over = FrameOver { grid: Some((&grid, false)), sections: &[], shape: None };
+        let canvas = frame_canvas(&mut m, &view, false, (&mut false, &mut false), over, &mut None, &Env::default()).unwrap().unwrap();
+        canvas.pixmap().clone()
+    };
+    assert!(drawn(true).data() != drawn(false).data(), "a text graphic under a grid label of a tilted frame is drawn");
+}
+
 /// The pixels of a `w` × `h` point frame its credit darkens once finished in `shape`, and
 /// whether each lies inside that shape.
 fn credit_pixels((w, h): (f32, f32), credit: &str, shape: &FrameShape) -> Vec<(u32, u32, bool)> {

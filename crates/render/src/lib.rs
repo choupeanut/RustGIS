@@ -2964,9 +2964,12 @@ impl From<(PlacedLabel, f64, rustgis_map::LabelKey)> for Candidate {
 /// others keep off it.
 const PLACED_FIRST: u8 = u8::MAX;
 
+/// The key of a graphic's text among a tilted view's candidates.
+const GRAPHIC_TEXT_KEY: rustgis_map::LabelKey = (u32::MAX, u64::MAX, 0, 0);
+
 /// A fixed label (a graphic's text) as a tilted view places it: before every other.
 fn fixed_candidate(label: PlacedLabel) -> Candidate {
-    Candidate { weight: PLACED_FIRST, ..(label, f64::MAX, (u32::MAX, u64::MAX, 0, 0)).into() }
+    Candidate { weight: PLACED_FIRST, ..(label, f64::MAX, GRAPHIC_TEXT_KEY).into() }
 }
 
 /// A tile style's label, placed after every layer's own: the lightest weight, and a priority
@@ -3830,7 +3833,11 @@ fn place_tilted_labels(map: &Map, view: &View, gathered: impl Into<Gathered>, gr
         groups.push(candidate);
     }
     let (w, h) = (view.width as f32, view.height as f32);
-    place_labels_with_previews(groups, Vec::new(), obstacles, w, h, false, map.label_display.show_unplaced)
+    // Graphics text is always drawn: fixed, as in a flat frame, so it stays first among the placed
+    // labels (`LabelLayers::fixed`) for what filters them after (#3359).
+    let (fixed, groups): (Vec<_>, Vec<_>) = groups.into_iter().partition(|c| c.key == GRAPHIC_TEXT_KEY);
+    let fixed = fixed.into_iter().map(|c| c.label).collect();
+    place_labels_with_previews(groups, fixed, obstacles, w, h, false, map.label_display.show_unplaced)
 }
 
 /// Whether a turned or tilted `view` of `map` may be drawn on the GPU ([`gpu_turned`]): only
