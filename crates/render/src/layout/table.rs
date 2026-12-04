@@ -72,11 +72,10 @@ impl TableCut {
 }
 
 /// The tables of `layout` drawn at `dpi` whose boxes don't hold the rows and columns they are
-/// asked to show (#3416), whose sort field is gone (#3409), or whose layer is read in place and holds
-/// only part of its rows (#3449). A hidden table, one with none of
-/// its box on the page and one drawn as a placeholder (no frame, map or layer) show nothing to
-/// count, and no table is counted while the series index can't be read, as the page isn't drawn
-/// then. Each table's layer has its definition query read over it, once a call, besides the read
+/// asked to show (#3416), whose sort field is gone (#3409), or whose layer is read in place and
+/// holds only part of its rows (#3449). A hidden table, one with none of its box on the page and
+/// one drawn as a placeholder (no frame, map or layer) show nothing to count, and no table is
+/// counted while the series index can't be read, as the page isn't drawn then. Each table's layer has its definition query read over it, once a call, besides the read
 /// that draws it: what an export or a report pays to say them (#3478).
 pub fn tables_cut(layout: &Layout, maps: &[Map], dpi: f64) -> Vec<TableCut> {
     layout.elements.iter().filter_map(|e| cut_of(layout, e, maps, dpi)).collect()
@@ -145,7 +144,11 @@ pub fn table_notices(found: &[TableCut]) -> impl Iterator<Item = String> {
 /// are none.
 fn table_in_place_notice(found: &[TableCut]) -> Option<String> {
     let partial: Vec<&TableCut> = found.iter().filter(|t| t.in_place.is_some()).collect();
-    let layer = |t: &TableCut| notice_cut(t.in_place.as_deref().unwrap_or_default()).to_string();
+    // Only the tables above, which have a layer.
+    let layer = |t: &TableCut| match &t.in_place {
+        Some(layer) => notice_cut(layer),
+        None => String::new(),
+    };
     match partial.as_slice() {
         [] => None,
         [t] => Some(format!(

@@ -518,27 +518,31 @@ fn a_table_of_a_layer_read_in_place_says_it_lists_only_the_rows_in_view() {
     std::fs::write(&data, json!({"type": "FeatureCollection", "features": features}).to_string()).unwrap();
     let mut s = parcels();
     s.run("layer.addData", &json!({"path": data.display().to_string(), "stream": true, "name": "Streamed"})).unwrap();
-    // The frame looks at one corner of the layer.
-    let frame = s.project.layouts[0].first_frame().unwrap();
-    s.run("layout.update", &json!({"element": frame, "center": [0.0, 0.0], "scale": 1000})).unwrap();
-    let say = |s: &mut Session, p: Value| {
+    let say = |s: &mut Session, command: &str, p: Value| {
         let mark = s.notice_mark();
-        s.run("layout.addElement", &p).unwrap();
+        s.run(command, &p).unwrap();
         s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("read in place")).collect::<Vec<_>>()
     };
     let table = |layer: &str| json!({"kind": "table", "layer": layer, "rows": 20, "x": 10, "y": 10, "w": 100, "h": 100});
-    let held = say(&mut s, table("Parcels"));
+    let held = say(&mut s, "layout.addElement", table("Parcels"));
     assert!(held.is_empty(), "{held:?}");
-    let said = say(&mut s, table("Streamed"));
+    // Nothing is read yet, so adding it says it lists only what is loaded.
+    say(&mut s, "layout.addElement", table("Streamed"));
     let id = s.project.layouts[0].elements.last().unwrap().id;
     let name = s.project.layouts[0].element(id).unwrap().name.clone();
     let one = format!(
         "Table \"{name}\" ({id}): its layer \"Streamed\" is read in place, so it lists only the rows its map frame has read for its view; use Load All Features (layer.loadAll) to list every row"
     );
-    assert_eq!(said, std::slice::from_ref(&one));
+    // The default frame reads all 20 rows: the layer holds the whole source, so it says nothing.
+    assert!(in_place_said(&mut s, "png").is_empty());
+    // The frame looks at one corner of the layer.
+    let frame = s.project.layouts[0].first_frame().unwrap();
+    s.run("layout.update", &json!({"element": frame, "center": [0.0, 0.0], "scale": 1000})).unwrap();
     for ext in ["png", "pdf", "svg"] {
         assert_eq!(in_place_said(&mut s, ext), std::slice::from_ref(&one), "{ext}");
     }
+    // Changing it now, after a page has been drawn, says it as well.
+    assert_eq!(say(&mut s, "layout.update", json!({"element": id, "rows": 19})), std::slice::from_ref(&one));
     s.run("report.new", &json!({"layer": "Few", "name": "R"})).unwrap();
     s.run("report.existingTemplate", &json!({"report": "R", "layout": "Tables", "end": true})).unwrap();
     let mark = s.notice_mark();
