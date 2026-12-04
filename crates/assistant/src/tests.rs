@@ -1597,13 +1597,14 @@ fn mcp_resources_list_and_read_skills() {
     }
 }
 
-/// A skill's example gives an export path in full: a relative one is read from the server's
-/// working folder, which the model can't see (#3393).
+/// A skill's example gives an export path in full: a relative one is read from a working
+/// folder, which the model can't see (#3393).
 #[test]
 fn built_in_skills_give_export_paths_in_full() {
     for skill in crate::skills::built_in() {
         for value in skill.body.split("\"path\": \"").skip(1).filter_map(|r| r.split('"').next()) {
-            let absolute = value.starts_with('/') || value.as_bytes().get(1..3) == Some(b":/");
+            // `<folder>/…` stands for a full folder path, which the skill explains.
+            let absolute = value.starts_with(['/']) || value.starts_with("<folder>/") || value.as_bytes().get(1..3) == Some(b":/");
             assert!(absolute, "{}: path {value:?} is not in full", skill.name);
         }
     }

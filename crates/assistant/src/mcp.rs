@@ -38,7 +38,7 @@ const INSTRUCTIONS: &str = "RustGIS is a desktop GIS. This server holds one Rust
 - search_docs and read_doc look things up in the RustGIS documentation.\n\
 - Before you use a command for the first time, read its params in search_commands, and pass only the keys it lists.\n\
 - A notice \"<command> ignores …\" in a result's notices means those keys did nothing: correct them and run the command again. Read every result's notices.\n\
-- File paths: give them in full. ~ is not expanded, and a relative path is read from the server's working folder.\n\
+- File paths: give them in full. ~ is not expanded, and a relative path is read from the working folder.\n\
 - Skills are step-by-step guides. Read one before a task it covers, with prompts/get or the resource rustgis://skills/<name>: thematic-map (style a layer by its data and export the map), explore-data (questions about a layer's data), print-layout (for a printable layout, read this first), geoprocessing (run and chain tools), add-data (open files, web addresses and databases), share-web-map (web maps, layers and images as files).\n\
 Open data with the layer.addData command ({\"path\": …}) and save with project.saveAs ({\"path\": \"*.rgis\"}); \
 the server checks access before running operations.";
@@ -464,6 +464,29 @@ impl Server {
         };
         Scope::agent(access, self.users_project, "stdio", s.actor.clone(), Arc::new(FixedLive))
     }
+
+    /// The documentation pages and the skills, as resources a client can read for its model.
+    fn resource_list(&self) -> Vec<Value> {
+        let docs = docs::PAGES.iter().map(|p| {
+            json!({
+                "uri": format!("rustgis://docs/{}", p.path),
+                "name": p.path,
+                "title": p.title(),
+                "description": format!("RustGIS documentation: {} ({})", p.title(), p.url()),
+                "mimeType": "text/markdown",
+            })
+        });
+        let skills = self.skills.iter().map(|s| {
+            json!({
+                "uri": format!("rustgis://skills/{}", s.name),
+                "name": format!("skills/{}", s.name),
+                "title": s.name,
+                "description": format!("RustGIS skill: {}", s.description),
+                "mimeType": "text/markdown",
+            })
+        });
+        docs.chain(skills).collect()
+    }
 }
 
 /// Validates the same tool envelope for execution and reviewed batch extraction.
@@ -539,31 +562,6 @@ fn annotations(name: &str) -> Value {
     let ro = read_only(name);
     // Commands can delete features, overwrite files and replace the project.
     json!({"readOnlyHint": ro, "destructiveHint": !ro, "idempotentHint": ro, "openWorldHint": !ro})
-}
-
-impl Server {
-    /// The documentation pages and the skills, as resources a client can read for its model.
-    fn resource_list(&self) -> Vec<Value> {
-        let docs = docs::PAGES.iter().map(|p| {
-            json!({
-                "uri": format!("rustgis://docs/{}", p.path),
-                "name": p.path,
-                "title": p.title(),
-                "description": format!("RustGIS documentation: {} ({})", p.title(), p.url()),
-                "mimeType": "text/markdown",
-            })
-        });
-        let skills = self.skills.iter().map(|s| {
-            json!({
-                "uri": format!("rustgis://skills/{}", s.name),
-                "name": format!("skills/{}", s.name),
-                "title": s.name,
-                "description": format!("RustGIS skill: {}", s.description),
-                "mimeType": "text/markdown",
-            })
-        });
-        docs.chain(skills).collect()
-    }
 }
 
 /// How long a screen snapshot may wait for drawing to finish (`wait_s`, clamped).
