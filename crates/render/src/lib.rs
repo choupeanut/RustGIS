@@ -10454,11 +10454,24 @@ fn render_drawing_inner(map: &mut Map, view: &View, failed_source: &mut Option<u
     pm.into_drawing().ok_or_else(|| "could not complete the drawing".to_string())
 }
 
-/// Leaves out the placed `labels` whose text would fall under any of the `over` boxes (points: left,
-/// top, right, bottom), such as a layout frame's grid labels (#3359), `layers` kept in step. A label
-/// left out for want of room is thinning, as on any map, not a loss. Only the label's text is tested,
-/// with its padding and halo ([`label_boxes`]): an icon is already drawn into the map.
-pub(crate) fn leave_out_labels_over(labels: &mut Vec<PlacedLabel>, layers: &mut LabelLayers, over: &[[f32; 4]]) {
+/// Leaves out the placed `labels`, and the red `unplaced` previews, whose text would fall under any
+/// of the `over` boxes (points: left, top, right, bottom), such as a layout frame's grid labels
+/// (#3359), `layers` kept in step. A label left out for want of room is thinning, as on any map,
+/// not a loss. Only the label's text is tested, with its padding and halo ([`label_boxes`]): an icon
+/// is already drawn into the map.
+pub(crate) fn leave_out_labels_over(
+    labels: &mut Vec<PlacedLabel>,
+    unplaced: &mut Vec<PlacedLabel>,
+    layers: &mut LabelLayers,
+    over: &[[f32; 4]],
+) {
+    leave_out_over(labels, &mut layers.placed, over);
+    leave_out_over(unplaced, &mut layers.unplaced, over);
+}
+
+/// [`leave_out_labels_over`] for one list of labels and its layer ids, which run alongside the
+/// labels when they are kept at all.
+fn leave_out_over(labels: &mut Vec<PlacedLabel>, ids: &mut Vec<u32>, over: &[[f32; 4]]) {
     if over.is_empty() {
         return;
     }
@@ -10472,10 +10485,9 @@ pub(crate) fn leave_out_labels_over(labels: &mut Vec<PlacedLabel>, layers: &mut 
     if keep.iter().all(|k| *k) {
         return;
     }
-    // The layers run alongside the labels when they are kept at all.
-    if layers.placed.len() == labels.len() {
+    if ids.len() == labels.len() {
         let mut at = keep.iter();
-        layers.placed.retain(|_| at.next().copied().unwrap_or(true));
+        ids.retain(|_| at.next().copied().unwrap_or(true));
     }
     let mut at = keep.iter();
     labels.retain(|_| at.next().copied().unwrap_or(true));
@@ -10792,20 +10804,22 @@ mod tests {
     fn labels_under_boxes_are_left_out_with_their_layers() {
         let over = [[0.0, 0.0, 30.0, 30.0]];
         let mut labels = vec![label("Under", 10.0, None, 0.0), label("Clear", 200.0, None, 0.0)];
-        let mut layers = LabelLayers { placed: vec![1, 2], unplaced: Vec::new() };
-        leave_out_labels_over(&mut labels, &mut layers, &over);
+        let mut unplaced = vec![label("Under", 10.0, None, 0.0), label("Clear", 200.0, None, 0.0)];
+        let mut layers = LabelLayers { placed: vec![1, 2], unplaced: vec![3, 4] };
+        leave_out_labels_over(&mut labels, &mut unplaced, &mut layers, &over);
         assert_eq!(labels.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["Clear"]);
-        assert_eq!(layers.placed, [2]);
+        assert_eq!(unplaced.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["Clear"]);
+        assert_eq!((layers.placed, layers.unplaced), (vec![2], vec![4]));
         // Layers not kept (an empty list) stay empty; no boxes leave every label.
         let mut labels = vec![label("Under", 10.0, None, 0.0), label("Clear", 200.0, None, 0.0)];
         let mut layers = LabelLayers::default();
-        leave_out_labels_over(&mut labels, &mut layers, &[]);
+        leave_out_labels_over(&mut labels, &mut Vec::new(), &mut layers, &[]);
         assert_eq!(labels.len(), 2);
-        leave_out_labels_over(&mut labels, &mut layers, &over);
+        leave_out_labels_over(&mut labels, &mut Vec::new(), &mut layers, &over);
         assert!(layers.placed.is_empty() && labels.len() == 1);
         // Hostile places and boxes: kept, no panic.
         let mut labels = vec![label("Lost", f32::NAN, None, 0.0), label("Far", f32::INFINITY, None, f32::NAN)];
-        leave_out_labels_over(&mut labels, &mut LabelLayers::default(), &[[f32::NAN, 0.0, f32::INFINITY, 1e30]]);
+        leave_out_labels_over(&mut labels, &mut Vec::new(), &mut LabelLayers::default(), &[[f32::NAN, 0.0, f32::INFINITY, 1e30]]);
         assert_eq!(labels.len(), 2);
     }
 

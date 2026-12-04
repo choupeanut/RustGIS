@@ -6735,11 +6735,11 @@ fn a_map_label_under_a_grid_label_is_left_out() {
         glyphs: Vec::new(),
         background: None,
     };
-    let finished = |labels: Vec<crate::PlacedLabel>, grid: Option<&Grid>| {
+    let finished = |labels: Vec<crate::PlacedLabel>, unplaced: Vec<crate::PlacedLabel>, grid: Option<&Grid>| {
         let img = crate::Rendered {
             pixmap: white(),
             labels,
-            unplaced: Vec::new(),
+            unplaced,
             attribution: Vec::new(),
             tiles_pending: false,
             data_pending: false,
@@ -6754,11 +6754,30 @@ fn a_map_label_under_a_grid_label_is_left_out() {
     };
     let over = label("Trinidad and Tobago", (x0 + x1) / 2.0, (y0 + y1) / 2.0);
     let clear = label("Trinidad and Tobago", fw as f32 / 2.0, fh as f32 / 2.0);
-    let bare = finished(Vec::new(), Some(&grid));
+    let bare = finished(Vec::new(), Vec::new(), Some(&grid));
     // (Compared as a bool: a failed `assert_eq!` would print both pictures.)
-    assert!(finished(vec![over.clone()], Some(&grid)).data() == bare.data(), "the label under a grid label is left out");
-    assert_ne!(finished(vec![clear], Some(&grid)).data(), bare.data(), "a label clear of the grid's labels is drawn");
-    assert_ne!(finished(vec![over], None).data(), finished(Vec::new(), None).data(), "with no grid, it is drawn");
+    assert!(finished(vec![over.clone()], Vec::new(), Some(&grid)).data() == bare.data(), "the label under a grid label is left out");
+    assert_ne!(finished(vec![clear], Vec::new(), Some(&grid)).data(), bare.data(), "a label clear of the grid's labels is drawn");
+    assert_ne!(
+        finished(vec![over.clone()], Vec::new(), None).data(),
+        finished(Vec::new(), Vec::new(), None).data(),
+        "with no grid, it is drawn"
+    );
+    // The red preview of a label that found no room is left out too.
+    assert!(finished(Vec::new(), vec![over], Some(&grid)).data() == bare.data(), "a preview under a grid label is left out");
+    // A label with no clearance whose box starts a third of the grid label's halo past its letters
+    // (the halo is drawn 0.09 of the text's pixels, one at least, round them) is under the halo.
+    let label_px = GRID_LABEL_PT as f32 * 1.33 * ppp as f32;
+    let halo = (label_px * 0.09).max(1.0) / ppp as f32;
+    let letters = text::measure(&grid_label(&grid, 0.0, true, 30.0), label_px / 1.33, false) / ppp as f32;
+    // The 0° label, the shortest on the bottom edge: its middle is the same with or without its halo.
+    let zero = boxes.iter().filter(|(e, _)| *e == Edge::Bottom).map(|(_, b)| *b).min_by(|a, b| (a[2] - a[0]).total_cmp(&(b[2] - b[0])));
+    let zero = zero.unwrap();
+    let mut beside = label("i", 0.0, (y0 + y1) / 2.0);
+    // (A label class's clearance, 2 points by default, can be none.)
+    beside.collide.text_padding = 0.0;
+    beside.x = (zero[0] + zero[2]) / 2.0 + letters / 2.0 + halo / 3.0 + crate::text::label_width(&beside) / 2.0;
+    assert!(finished(vec![beside], Vec::new(), Some(&grid)).data() == bare.data(), "a label under the grid label's halo is left out");
 }
 
 /// The pixels of a `w` × `h` point frame its credit darkens once finished in `shape`, and

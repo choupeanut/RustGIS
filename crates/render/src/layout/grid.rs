@@ -397,8 +397,10 @@ pub(super) fn plan_grid(size: (f32, f32), map: &Map, view: &View, g: &Grid, comm
     let mut planned = Vec::new();
     for (edge, at, s) in kept_labels(labels, (pw, ph), (along, across), label_px, unit) {
         let tw = text::measure(&s, label_px / 1.33, false);
-        // Its centre, and half its size across and down (its halo and descenders included).
-        let (flat, upright) = ((tw / 2.0, label_px * 0.6), (label_px * 0.6, tw / 2.0));
+        // Its centre, and half its size across and down (its halo and descenders included: the
+        // halo [`text::text_at`] draws reaches `halo` past the letters along the text).
+        let halo = (label_px * 0.09).max(1.0);
+        let (flat, upright) = ((tw / 2.0 + halo, label_px * 0.6), (label_px * 0.6, tw / 2.0 + halo));
         let (cx, cy, (hw, hh)) = match edge {
             Edge::Top => (at, inset + label_px * 0.4, flat),
             Edge::Bottom => (at, ph - inset - label_px * 0.4, flat),
