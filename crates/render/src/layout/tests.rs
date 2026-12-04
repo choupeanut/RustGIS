@@ -931,6 +931,33 @@ fn a_table_of_a_layer_read_in_place_is_counted_as_partial() {
     );
 }
 
+/// A table counted again on a later page keeps the first page's cut and any page's layer read in
+/// place (#3449).
+#[test]
+fn a_table_counted_on_a_later_page_keeps_its_cut_and_its_layer_read_in_place() {
+    let page = |rows: (usize, usize), in_place: Option<&str>| TableCut {
+        id: 1,
+        name: "T".into(),
+        layout: None,
+        rows,
+        cols: (2, 2),
+        lost_sort: None,
+        in_place: in_place.map(str::to_string),
+    };
+    // Cut on the first page, in place on the second: both.
+    let mut t = page((8, 20), None);
+    t.merge(page((1, 1), Some("L")));
+    assert_eq!((t.rows, t.in_place.as_deref()), ((8, 20), Some("L")));
+    // In place on the first, cut on the second: both.
+    let mut t = page((1, 1), Some("L"));
+    t.merge(page((8, 20), None));
+    assert_eq!((t.rows, t.in_place.as_deref()), ((8, 20), Some("L")));
+    // Neither on the first, the second's box counts.
+    let mut t = page((20, 20), None);
+    t.merge(page((8, 20), None));
+    assert_eq!((t.rows, t.in_place), ((8, 20), None));
+}
+
 /// A table sorted, or of the selected features alone, draws those rows in that order, striped by
 /// their place in the table (#3409).
 #[test]

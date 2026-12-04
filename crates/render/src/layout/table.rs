@@ -69,6 +69,18 @@ impl TableCut {
     pub fn is_cut(&self) -> bool {
         self.rows.0 < self.rows.1 || self.cols.0 < self.cols.1
     }
+
+    /// Counts this table again on a later page of a map series, which draws it from the rows its
+    /// frame reads there: the box and sort fields stay those of the first page that cuts it (the
+    /// later page's when it hasn't been cut yet), and a layer read in place on any page keeps its
+    /// reason (#3449).
+    pub fn merge(&mut self, later: TableCut) {
+        let in_place = self.in_place.take().or_else(|| later.in_place.clone());
+        if !self.is_cut() {
+            *self = later;
+        }
+        self.in_place = in_place;
+    }
 }
 
 /// The tables of `layout` drawn at `dpi` whose boxes don't hold the rows and columns they are
