@@ -799,10 +799,10 @@ fn save_fields(app: &mut RustGisApp, keys: Vec<format::DraftKey>) {
             (Field::Own("title"), ElementKind::Chart { title, .. }) => title.clone(),
             (Field::Own("unitLabel"), ElementKind::ScaleBar { unit_label, .. }) => Some(unit_label.clone().unwrap_or_default()),
             (Field::Label { layer, class }, kind @ ElementKind::Legend { .. }) => Some(format::legend_text(kind, layer, class.as_deref())),
-            (field, ElementKind::MapFrame { sections, .. }) if format::section_place(field).is_some() => {
-                sections.get(format::section_place(field)?).map(|s| s.name.clone())
-            }
             (Field::Own("crs"), ElementKind::MapFrame { grid: Some(g), .. }) => Some(g.crs.clone().unwrap_or_default()),
+            (field, ElementKind::MapFrame { sections, .. }) => {
+                format::section_place(field).and_then(|i| sections.get(i)).map(|s| s.name.clone())
+            }
             _ => None,
         });
         // A field with no value here (a chart's automatic title, a section line that is gone, a

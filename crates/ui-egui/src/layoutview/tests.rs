@@ -3939,7 +3939,7 @@ fn a_section_lines_typed_name_and_a_grids_crs_are_saved_when_their_element_goes(
     super::follow_project(&mut app);
     let (names, _) = names_and_crs(&app, li, frame);
     assert_eq!(names.len(), 2, "{names:?}");
-    let depth = app.session.undo_depth();
+    let (depth, accepted) = (app.session.undo_depth(), app.session.notice_mark());
     app.layout.typing.insert((li, frame, "section A".into()), " North ".into());
     app.layout.typing.insert((li, frame, "crs".into()), " EPSG:25832 ".into());
     app.layout.drawn = None;
@@ -3949,6 +3949,7 @@ fn a_section_lines_typed_name_and_a_grids_crs_are_saved_when_their_element_goes(
     assert_eq!(crs.as_deref(), Some("EPSG:25832"));
     assert!(app.layout.typing.is_empty());
     assert_eq!(app.session.undo_depth(), depth + 2, "one step each");
+    assert!(app.session.notices_since(accepted).iter().all(|n| !n.error), "an accepted save raises no error");
 
     // Unchanged text sends nothing.
     app.layout.typing.insert((li, frame, "section A".into()), "North".into());
@@ -3965,6 +3966,14 @@ fn a_section_lines_typed_name_and_a_grids_crs_are_saved_when_their_element_goes(
     assert_eq!(app.session.notices_since(mark).iter().filter(|n| n.error).count(), 1);
     assert!(app.layout.typing.is_empty());
 
+    // A CRS the command refuses stays unchanged and says why, once.
+    let mark = app.session.notice_mark();
+    app.layout.typing.insert((li, frame, "crs".into()), "not a coordinate system".into());
+    super::save_drafts(&mut app);
+    assert_eq!(names_and_crs(&app, li, frame).1.as_deref(), Some("EPSG:25832"));
+    assert_eq!(app.session.notices_since(mark).iter().filter(|n| n.error).count(), 1);
+    assert!(app.layout.typing.is_empty());
+
     // Emptied, the CRS goes back to the default; the frame being shown keeps its box's text.
     app.layout.typing.insert((li, frame, "crs".into()), "".into());
     app.layout.drawn = Some((li, frame));
@@ -3972,6 +3981,25 @@ fn a_section_lines_typed_name_and_a_grids_crs_are_saved_when_their_element_goes(
     assert_eq!(names_and_crs(&app, li, frame).1.as_deref(), Some("EPSG:25832"), "still being typed");
     super::commit_drafts(&mut app);
     assert_eq!(names_and_crs(&app, li, frame).1, None, "a command that draws the page saves it");
+}
+
+/// A section line removed or a grid turned off between typing and saving: the text has no box to
+/// go to, so it is dropped with the element, nothing is changed and nothing panics (#3406).
+#[test]
+fn a_typed_section_name_or_crs_with_no_box_left_is_dropped() {
+    let (mut app, li, frame) = frame_with_grid_and_sections();
+    super::follow_project(&mut app);
+    let (names, _) = names_and_crs(&app, li, frame);
+    app.session.run("layout.update", &json!({"layout": li, "element": frame, "section": {"name": names[1], "remove": true}})).unwrap();
+    app.session.run("layout.update", &json!({"layout": li, "element": frame, "grid": false})).unwrap();
+    let before = (names_and_crs(&app, li, frame), app.session.undo_depth());
+    app.layout.typing.insert((li, frame, "section B".into()), "Gone".into());
+    app.layout.typing.insert((li, frame, "section Z".into()), "Nowhere".into());
+    app.layout.typing.insert((li, frame, "crs".into()), "EPSG:25832".into());
+    app.layout.drawn = None;
+    super::save_drafts(&mut app);
+    assert_eq!((names_and_crs(&app, li, frame), app.session.undo_depth()), before);
+    assert!(app.layout.typing.is_empty());
 }
 
 /// Text being typed for a layout's element stays that layout's when the layouts change places
