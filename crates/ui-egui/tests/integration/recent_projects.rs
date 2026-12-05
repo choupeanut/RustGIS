@@ -155,3 +155,50 @@ fn the_browser_records_and_shows_nothing() {
     let h = start_page(app);
     assert!(h.query_by_label("Recent Projects").is_none());
 }
+
+#[test]
+fn a_removed_project_returns_when_saved_or_opened_again_even_at_the_same_path() {
+    let dir = Folder::new("again");
+    let store = Store::default();
+    let mut app = RustGisApp::with_sample().with_services(services(&store));
+    for name in ["a.rgis", "b.rgis"] {
+        app.run("project.saveAs", json!({"path": dir.file(name)})).unwrap();
+    }
+    let mut h = start_page(app);
+    // b is the open project and the top entry: Remove, then Save (the path doesn't change).
+    h.get_by_role_and_label(Role::Button, "Remove b.rgis from Recent Projects").click();
+    h.step();
+    h.step();
+    assert_eq!(pref(&store), Some(dir.file("a.rgis")));
+    h.state_mut().run("project.save", json!({})).unwrap();
+    assert_eq!(pref(&store), Some(format!("{}\n{}", dir.file("b.rgis"), dir.file("a.rgis"))));
+    // And opening the open project's file again.
+    h.step();
+    h.get_by_role_and_label(Role::Button, "Remove b.rgis from Recent Projects").click();
+    h.step();
+    h.step();
+    assert_eq!(pref(&store), Some(dir.file("a.rgis")));
+    h.state_mut().run("project.open", json!({"path": dir.file("b.rgis")})).unwrap();
+    assert_eq!(pref(&store), Some(format!("{}\n{}", dir.file("b.rgis"), dir.file("a.rgis"))));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_project_that_cant_be_read_is_not_said_to_be_gone_and_stays_listed() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Folder::new("denied");
+    let store = Store::default();
+    let mut app = RustGisApp::with_sample().with_services(services(&store));
+    let locked = dir.0.join("locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    let project = locked.join("p.rgis").display().to_string();
+    app.run("project.saveAs", json!({"path": project})).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let mut h = start_page(RustGisApp::with_sample().with_services(services(&store)));
+    h.get_by_role_and_label(Role::Button, "p.rgis").click();
+    h.step();
+    h.step();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!h.state().session.notices.iter().any(|n| n.text.contains("no longer there")), "{:?}", h.state().session.notices);
+    assert_eq!(pref(&store), Some(project), "the entry stays");
+}

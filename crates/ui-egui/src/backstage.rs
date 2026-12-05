@@ -253,12 +253,10 @@ fn recent_projects(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 
 impl RustGisApp {
     /// Opens a project from Recent Projects, through the save prompt like Open. One that has gone
-    /// says so and leaves the list. The file is looked at only now, not as the list is drawn.
+    /// says so and leaves the list ([`Self::forget_if_gone`]). The file is looked at only now, not
+    /// as the list is drawn.
     fn open_recent_project(&mut self, path: &str) {
-        if !std::path::Path::new(path).is_file() {
-            let text = crate::i18n::fmt("{path} is no longer there, so it was taken off Recent Projects.", &[("path", path)]);
-            self.session.notify(text, true);
-            self.forget_recent_project(path);
+        if self.forget_if_gone(path) {
             return;
         }
         let opened = self.run_by_user("project.open", json!({"path": path}));
@@ -267,6 +265,20 @@ impl RustGisApp {
             self.ui.backstage = false;
             self.map.invalidate();
         }
+    }
+
+    /// Whether `path`, in Recent Projects, is gone: then it says so and takes it off the list. Only
+    /// "not found" counts: a file that can't be read (no permission, a drive that fails) is left to
+    /// the open, which says why, and stays listed.
+    pub(crate) fn forget_if_gone(&mut self, path: &str) -> bool {
+        let gone = || matches!(std::fs::metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+        if !self.ui.recent_projects.iter().any(|p| p == path) || !gone() {
+            return false;
+        }
+        let text = crate::i18n::fmt("{path} is no longer there, so it was taken off Recent Projects.", &[("path", path)]);
+        self.session.notify(text, true);
+        self.forget_recent_project(path);
+        true
     }
 
     /// Takes `path` off Recent Projects and keeps the list.

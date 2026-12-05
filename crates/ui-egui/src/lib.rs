@@ -3764,23 +3764,28 @@ impl RustGisApp {
             return;
         }
         self.seen_project = self.session.path.clone();
+        self.note_recent_project();
         let Some(p) = self.session.path.as_ref().filter(|_| self.opens_files()) else { return };
         let path = std::path::absolute(p).unwrap_or_else(|_| p.clone()).display().to_string();
-        if !rustgis_engine::project::is_project_file(&path) {
-            return;
-        }
-        // Before the check below, so a project taken off the list returns when it is opened or saved
-        // as again, even while it is still Last Project.
-        if backstage::remember_project(&mut self.ui.recent_projects, &path) {
-            self.save_recent_projects();
-        }
-        if self.ui.last_project.as_deref() == Some(path.as_str()) {
+        if !rustgis_engine::project::is_project_file(&path) || self.ui.last_project.as_deref() == Some(path.as_str()) {
             return;
         }
         if let Some(save) = &self.services.save_pref {
             save("last_project", &path);
         }
         self.ui.last_project = Some(path);
+    }
+
+    /// Puts the open project first in the Start page's Recent Projects, by its full path. A project
+    /// opened or saved by a command run here counts at once, even at the path already open (a
+    /// project taken off the list returns); one a script or an agent opened or saved on the session
+    /// directly counts once its path is seen, by [`Self::note_last_project`].
+    fn note_recent_project(&mut self) {
+        let Some(p) = self.session.path.as_ref().filter(|_| self.opens_files()) else { return };
+        let path = std::path::absolute(p).unwrap_or_else(|_| p.clone()).display().to_string();
+        if backstage::remember_project(&mut self.ui.recent_projects, &path) {
+            self.save_recent_projects();
+        }
     }
 
     /// Runs a command the user asked for in the interface (a button, a menu, a shortcut, Command
@@ -4292,6 +4297,9 @@ impl RustGisApp {
             } else {
                 self.record_step(id, &params, active);
             }
+        }
+        if r.is_ok() && matches!(id, "project.open" | "project.save" | "project.saveAs") {
+            self.note_recent_project();
         }
         self.note_last_project();
         // Sources added, saved or made favourites are kept with the preferences.
