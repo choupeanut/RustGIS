@@ -648,6 +648,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     and over a web layer's legend picture, is left off. A layer drawn in one symbol keeps its name
     beside its swatch, since that is what labels it; classes that carry no label of their own
     (some raster classes) are then drawn as bare swatches.
+    The classes then start at the legend's left edge, in line with those layers, and the legend is
+    that much narrower.
   - **Feature counts** (`"showCounts"`, off by default): on, each class row, and the row of a
     layer drawn in one symbol, ends in the number of features it stands for, such as
     `Highway (12)`: those the layer's definition query, display filters and time window keep (the
