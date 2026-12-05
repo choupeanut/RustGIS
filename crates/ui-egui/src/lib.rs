@@ -1165,6 +1165,9 @@ pub struct UiState {
     pub choosing: Vec<layerchooser::Chooser>,
     /// The project last opened or saved on this computer, for Start With › Last Project.
     pub last_project: Option<String>,
+    /// The projects last opened or saved on this computer, newest first, for the Project › Start
+    /// page's Recent Projects (the desktop app).
+    pub recent_projects: Vec<String>,
     /// Start-up preference: the projection the first map starts in (a [`Projection`] code);
     /// empty for Web Mercator.
     ///
@@ -1477,6 +1480,7 @@ impl Default for UiState {
             forwarded_shortcuts: Vec::new(),
             choosing: Vec::new(),
             last_project: None,
+            recent_projects: Vec::new(),
             start_projection: String::new(),
             start_projection_input: String::new(),
             graticule_crs_input: String::new(),
@@ -2252,6 +2256,13 @@ impl RustGisApp {
             self.ui.start_with = StartWith::Sample;
         }
         self.ui.last_project = self.services.load_pref.as_ref().and_then(|load| load("last_project")).filter(|p| !p.trim().is_empty());
+        self.ui.recent_projects = self
+            .services
+            .load_pref
+            .as_ref()
+            .and_then(|load| load(backstage::RECENT_PREF))
+            .map(|v| backstage::projects_from_pref(&v))
+            .unwrap_or_default();
         self.ui.ask_layers = self.services.load_pref.as_ref().and_then(|load| load("ask_file_layers")).is_none_or(|v| v != "off");
         self.ui.download_grids = self.services.load_pref.as_ref().and_then(|load| load("download_datum_grids")).is_some_and(|v| v == "on");
         rustgis_engine::grids::set_enabled(self.ui.download_grids);
@@ -3746,7 +3757,8 @@ impl RustGisApp {
 
     /// Settings › Start-up › Last Project: once the open project's file changes, whoever opened
     /// or saved it (the user, the assistant, an attached MCP client), it's the last project, by
-    /// its full path (a relative one would depend on where the next start runs from).
+    /// its full path (a relative one would depend on where the next start runs from), and first
+    /// in the Start page's Recent Projects.
     fn note_last_project(&mut self) {
         if self.session.path == self.seen_project {
             return;
@@ -3754,7 +3766,14 @@ impl RustGisApp {
         self.seen_project = self.session.path.clone();
         let Some(p) = self.session.path.as_ref().filter(|_| self.opens_files()) else { return };
         let path = std::path::absolute(p).unwrap_or_else(|_| p.clone()).display().to_string();
-        if !rustgis_engine::project::is_project_file(&path) || self.ui.last_project.as_deref() == Some(path.as_str()) {
+        if !rustgis_engine::project::is_project_file(&path) {
+            return;
+        }
+        // Before the check below: a project taken off the list comes back when it is opened again.
+        if backstage::remember_project(&mut self.ui.recent_projects, &path) {
+            self.save_recent_projects();
+        }
+        if self.ui.last_project.as_deref() == Some(path.as_str()) {
             return;
         }
         if let Some(save) = &self.services.save_pref {

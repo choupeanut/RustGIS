@@ -940,6 +940,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A project clicked in Recent Projects asks first, as Open does: Cancel goes back to the Start
+    /// page, Don't Save opens it.
+    #[test]
+    fn a_recent_project_asks_before_replacing_unsaved_work() {
+        let dir = folder("recent");
+        let other = dir.join("other.rgis");
+        let mut h = launch();
+        frames(&mut h, 2);
+        h.state_mut().run("project.saveAs", json!({"path": other.display().to_string()})).unwrap();
+        h.state_mut().run("project.sample", Value::Null).unwrap();
+        edit(&mut h, "Edited");
+        h.state_mut().run("ui.backstage", json!({"open": true})).unwrap();
+        frames(&mut h, 3);
+        h.get_by_role_and_label(Role::Button, "other.rgis").click();
+        frames(&mut h, 3);
+        assert!(asking(&h) && h.state().session.path.is_none());
+        click(&mut h, "Cancel");
+        assert!(h.state().ui.backstage && h.state().session.dirty() && h.state().session.path.is_none());
+        h.get_by_role_and_label(Role::Button, "other.rgis").click();
+        frames(&mut h, 3);
+        click(&mut h, "Don't Save");
+        assert!(!h.state().ui.backstage && h.state().session.path.as_deref() == Some(other.as_path()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A project template dropped with data starts a new project from it: asked about first, the
     /// data isn't added to the project it replaces, and Don't Save opens the template, not as data.
     #[test]
