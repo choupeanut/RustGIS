@@ -16,6 +16,9 @@ pub const EARTH_SEARCH: &str = "https://earth-search.aws.element84.com/v1";
 /// Microsoft's Planetary Computer, whose assets are signed with a token of their collection's
 /// (see [`sas_token_url`]), for items read from this API ([`is_planetary_computer`]).
 pub const PLANETARY_COMPUTER: &str = "https://planetarycomputer.microsoft.com/api/stac/v1";
+/// The Planetary Computer's host and the path of its STAC API, as [`PLANETARY_COMPUTER`] is made of them.
+const PC_HOST: &str = "planetarycomputer.microsoft.com";
+const PC_API_PATH: &str = "/api/stac/v1";
 /// The Planetary Computer's token service.
 const SAS_API: &str = "https://planetarycomputer.microsoft.com/api/sas/v1/token";
 /// How long a token is used: the service's last an hour; a shorter reuse leaves a COG read in
@@ -275,6 +278,9 @@ pub struct Item {
     pub url: Option<String>,
     /// It has a `self` link, but one longer than [`MAX_TEXT`], which is not kept (so `url` is `None`).
     pub url_too_long: bool,
+    /// Its `root` link is the Planetary Computer's API ([`is_planetary_computer`]): what an item given
+    /// whole (with no fetch address) says of where it came from, as its `self` link does.
+    pub root_is_planetary_computer: bool,
     /// The address it was fetched from, which its asset addresses are judged by (never its own
     /// `self` link, which it could point anywhere); `None` for an item given whole, whose assets
     /// may then only be public web addresses.
@@ -736,6 +742,11 @@ pub(crate) fn item_with_reach(f: &Value, from: Option<&str>, reach: Option<crate
     };
     // Kept on every item of a search only up to the text limit; a longer one is said to be so.
     let url_too_long = url.is_none() && link_too_long(f, "self");
+    let root_is_planetary_computer = match from {
+        Some(from) => link(f, "root", from),
+        None => link(f, "root", "").filter(|u| is_web(u)),
+    }
+    .is_some_and(|root| is_planetary_computer(&root));
     let base = url.clone().or_else(|| from.map(str::to_string));
     let props = f.get("properties");
     let bbox = f.get("bbox").and_then(Value::as_array).and_then(|b| {
@@ -841,6 +852,7 @@ pub(crate) fn item_with_reach(f: &Value, from: Option<&str>, reach: Option<crate
         assets,
         url,
         url_too_long,
+        root_is_planetary_computer,
         origin: from.map(str::to_string),
         origin_reach,
         properties,
@@ -1071,12 +1083,12 @@ impl Item {
     /// Whether the item came from the Planetary Computer's STAC API, so that its unsigned Azure
     /// Blob assets are read with a token from the Planetary Computer ([`needs_signing`]).
     pub fn signs_with_planetary_computer(&self) -> bool {
-        // Where it was fetched from, not its own `self` link (which could say anything); an item
-        // given whole has no fetch address, so its `self` link is all there is.
-        match (&self.origin, &self.url) {
-            (Some(origin), _) => is_planetary_computer(origin),
-            (None, Some(url)) => is_planetary_computer(url),
-            (None, None) => false,
+        // Where it was fetched from, not what its own links say (which could be anything); an item
+        // given whole has no fetch address, so its `self` or `root` link is all there is. Either one
+        // only asks the Planetary Computer's token service for a token for the asset's account and container.
+        match &self.origin {
+            Some(origin) => is_planetary_computer(origin),
+            None => self.root_is_planetary_computer || self.url.as_deref().is_some_and(is_planetary_computer),
         }
     }
 
@@ -1146,11 +1158,19 @@ fn host_of(url: &str) -> String {
 /// Whether `url` is under the Planetary Computer's STAC API ([`PLANETARY_COMPUTER`]): the address
 /// itself or a path, query or fragment of it, never a longer name (`…/v1evil`, `….com.evil.org`).
 pub fn is_planetary_computer(url: &str) -> bool {
-    // Only the head is compared: an address can be megabytes long.
+    // Compared by parts, on the address as given: it can be megabytes long, so nothing is copied.
     let url = crate::logins::inner(url).trim();
-    let n = PLANETARY_COMPUTER.len();
-    url.get(..n).is_some_and(|head| head.eq_ignore_ascii_case(PLANETARY_COMPUTER))
-        && url.get(n..).is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
+    let Some(rest) = url.get(.."https://".len()).filter(|h| h.eq_ignore_ascii_case("https://")).and_then(|h| url.get(h.len()..)) else {
+        return false;
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (Some(authority), Some(path)) = (rest.get(..end), rest.get(end..)) else { return false };
+    // The default HTTPS port names the same host; a login or any other port does not.
+    let host = authority.strip_suffix(":443").unwrap_or(authority);
+    let n = PC_API_PATH.len();
+    host.eq_ignore_ascii_case(PC_HOST)
+        && path.get(..n).is_some_and(|head| head.eq_ignore_ascii_case(PC_API_PATH))
+        && path.get(n..).is_some_and(|tail| tail.is_empty() || tail.starts_with(['/', '?', '#']))
 }
 
 /// Whether an asset's address is in Azure Blob Storage without a signature and its item came from
@@ -1277,6 +1297,12 @@ pub fn item_json_with(i: &Item, all: bool) -> Value {
     if props.get("eo:cloud_cover").is_none_or(Value::is_null) {
         props.insert("eo:cloud_cover".into(), serde_json::json!(i.cloud));
     }
+    let mut links: Vec<Value> = i.url.iter().map(|u| serde_json::json!({"rel": "self", "href": u})).collect();
+    // An item fetched from the Planetary Computer whose own `self` link doesn't say so (it has none) would
+    // read back as another catalog's: its `root` link carries where it came from to the next command.
+    if i.signs_with_planetary_computer() && !i.url.as_deref().is_some_and(is_planetary_computer) {
+        links.push(serde_json::json!({"rel": "root", "href": PLANETARY_COMPUTER}));
+    }
     serde_json::json!({
         "type": "Feature",
         "id": i.id,
@@ -1285,7 +1311,7 @@ pub fn item_json_with(i: &Item, all: bool) -> Value {
         "geometry": i.geometry,
         "properties": props,
         "assets": i.assets.iter().map(|a| (a.key.clone(), asset_json(a))).collect::<serde_json::Map<_, _>>(),
-        "links": i.url.as_ref().map(|u| vec![serde_json::json!({"rel": "self", "href": u})]).unwrap_or_default(),
+        "links": links,
     })
 }
 
@@ -1737,11 +1763,15 @@ mod tests {
     #[test]
     fn azure_assets_are_signed_only_for_items_from_the_planetary_computer() {
         let pc = "https://planetarycomputer.microsoft.com/api/stac/v1";
+        assert_eq!(pc, PLANETARY_COMPUTER);
+        assert_eq!(pc, format!("https://{PC_HOST}{PC_API_PATH}"));
         for yes in [
             pc,
             "https://planetarycomputer.microsoft.com/api/stac/v1/",
             "HTTPS://PlanetaryComputer.Microsoft.com/api/stac/V1/search?x=1",
             "  https://planetarycomputer.microsoft.com/api/stac/v1#a ",
+            "https://planetarycomputer.microsoft.com:443/api/stac/v1/collections/c/items/a",
+            "https://PLANETARYCOMPUTER.microsoft.com:443/api/stac/v1?x",
         ] {
             assert!(is_planetary_computer(yes), "{yes}");
         }
@@ -1752,6 +1782,13 @@ mod tests {
             "https://planetarycomputer.microsoft.com/api/stac/v1evil",
             "https://planetarycomputer.microsoft.com/api/stac/v1@evil.org",
             "http://planetarycomputer.microsoft.com/api/stac/v1",
+            "https://planetarycomputer.microsoft.com:8443/api/stac/v1",
+            "https://planetarycomputer.microsoft.com:/api/stac/v1",
+            "https://planetarycomputer.microsoft.com:443@evil.org/api/stac/v1",
+            "https://evil.org@planetarycomputer.microsoft.com/api/stac/v1",
+            "https://planetarycomputer.microsoft.com",
+            "https://planetarycomputer.microsoft.com/api/stac",
+            "https://planetarycomputer.microsoft.com?/api/stac/v1",
             "",
             "é",
             junk.as_str(),
@@ -1779,6 +1816,28 @@ mod tests {
         // Written out and read back (`stac.search` to `stac.addAsset`).
         let pc_item = from(&item(&format!("{pc}/collections/c/items/a")), Some(&format!("{pc}/search")));
         assert!(item_from_json(&item_json(&pc_item), None).unwrap().signs_with_planetary_computer());
+        // An item fetched from the Planetary Computer without a `self` link keeps its source through `item_json` (stac.search to stac.addAsset).
+        let no_self =
+            serde_json::json!({"type": "Feature", "id": "a", "assets": {"d": {"href": azure, "type": "application/vnd.apache.parquet"}}});
+        let fetched = from(&no_self, Some(&format!("{pc}/search")));
+        assert!(fetched.signs_with_planetary_computer() && fetched.url.is_none());
+        assert!(item_from_json(&item_json(&fetched), None).unwrap().signs_with_planetary_computer());
+        // ...and an item of another catalog gains no source by it.
+        let other = from(&no_self, Some("https://stac.example.org/search"));
+        assert!(!item_from_json(&item_json(&other), None).unwrap().signs_with_planetary_computer());
+        assert!(item_json(&other)["links"].as_array().is_some_and(Vec::is_empty));
+        // An item given whole with only a `root` link to the API (the issue's own condition), a port or not; a root elsewhere is nothing.
+        let rooted = |root: &str| {
+            let mut v = no_self.clone();
+            v["links"] = serde_json::json!([{"rel": "root", "href": root}]);
+            from(&v, None).signs_with_planetary_computer()
+        };
+        assert!(rooted(pc) && rooted(&format!("{pc}/")) && rooted("https://planetarycomputer.microsoft.com:443/api/stac/v1"));
+        assert!(!rooted("https://stac.example.org/v1") && !rooted(&format!("{pc}evil")) && !rooted("/api/stac/v1"));
+        // Fetched from elsewhere, a root link claiming the API changes nothing (the fetch address wins).
+        let mut claims = no_self.clone();
+        claims["links"] = serde_json::json!([{"rel": "root", "href": pc}]);
+        assert!(!from(&claims, Some("https://stac.example.org/search")).signs_with_planetary_computer());
     }
 
     #[test]
