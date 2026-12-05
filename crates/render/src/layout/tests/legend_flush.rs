@@ -101,8 +101,11 @@ fn a_legend_with_names_keeps_its_class_indents() {
     assert!(text.is_some_and(|x| x + 1 >= label + SWATCH), "the class label starts at {text:?}");
 }
 
+/// A class row takes one indent less room with the names hidden. Only its class rows are measured
+/// here, so they decide the width: a legend's own width also follows its other rows, and can
+/// shrink by more (a long name no longer shown) or not at all (a wider row that isn't a class).
 #[test]
-fn hidden_names_make_a_legend_narrower_by_one_indent() {
+fn hidden_names_take_a_class_row_one_indent_less_room() {
     let map = road_classes_over_a_polygon();
     let rows = legend_rows(&map, None, &flush(false));
     let sides = symbol_sides(&rows, 1e6);
@@ -117,6 +120,8 @@ fn hidden_names_make_a_legend_narrower_by_one_indent() {
 }
 
 /// The fit and the commands that size a legend measure it as it is drawn (`LegendAsked::look`).
+/// The class rows decide this legend's width (its layer's name is short), so it is one indent
+/// narrower with the names hidden.
 #[test]
 fn the_size_a_legend_is_asked_for_follows_its_names() {
     let mut map = Map::new("m");

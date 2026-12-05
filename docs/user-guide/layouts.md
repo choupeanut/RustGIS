@@ -649,7 +649,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     beside its swatch, since that is what labels it; classes that carry no label of their own
     (some raster classes) are then drawn as bare swatches.
     With the names off, a layer's classes start at the legend's left edge, in line with those
-    layers, and the legend is narrower by one indent (6 pt at the default text size).
+    layers: each class row takes one indent (6 pt at the default text size) less room across, so
+    the legend can be narrower, by that much when the class rows decide its width.
   - **Feature counts** (`"showCounts"`, off by default): on, each class row, and the row of a
     layer drawn in one symbol, ends in the number of features it stands for, such as
     `Highway (12)`: those the layer's definition query, display filters and time window keep (the
