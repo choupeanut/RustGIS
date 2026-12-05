@@ -824,8 +824,12 @@ impl Session {
             // Plugins reach only the internet: so does every request a command one runs makes,
             // whether it declares Network directly or reads a file that names web addresses.
             let held = self.plugin_held();
+            // A scope without reserved authority never signs with the session's connections.
+            let unsigned = !self.policy_allows_reserved();
             crate::render::rustgis_tiles::cache::with_optional_still(still, || {
-                crate::render::rustgis_tiles::cache::held_to_public(held, || f(self))
+                crate::render::rustgis_tiles::cache::held_to_public(held, || {
+                    crate::render::rustgis_tiles::cache::without_implicit_signing(unsigned, || f(self))
+                })
             })
         }));
         let complete =

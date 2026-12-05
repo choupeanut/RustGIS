@@ -691,10 +691,13 @@ fn choice(url: &str) -> Result<Choice, String> {
         };
         return Ok(Choice { url: target, signer: Some((c, region)) });
     }
-    let (url, anonymous) = split_anonymous(url);
-    if anonymous && rustgis_data::s3_address::is_wrapper(url) {
+    let (url, marked) = split_anonymous(url);
+    if marked && rustgis_data::s3_address::is_wrapper(url) {
         return Err("not a saved S3 address".into());
     }
+    // A request made for a scope without reserved authority never signs with an implicit
+    // connection ([`cache::without_implicit_signing`]), whatever its address says.
+    let anonymous = marked || rustgis_data::source::remote::requests_unsigned();
     let (url, signer) = if is_s3(url) {
         let (bucket, key) = parse(url)?;
         let conn = if anonymous {
@@ -1558,6 +1561,65 @@ mod tests {
         disconnect("rule-endpoint");
         disconnect("rule-aws");
         assert!(!prepare("s3://rule-granted/k").unwrap().signed, "grants go with the connection");
+    }
+
+    /// #3299: a request made for a scope without reserved authority never signs with an implicit
+    /// connection, in either address form, on a worker thread too, and inside a context that may.
+    #[test]
+    fn implicit_signing_stops_in_a_request_context_marked_unsigned() {
+        use crate::cache::without_implicit_signing as without;
+        use rustgis_data::source::remote::{current_still, requests_unsigned, with_optional_still};
+        let cr =
+            Some(Credentials { access_key_id: "UNSIGNEDKEY".into(), secret_access_key: "unsigned-secret".into(), session_token: None });
+        connect(Connection {
+            name: "unsigned-aws".into(),
+            endpoint: None,
+            region: "eu-west-1".into(),
+            buckets: vec!["unsigned-mine".into()],
+            credentials: cr.clone(),
+        })
+        .unwrap();
+        connect(Connection {
+            name: "unsigned-endpoint".into(),
+            endpoint: Some("https://minio.unsigned.example".into()),
+            region: String::new(),
+            buckets: vec![],
+            credentials: cr,
+        })
+        .unwrap();
+        let addresses = ["https://unsigned-mine.s3.amazonaws.com/k", "s3://unsigned-mine/k", "https://minio.unsigned.example/b/k"];
+        for a in addresses {
+            assert!(prepare(a).unwrap().signed, "{a} is signed outside");
+        }
+        let was = account_identity_for(addresses[0]).unwrap();
+        without(true, || {
+            assert!(requests_unsigned());
+            for a in addresses {
+                let p = prepare(a).unwrap();
+                assert!(!p.signed && p.headers.is_empty(), "{a}");
+            }
+            // The unwrapped address still reads at AWS, as an anonymous read does.
+            assert_eq!(prepare(addresses[1]).unwrap().url, "https://unsigned-mine.s3.amazonaws.com/k");
+            assert!(!was.is_current(), "the account an address selects is none in this context");
+            // A context of its own, nested, keeps the mark; one that may sign doesn't remove it.
+            with_optional_still(Some(std::sync::Arc::new(|| true)), || assert!(requests_unsigned()));
+            without(false, || assert!(!prepare(addresses[0]).unwrap().signed));
+            // A worker that re-enters the context is held to it.
+            let still = current_still();
+            let worker = std::thread::Builder::new()
+                .spawn(move || {
+                    with_optional_still(still, || {
+                        (requests_unsigned(), prepare("https://unsigned-mine.s3.amazonaws.com/k").map(|p| p.signed))
+                    })
+                })
+                .unwrap();
+            assert_eq!(worker.join().unwrap(), (true, Ok(false)));
+        });
+        // Outside it signs again, and the mark isn't left on the thread.
+        assert!(!requests_unsigned() && prepare(addresses[0]).unwrap().signed);
+        assert!(was.is_current());
+        disconnect("unsigned-aws");
+        disconnect("unsigned-endpoint");
     }
 
     fn saved_login(name: &str, key: &str, endpoint: Option<&str>, buckets: &[&str]) -> Connection {
