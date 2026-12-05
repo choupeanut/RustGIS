@@ -1146,8 +1146,11 @@ fn host_of(url: &str) -> String {
 /// Whether `url` is under the Planetary Computer's STAC API ([`PLANETARY_COMPUTER`]): the address
 /// itself or a path, query or fragment of it, never a longer name (`…/v1evil`, `….com.evil.org`).
 pub fn is_planetary_computer(url: &str) -> bool {
-    let lower = crate::logins::inner(url).trim().to_ascii_lowercase();
-    lower.strip_prefix(PLANETARY_COMPUTER).is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
+    // Only the head is compared: an address can be megabytes long.
+    let url = crate::logins::inner(url).trim();
+    let n = PLANETARY_COMPUTER.len();
+    url.get(..n).is_some_and(|head| head.eq_ignore_ascii_case(PLANETARY_COMPUTER))
+        && url.get(n..).is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
 }
 
 /// Whether an asset's address is in Azure Blob Storage without a signature and its item came from

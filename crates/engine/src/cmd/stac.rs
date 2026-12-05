@@ -2101,6 +2101,33 @@ mod tests {
 mod deferred_asset_tests {
     use super::*;
 
+    /// `stac.addAsset` as the command line and MCP run it (#3752): an unsigned Azure asset is signed with
+    /// the Planetary Computer's token only for the Planetary Computer's own item. A token is waiting in the
+    /// cache for each address, so no request is made either way; the address added shows whether it was used.
+    #[test]
+    fn an_azure_asset_is_signed_only_for_an_item_of_the_planetary_computer() {
+        let own = format!("{}/collections/c/items/scene", stac::PLANETARY_COMPUTER);
+        for (links, account, signed) in [
+            (json!([]), "othercatalog3752", false),
+            (json!([{"rel": "self", "href": "https://stac.overturemaps.org/items/scene.json"}]), "overture3752", false),
+            (json!([{"rel": "self", "href": own}]), "pccatalog3752", true),
+        ] {
+            let href = format!("https://{account}.blob.core.windows.net/release/data.geojson");
+            stac::remember_token(&stac::sas_token_url(&href).unwrap(), "sig=cached3752");
+            let mut s = Session::new(crate::Project::default());
+            let item = json!({"type": "Feature", "stac_version": "1.0.0", "id": "scene",
+                "geometry": {"type": "Point", "coordinates": [1, 2]}, "properties": {"datetime": "2025-01-01T00:00:00Z"},
+                "links": links, "assets": {"data": {"href": href, "type": "application/geo+json", "roles": ["data"]}}});
+            let pending = s.run_leaving_downloads("stac.addAsset", &json!({"asset": "data", "item": item})).unwrap();
+            assert_eq!(pending["pending"], true, "{account}");
+            let requests = s.take_url_requests();
+            assert_eq!(requests.len(), 1, "{account}");
+            let added = requests.first().and_then(|r| r.params()["url"].as_str().map(str::to_string));
+            let expected = if signed { format!("{href}?sig=cached3752") } else { href };
+            assert_eq!(added, Some(expected), "{account}");
+        }
+    }
+
     #[test]
     fn a_deferred_asset_download_keeps_its_connection_on_the_finished_layer() {
         let mut s = Session::new(crate::Project::default());
