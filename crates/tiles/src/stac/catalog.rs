@@ -627,9 +627,16 @@ mod tests {
             .spawn(move || {
                 for stream in listener.incoming() {
                     let Ok(mut stream) = stream else { continue };
-                    let mut buf = [0u8; 8192];
-                    let read = stream.read(&mut buf).unwrap_or(0);
-                    log.lock().unwrap_or_else(|e| e.into_inner()).push(String::from_utf8_lossy(&buf[..read]).to_ascii_lowercase());
+                    // The whole request head: a read may return only part of it.
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() < 64 * 1024 {
+                        match stream.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => head.extend_from_slice(buf.get(..n).unwrap_or_default()),
+                        }
+                    }
+                    log.lock().unwrap_or_else(|e| e.into_inner()).push(String::from_utf8_lossy(&head).to_ascii_lowercase());
                     let body = br#"{"type":"Catalog","id":"c","links":[]}"#;
                     let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
                     let _ = stream.write_all(body);

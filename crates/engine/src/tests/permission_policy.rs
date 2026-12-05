@@ -249,6 +249,15 @@ fn permission_policy_unreserved_download_at_an_implicit_connection_completes() {
     let request = requests.remove(0);
     let claim = s.download_started_for(&request).unwrap();
     s.download_continues(claim).unwrap();
+    // The app starts the download later, under the request context the claim gives it: that
+    // context stops implicit signing too.
+    let still = s.download_still(claim).unwrap();
+    let url = "https://policy-implicit-bucket.s3.amazonaws.com/roads.geojson";
+    let started = crate::render::rustgis_tiles::cache::with_still(still, || {
+        (rustgis_data::source::remote::requests_unsigned(), s3::prepare(url).map(|p| p.signed))
+    });
+    assert_eq!(started, (true, Ok(false)));
+    assert!(s3::prepare(url).unwrap().signed, "outside it the connection signs");
     s3::disconnect("policy-implicit-download");
 }
 

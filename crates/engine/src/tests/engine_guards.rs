@@ -185,6 +185,54 @@ fn url_reads_from_unreserved_scopes_are_never_signed_with_implicit_connections()
     let _ = s.run("s3.disconnect", &json!({"name": "signed-local"}));
 }
 
+/// #3299: an approved script is orchestration, not authority: its command that may use connections
+/// signs, and its command that may not stays unsigned, in the same script.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_approved_script_signs_only_the_commands_approved_for_connections() {
+    if isolate_process_test("tests::engine_guards::an_approved_script_signs_only_the_commands_approved_for_connections") {
+        return;
+    }
+    let (base, seen) = serve_s3();
+    let mut s = Session::new(Project::default());
+    s.run(
+        "s3.connect",
+        &json!({
+            "name": "signed-local",
+            "endpoint": base,
+            "buckets": ["s3-test-bucket"],
+            "accessKeyId": "fixture-id-0001",
+            "secretAccessKey": "fixture-secret-0001"
+        }),
+    )
+    .unwrap();
+    let script = format!(
+        "s3.list {}\nlayer.addUrl {}",
+        json!({"connection": "signed-local", "bucket": "s3-test-bucket"}),
+        json!({"url": format!("{base}/s3-test-bucket/data/places.geojson")})
+    );
+    // A session's first scoped read is cancelled by the policy generation it hasn't synced yet
+    // (not what this test is about): one throwaway read first, as the app's first command is.
+    let warm = assistant_scope(29004);
+    let listing = Call::command("s3.list", json!({"connection": "signed-local", "bucket": "s3-test-bucket"}));
+    if let Outcome::NeedsApproval(plan) = s.review(&warm, &listing) {
+        let _ = s.run_permitted(warm, plan.allow(), &listing);
+    }
+    seen.lock().unwrap().clear();
+    let assistant = assistant_scope(29003);
+    let call = Call::script(&script);
+    match s.review(&assistant, &call) {
+        Outcome::NeedsApproval(plan) => s.run_permitted(assistant, plan.allow(), &call).unwrap(),
+        Outcome::Allowed => s.run_scoped(assistant, &call).unwrap(),
+        Outcome::Refused(e) => panic!("the script was refused: {e}"),
+    };
+    let asked: Vec<String> = seen.lock().unwrap().iter().map(|r| r.to_ascii_lowercase()).collect();
+    let signed = |path: &str| asked.iter().find(|r| r.contains(path)).map(|r| r.contains("authorization:"));
+    assert_eq!(signed("list-type=2"), Some(true), "the approved listing signs: {asked:?}");
+    assert_eq!(signed("/data/places.geojson"), Some(false), "the read that may not use connections stays unsigned: {asked:?}");
+    let _ = s.run("s3.disconnect", &json!({"name": "signed-local"}));
+}
+
 /// Review fix: `open_peer_text(Peer::Embedder, ...)` runs under `Scope::peer()` and must never
 /// load remembered database or S3 credentials from the secret store.
 #[cfg(not(target_arch = "wasm32"))]
