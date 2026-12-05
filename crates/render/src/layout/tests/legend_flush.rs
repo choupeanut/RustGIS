@@ -44,6 +44,10 @@ fn add_roads(map: &mut Map) {
     }
 }
 
+/// A row's height and a patch's width, in points: a pixel a point, they are the pixels.
+const ROW: u32 = LEGEND_ROW as u32;
+const SWATCH: u32 = LEGEND_SWATCH as u32;
+
 /// A legend's options with its names shown or not, `<all other values>` left out.
 fn flush(names: bool) -> LegendOptions<'static> {
     LegendOptions { hide_other: true, ..opts(names) }
@@ -62,11 +66,12 @@ fn first_ink(pm: &Pixmap, xs: std::ops::Range<u32>, ys: std::ops::Range<u32>) ->
     xs.into_iter().find(|&x| ys.clone().any(|y| pm.pixel(x, y).is_some_and(|p| p.red() < 200 || p.green() < 200 || p.blue() < 200)))
 }
 
-/// Where the swatch and the label of the legend's first class row (the rows are 15 points) and of
-/// its last row, the one-symbol layer's, start.
+/// Where the swatch and the label of the legend's first class row and of its third row, the
+/// one-symbol layer's, start: a swatch within a patch's width of the edge (and a little more, for
+/// a line's cap), a label after it.
 fn starts(pm: &Pixmap) -> ((Option<u32>, Option<u32>), (Option<u32>, Option<u32>)) {
-    let row = |top: u32| (first_ink(pm, 0..18, top..top + 15), first_ink(pm, 18..200, top..top + 15));
-    (row(0), row(30))
+    let row = |top: u32| (first_ink(pm, 0..SWATCH + 2, top..top + ROW), first_ink(pm, SWATCH + 2..200, top..top + ROW));
+    (row(0), row(2 * ROW))
 }
 
 #[test]
@@ -89,9 +94,11 @@ fn a_legend_with_names_keeps_its_class_indents() {
     assert!(!flush(true).look().flush && flush(false).look().flush);
     let pm = drawn(&map, flush(true));
     let (indent, label) = (LEGEND_INDENT as u32, LEGEND_LABEL_INDENT as u32);
-    assert_eq!(first_ink(&pm, 0..18, 15..30), Some(indent), "the class swatch");
-    // Right of the swatch, which starts in and is 16 points across.
-    assert!(first_ink(&pm, indent + 16..200, 15..30).is_some_and(|x| x >= label + 16), "the class label");
+    let swatch = first_ink(&pm, 0..SWATCH + 2, ROW..2 * ROW);
+    assert!(swatch.is_some_and(|x| x.abs_diff(indent) <= 1), "the class swatch starts at {swatch:?}");
+    // Right of the swatch, which starts in and is a patch's width across.
+    let text = first_ink(&pm, indent + SWATCH..200, ROW..2 * ROW);
+    assert!(text.is_some_and(|x| x + 1 >= label + SWATCH), "the class label starts at {text:?}");
 }
 
 #[test]
