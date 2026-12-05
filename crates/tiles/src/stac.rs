@@ -1297,10 +1297,14 @@ pub fn item_json_with(i: &Item, all: bool) -> Value {
     if props.get("eo:cloud_cover").is_none_or(Value::is_null) {
         props.insert("eo:cloud_cover".into(), serde_json::json!(i.cloud));
     }
-    let mut links: Vec<Value> = i.url.iter().map(|u| serde_json::json!({"rel": "self", "href": u})).collect();
+    let signs = i.signs_with_planetary_computer();
+    // A `self` link claiming the Planetary Computer's API on an item that doesn't sign for it (fetched from
+    // another catalog) isn't written: read back with no fetch address, it would make the item sign.
+    let mut links: Vec<Value> =
+        i.url.iter().filter(|u| signs || !is_planetary_computer(u)).map(|u| serde_json::json!({"rel": "self", "href": u})).collect();
     // An item fetched from the Planetary Computer whose own `self` link doesn't say so (it has none) would
     // read back as another catalog's: its `root` link carries where it came from to the next command.
-    if i.signs_with_planetary_computer() && !i.url.as_deref().is_some_and(is_planetary_computer) {
+    if signs && !i.url.as_deref().is_some_and(is_planetary_computer) {
         links.push(serde_json::json!({"rel": "root", "href": PLANETARY_COMPUTER}));
     }
     serde_json::json!({
@@ -1822,6 +1826,12 @@ mod tests {
         let fetched = from(&no_self, Some(&format!("{pc}/search")));
         assert!(fetched.signs_with_planetary_computer() && fetched.url.is_none());
         assert!(item_from_json(&item_json(&fetched), None).unwrap().signs_with_planetary_computer());
+        // A self link claiming the API on an item fetched elsewhere doesn't survive `item_json`: read back with no
+        // fetch address it would sign (stac.search to stac.addAsset).
+        let hostile = from(&item(&format!("{pc}/collections/c/items/a")), Some("https://stac.example.org/search"));
+        assert!(hostile.url.as_deref().is_some_and(is_planetary_computer) && !hostile.signs_with_planetary_computer());
+        let written = item_json(&hostile);
+        assert!(!item_from_json(&written, None).unwrap().signs_with_planetary_computer(), "{written}");
         // ...and an item of another catalog gains no source by it.
         let other = from(&no_self, Some("https://stac.example.org/search"));
         assert!(!item_from_json(&item_json(&other), None).unwrap().signs_with_planetary_computer());
