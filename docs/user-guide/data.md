@@ -1053,6 +1053,9 @@ keys from a profile or the environment are used only with AWS or the profile's o
 `endpoint_url`. In the web app, the bucket's CORS rules must allow the page's origin (and, for a
 private bucket, the `Authorization` and `x-amz-*` headers). The [AI Assistant](assistant.md) asks
 before it connects or lists; plugins can't connect, and need the network permission to list.
+A read the Assistant, an agent, a plugin or an imported item starts is never signed with your
+connections, for an `s3://` address or a web address at a bucket or endpoint they serve, unless
+you approved it for connections and accounts; the bucket is read anonymously, as a public one is.
 
 ## Data Sources
 

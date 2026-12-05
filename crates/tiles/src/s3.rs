@@ -659,8 +659,11 @@ pub fn account_identity() -> Result<AccountIdentity, String> {
 /// Captures the account selected by `prepare`, including absence and explicit anonymous reads.
 /// Pass the same address as `prepare`; service-login wrappers are removed by its caller.
 /// No I/O or signing occurs; unavailable relevant state is an error, never an absent account.
+/// It names the account the address selects whatever scope asked: a request made without implicit
+/// signing ([`crate::cache::without_implicit_signing`]) still holds this identity, which is
+/// checked later outside that context (a download's continuation).
 pub fn account_identity_for(url: &str) -> Result<AccountIdentity, String> {
-    Ok(AccountIdentity(Identity::Address { url: url.to_string(), choice: choice(url)? }))
+    Ok(AccountIdentity(Identity::Address { url: url.to_string(), choice: choice_in(url, false)? }))
 }
 
 impl AccountIdentity {
@@ -681,8 +684,16 @@ struct Choice {
     signer: Option<(Connection, String)>,
 }
 
-/// Resolves the destination and signer once, without clock-dependent signing or I/O.
+/// Resolves the destination and signer once, without clock-dependent signing or I/O, for a
+/// request made in the current request context ([`prepare`]).
 fn choice(url: &str) -> Result<Choice, String> {
+    choice_in(url, rustgis_data::source::remote::requests_unsigned())
+}
+
+/// [`choice`] for a request made with implicit signing stopped (`unsigned`), or not. The account
+/// identity ([`account_identity_for`]) passes false: it is checked outside the context the
+/// request ran in, so what it selects can't depend on that context.
+fn choice_in(url: &str, unsigned: bool) -> Result<Choice, String> {
     if rustgis_data::s3_address::is_wrapper(url) {
         let (target, c) = bound_target(url)?;
         let region = match c.endpoint {
@@ -697,7 +708,7 @@ fn choice(url: &str) -> Result<Choice, String> {
     }
     // A request made for a scope without reserved authority never signs with an implicit
     // connection ([`cache::without_implicit_signing`]), whatever its address says.
-    let anonymous = marked || rustgis_data::source::remote::requests_unsigned();
+    let anonymous = marked || unsigned;
     let (url, signer) = if is_s3(url) {
         let (bucket, key) = parse(url)?;
         let conn = if anonymous {
@@ -722,6 +733,10 @@ fn choice(url: &str) -> Result<Choice, String> {
 pub fn prepare(url: &str) -> Result<Prepared, String> {
     // An anonymous address is never signed (`choice`), and carries nothing else either.
     let anonymous = split_anonymous(url).1;
+    // `anonymous` is only an address's own mark, not a context stopping implicit signing
+    // ([`crate::cache::without_implicit_signing`]): that stops S3 signing alone. Reporting it as
+    // anonymous would also strip service-login tokens (Earthdata, Copernicus, ArcGIS) from every
+    // address a scope without reserved authority reads, beyond what #3299 is about.
     let Choice { url, signer } = choice(url)?;
     let Some((c, region)) = signer else {
         return Ok(Prepared { url, headers: Vec::new(), signed: false, anonymous });
@@ -1600,7 +1615,9 @@ mod tests {
             }
             // The unwrapped address still reads at AWS, as an anonymous read does.
             assert_eq!(prepare(addresses[1]).unwrap().url, "https://unsigned-mine.s3.amazonaws.com/k");
-            assert!(!was.is_current(), "the account an address selects is none in this context");
+            // The live-account check runs outside the context a command ran in: what it selects
+            // never depends on it.
+            assert!(account_identity_for(addresses[0]).unwrap() == was && was.is_current());
             // A context of its own, nested, keeps the mark; one that may sign doesn't remove it.
             with_optional_still(Some(std::sync::Arc::new(|| true)), || assert!(requests_unsigned()));
             without(false, || assert!(!prepare(addresses[0]).unwrap().signed));

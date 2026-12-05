@@ -609,7 +609,8 @@ pub fn held_to_public<T>(held: bool, f: impl FnOnce() -> T) -> T {
 /// connections when `unsigned` (a command run in a scope that may not use reserved authority: an
 /// Assistant or agent without it, a plugin, an imported item). The mark is part of the request
 /// context, so the workers and browser callbacks that carry the context on carry it too, and it
-/// stays on a context this one is combined with, even inside a command that may sign.
+/// stays on a context this one is combined with: a `without_implicit_signing(false, ..)` nested in a
+/// `true` one is still unsigned, as is a command that may sign nested in one that may not.
 pub fn without_implicit_signing<T>(unsigned: bool, f: impl FnOnce() -> T) -> T {
     if !unsigned {
         return f();
