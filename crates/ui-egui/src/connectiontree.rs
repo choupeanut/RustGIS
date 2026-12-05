@@ -348,6 +348,7 @@ pub(crate) fn add_from(
                     origin,
                     connection,
                     child["fromDocument"] == true,
+                    child["planetaryComputer"] == true,
                 )?;
             }
             _ => {
@@ -368,6 +369,7 @@ fn add_asset(
     origin: Option<&str>,
     connection: Option<&str>,
     public: bool,
+    from_planetary_computer: bool,
 ) -> Result<(), String> {
     let mut p = json!({"url": href, "name": name, "zoom": true});
     if public {
@@ -376,7 +378,7 @@ fn add_asset(
     if let Some(connection) = connection {
         p["connection"] = json!(connection);
     }
-    if !stac::needs_signing(href) {
+    if !stac::needs_signing(href, from_planetary_computer) {
         run_add_url(app, p, origin)?;
         return Ok(());
     }
@@ -1379,7 +1381,7 @@ mod tests {
             });
             let mut app = RustGisApp::with_sample();
             let (text, _) = app.session.project.saved_text(None).unwrap();
-            add_asset(&mut app, &href, "Old asset", None, None, true).unwrap();
+            add_asset(&mut app, &href, "Old asset", None, None, true, true).unwrap();
             assert_eq!(app.ui.connection_tree.tokens.len(), 1);
             assert!(app.ui.connection_tree.tokens[0].public);
             assert_eq!(sent.lock().unwrap().as_slice(), std::slice::from_ref(&token_url));
