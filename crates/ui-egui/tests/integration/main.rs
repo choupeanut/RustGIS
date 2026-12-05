@@ -13,6 +13,7 @@ mod menu_checkboxes;
 mod move_shared_vertex;
 mod notebook_beside_map;
 mod picker_admission;
+#[cfg(not(target_arch = "wasm32"))]
 mod recent_projects;
 #[cfg(not(target_arch = "wasm32"))]
 mod reload_data;

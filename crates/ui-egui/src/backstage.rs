@@ -11,6 +11,9 @@ use crate::{RustGisApp, TitlebarMetrics, icons};
 pub(crate) const RECENT_PREF: &str = "recent_projects";
 /// How many projects Recent Projects keeps.
 const RECENT_MAX: usize = 10;
+/// The longest path Recent Projects keeps, in bytes: a longer line of a damaged preference isn't
+/// one, and isn't laid out every frame.
+const RECENT_PATH_MAX: usize = 4096;
 
 const PAGES: [(&str, &str, &str); 6] = [
     ("open", "Start", "logo"),
@@ -178,7 +181,7 @@ pub(crate) fn remember_project(recent: &mut Vec<String>, path: &str) -> bool {
         return false;
     }
     let path = path.trim();
-    if !rustgis_engine::project::is_project_file(path) || recent.first().is_some_and(|p| p == path) {
+    if path.len() > RECENT_PATH_MAX || !rustgis_engine::project::is_project_file(path) || recent.first().is_some_and(|p| p == path) {
         return false;
     }
     recent.retain(|p| p != path);
@@ -193,7 +196,11 @@ pub(crate) fn remember_project(recent: &mut Vec<String>, path: &str) -> bool {
 pub(crate) fn projects_from_pref(value: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for line in value.lines().map(str::trim) {
-        if out.len() < RECENT_MAX && rustgis_engine::project::is_project_file(line) && !out.iter().any(|p| p == line) {
+        if out.len() < RECENT_MAX
+            && line.len() <= RECENT_PATH_MAX
+            && rustgis_engine::project::is_project_file(line)
+            && !out.iter().any(|p| p == line)
+        {
             out.push(line.to_string());
         }
     }
@@ -219,7 +226,11 @@ fn recent_projects(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         ui.horizontal(|ui| {
             // Right to left, so a long folder is cut short rather than pushing Remove away.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(tl!("Remove")).on_hover_text(tl!("Remove from Recent Projects")).clicked() {
+                let button = ui.button(tl!("Remove")).on_hover_text(tl!("Remove from Recent Projects"));
+                // Named by its project, so a screen reader tells the rows apart.
+                let named = crate::i18n::fmt("Remove {name} from Recent Projects", &[("name", &name)]);
+                button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, named.clone()));
+                if button.clicked() {
                     remove = Some(path.clone());
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -351,6 +362,9 @@ mod tests {
         assert!(projects_from_pref("").is_empty());
         let huge: String = (0..100_000).map(|i| format!("/p/{i}.rgis\n")).collect();
         assert_eq!(projects_from_pref(&huge).len(), 10);
+        let long = format!("/p/{}.rgis", "x".repeat(5000));
+        assert!(projects_from_pref(&format!("{long}\n/p/a.rgis")) == ["/p/a.rgis"], "a line past 4096 bytes isn't a path");
+        assert!(!remember_project(&mut Vec::new(), &long));
     }
 
     #[test]

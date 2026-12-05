@@ -3769,7 +3769,8 @@ impl RustGisApp {
         if !rustgis_engine::project::is_project_file(&path) {
             return;
         }
-        // Before the check below: a project taken off the list comes back when it is opened again.
+        // Before the check below, so a project taken off the list returns when it is opened or saved
+        // as again, even while it is still Last Project.
         if backstage::remember_project(&mut self.ui.recent_projects, &path) {
             self.save_recent_projects();
         }

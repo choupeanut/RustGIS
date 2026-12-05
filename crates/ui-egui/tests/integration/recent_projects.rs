@@ -122,8 +122,7 @@ fn remove_takes_one_entry_off_the_list() {
         app.run("project.saveAs", json!({"path": dir.file(name)})).unwrap();
     }
     let mut h = start_page(RustGisApp::with_sample().with_services(services(&store)));
-    // The newest, b, is first.
-    h.query_all_by_role_and_label(Role::Button, "Remove").next().unwrap().click();
+    h.get_by_role_and_label(Role::Button, "Remove b.rgis from Recent Projects").click();
     h.step();
     h.step();
     assert_eq!(pref(&store), Some(dir.file("a.rgis")));
@@ -134,14 +133,14 @@ fn remove_takes_one_entry_off_the_list() {
 #[test]
 fn a_hostile_list_is_cut_to_ten_project_files_and_opens_nothing() {
     let store = Store::default();
-    let mut lines = vec!["notes.txt".to_string(), String::new(), "  ".to_string()];
+    let mut lines = vec!["notes.txt".to_string(), String::new(), "  ".to_string(), format!("/nowhere/{}.rgis", "x".repeat(5000))];
     for i in 0..60 {
         lines.push(format!("/nowhere/p{}.rgis", i % 15));
     }
     store.lock().unwrap().insert("recent_projects".into(), lines.join("\n"));
     let mut h = start_page(RustGisApp::with_sample().with_services(services(&store)));
     h.step();
-    assert_eq!(h.query_all_by_role_and_label(Role::Button, "Remove").count(), 10);
+    assert_eq!(h.query_all_by_label_contains("from Recent Projects").count(), 10);
     assert!(h.state().session.path.is_none());
 }
 
