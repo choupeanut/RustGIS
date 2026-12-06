@@ -294,11 +294,11 @@ pub(super) fn centre_line(rings: &[Vec<(f32, f32)>], w: f32, h: f32, half_width:
 /// of the polygon `polys` as drawn: the label's centre and its characters. Tried at the line's
 /// middle, then at places either side of it ([`line_labels::positions`]); the text must fit on the
 /// line, with the polygon at least half its height either side of it. Where the polygon is narrower
-/// than that, the text goes along the line moved off it to one side, clear of every outline (above as
-/// it reads, else below; #3877). `None` when it fits nowhere, or no part of the polygon is on the
-/// near side of the globe: the label is then placed as `Auto`. With a `stretch`, the letters are
-/// first spaced to cover its share of the centre line, then (where that text can't follow it)
-/// `gap` apart.
+/// than that, the text goes along the line moved off it to one side, clear of every outline and
+/// partly in view (above as it reads, else below; #3877). `None` when it fits nowhere, or no part
+/// of the polygon is on the near side of the globe: the label is then placed as `Auto`. With a
+/// `stretch`, the letters are first spaced to cover its share of the centre line, then (where that
+/// text can't follow it) `gap` apart.
 ///
 /// It works per frame, for each polygon labelled this way with its label point in view, and looks
 /// at no Cancel: a step bounded by the outline's points near the view (each read once or a few
@@ -531,8 +531,12 @@ fn curved(
     // (the text is at most [`line_labels::MAX_CURVED_CHARS`] long), per place tried.
     let clear = |c: &Curved| {
         let ((cx, cy), turns) = c;
-        let room = (height / 2.0 - BESIDE_CLEAR).max(0.0);
-        turns.iter().all(|(dx, dy, _)| rustgis_tiles::symbols::signed_distance((cx + dx, cy + dy), &rings) <= -room)
+        let (room, r) = ((height / 2.0 - BESIDE_CLEAR).max(0.0), height / 2.0);
+        // Some of it in view: a label wholly outside it is dropped, as placement drops a label whose
+        // character boxes (at least this size) are all past an edge, so the other side is tried.
+        let seen = |(dx, dy, _): &(f32, f32, f32)| (cx + dx + r >= 0.0) && (cy + dy + r >= 0.0) && (cx + dx - r <= w) && (cy + dy - r <= h);
+        turns.iter().any(seen)
+            && turns.iter().all(|(dx, dy, _)| rustgis_tiles::symbols::signed_distance((cx + dx, cy + dy), &rings) <= -room)
     };
     course(&pts, off, &clear).or_else(|| course(&pts, -off, &clear))
 }
@@ -843,6 +847,22 @@ mod tests {
         let l = labels.iter().find(|l| l.text == name).expect("placed");
         assert_eq!(l.glyphs.len(), first.glyphs.len(), "{l:?}");
         assert!(l.glyphs.iter().all(|g| l.y + g.dy > y(0.0)), "below the strip, off the speck: {l:?}");
+    }
+
+    /// A thin strip along the top edge of the view: set above it, the name would be wholly out of the
+    /// view and dropped, so it goes below, where it shows (#3877).
+    #[test]
+    fn a_label_beside_a_polygon_at_the_views_edge_takes_the_side_in_view() {
+        let camera =
+            rustgis_map::Camera { center: rustgis_geom::lonlat_to_merc(Coord::new(0.0, 0.0)), res: 1500.0, bearing: 0.0, pitch: 0.0 };
+        // The strip from 0.1 to 1.1 points down the view's top edge.
+        let lat = |y: f64| rustgis_geom::merc_to_lonlat(camera.to_map(200.0, y, 400.0, 400.0)).y;
+        let (top, bottom) = (lat(0.1), lat(1.1));
+        let ring = [(-0.7, bottom), (0.7, bottom), (0.7, top), (-0.7, top), (-0.7, bottom)].map(|(x, y)| Coord::new(x, y)).to_vec();
+        let (labels, _) = rivers(vec![("Rio Estreito", vec![vec![ring]])]);
+        let l = labels.iter().find(|l| l.text == "Rio Estreito").expect("placed, not dropped as out of the view");
+        assert_eq!(l.glyphs.len(), 12, "{l:?}");
+        assert!(l.glyphs.iter().all(|g| (1.1..400.0).contains(&(l.y + g.dy))), "below the strip, in view: {l:?}");
     }
 
     /// A label beside its polygon is set only as far off as the view could hold.
