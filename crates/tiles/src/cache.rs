@@ -3669,16 +3669,18 @@ mod native {
         let answered = Failure::answered("", status, &headers, &body).sent_as(USER_AGENT);
         // Each text is also read the ways a server may spell a value: with its `%XX` escapes (any case of hex
         // digit) and its JSON string escapes read. The excerpt and its text are checked as they would be
-        // shown too: a page's character references (`&amp;`) are decoded for it, and its markup flattened.
+        // shown too: a page's character references (`&amp;`) are decoded for it, its markup flattened and its
+        // spaces collapsed, and the shown text, which drops `( )`, is read again.
         let spelled = |t: &str| {
             let decoded = rustgis_data::address::percent_decode(t);
             echoed(t) || echoed(&decoded) || echoed(&json_unescaped(t)) || echoed(&json_unescaped(&decoded))
         };
+        let kept = crate::failure::KEPT_HEADERS.iter().filter_map(|k| answered.header(k));
         if spelled(&text)
             || spelled(&text.replace('\\', ""))
-            || headers.iter().any(|(_, v)| spelled(v))
+            || headers.iter().map(|(_, v)| v.as_str()).chain(kept).any(spelled)
             || spelled(answered.excerpt().unwrap_or(""))
-            || echoed(&answered.text())
+            || spelled(&answered.text())
         {
             let message = crate::failure::with_retry_after(format!("http status: {status}"), status, retry_after_header(resp));
             return Failure::without_answer("", message, Reason::Status(status));
@@ -8749,6 +8751,8 @@ Connection: close
             refusal("401 Unauthorized", "", b"bad key ab%2fcd-7788"),
             refusal("401 Unauthorized", "", b"{\"key\":\"ab%2fcd\\u002d7788\"}"),
             refusal("401 Unauthorized", "", b"bad key %41 and %zz"),
+            // An escape the shown text makes: its `( )` are dropped, so `%2(f)` is shown as `%2f`.
+            refusal("401 Unauthorized", "", b"bad key ab%2(f)cd-7788"),
         ]);
         let agent = native::agent();
         let get = |url: &str| native::get_detailed(&agent, url).unwrap_err().text();
@@ -8757,6 +8761,7 @@ Connection: close
         assert_eq!(get(&url), "http status: 401");
         assert_eq!(get(&url), "http status: 401");
         assert_eq!(get(&url), "http status: 401: bad key %41 and %zz");
+        assert_eq!(get(&url), "http status: 401");
     }
 
     /// The excerpt is checked as it is shown: an HTML page's character references are decoded for it, so a
@@ -8864,6 +8869,14 @@ Connection: close
             (Method::Header("Authorization".into()), "Bearer ab/cd-7788".to_string(), "", "ab%2fcd-7788", "2fcd-7788"),
             // Spelled as a JSON string reads: `\u0068` is `h`.
             (Method::Header("Authorization".into()), logins::basic("alice", "hunter-2299"), "", "@u0068unter-2299", "unter-2299"),
+            // A password with spaces, echoed with more: a kept header is stored with its spaces collapsed.
+            (
+                Method::Header("Authorization".into()),
+                logins::basic("alice", "alpha beta gamma"),
+                "",
+                "alpha  beta  gamma",
+                "alpha beta gamma",
+            ),
         ];
         for (method, value, start, echoed, needle) in cases {
             let echoed = echoed.replace("@u", &format!("{}u", char::from(92)));
