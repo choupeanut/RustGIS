@@ -3675,10 +3675,12 @@ mod native {
             let decoded = rustgis_data::address::percent_decode(t);
             echoed(t) || echoed(&decoded) || echoed(&json_unescaped(t)) || echoed(&json_unescaped(&decoded))
         };
-        let kept = crate::failure::KEPT_HEADERS.iter().filter_map(|k| answered.header(k));
+        // A kept header as the diagnostics write it, `name: value`, so a secret that is that whole line counts too.
+        let kept = crate::failure::KEPT_HEADERS.iter().filter_map(|k| answered.header(k).map(|v| format!("{k}: {v}")));
         if spelled(&text)
             || spelled(&text.replace('\\', ""))
-            || headers.iter().map(|(_, v)| v.as_str()).chain(kept).any(spelled)
+            || headers.iter().any(|(_, v)| spelled(v))
+            || kept.into_iter().any(|line| spelled(&line))
             || spelled(answered.excerpt().unwrap_or(""))
             || spelled(&answered.text())
         {
@@ -8876,6 +8878,14 @@ Connection: close
                 "",
                 "alpha  beta  gamma",
                 "alpha beta gamma",
+            ),
+            // A password that is a kept header's whole line, as the diagnostics write it.
+            (
+                Method::Header("Authorization".into()),
+                logins::basic("alice", "x-request-id: request-1155"),
+                "",
+                "request-1155",
+                "x-request-id: request-1155",
             ),
         ];
         for (method, value, start, echoed, needle) in cases {

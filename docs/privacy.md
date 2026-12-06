@@ -60,7 +60,7 @@ partly hidden. What is looked for is each value the request carried (a Basic hea
 too, and a login's key even if the login was revoked while the request waited), raw, with its percent escapes
 read (`%2F` or `%2f`) and with a JSON string's escapes read (`\u0053`, `\/`), in the
 first 16 KiB of the body and in the headers kept for the details (not in others), each as received and as it
-would be shown (spaces collapsed, parentheses dropped); an HTML page's
+would be shown (spaces collapsed, parentheses dropped, a header as its `name: value` line); an HTML page's
 character references (`&amp;`) are decoded only in the excerpt shown, not in the rest of the body. A value of
 fewer than 4 characters counts only as a word of its own (a key `abc` is repeated by `key abc` and not
 by `abcdef`), and a value another program holds, or an echo spelled any other way, isn't found. Signed S3
