@@ -3667,13 +3667,17 @@ mod native {
         let text = String::from_utf8_lossy(&body);
         let echoed = |t: &str| crate::logins::scrub(t) != t || secrets.iter().any(|s| repeats(t, s));
         let answered = Failure::answered("", status, &headers, &body).sent_as(USER_AGENT);
-        // The excerpt and its text are checked as they would be shown too: a page's character
-        // references (`&amp;`) are decoded for it, and its markup flattened.
-        if echoed(&text)
-            || echoed(&text.replace('\\', ""))
-            || echoed(&json_unescaped(&text))
-            || headers.iter().any(|(_, v)| echoed(v) || echoed(&json_unescaped(v)))
-            || echoed(answered.excerpt().unwrap_or(""))
+        // Each text is also read the ways a server may spell a value: with its `%XX` escapes (any case of hex
+        // digit) and its JSON string escapes read. The excerpt and its text are checked as they would be
+        // shown too: a page's character references (`&amp;`) are decoded for it, and its markup flattened.
+        let spelled = |t: &str| {
+            let decoded = rustgis_data::address::percent_decode(t);
+            echoed(t) || echoed(&decoded) || echoed(&json_unescaped(t)) || echoed(&json_unescaped(&decoded))
+        };
+        if spelled(&text)
+            || spelled(&text.replace('\\', ""))
+            || headers.iter().any(|(_, v)| spelled(v))
+            || spelled(answered.excerpt().unwrap_or(""))
             || echoed(&answered.text())
         {
             let message = crate::failure::with_retry_after(format!("http status: {status}"), status, retry_after_header(resp));
@@ -3765,10 +3769,7 @@ mod native {
             .and_then(|bytes| String::from_utf8(bytes).ok())
             .into_iter()
             .flat_map(|pair| {
-                // Each part too as a form or address writes it (`hunter/2` as `hunter%2F2`).
-                let parts = pair.split_once(':').map(|(user, password)| {
-                    [user, password].map(|part| [part.to_string(), crate::logins::percent_encode(part)]).into_iter().flatten()
-                });
+                let parts = pair.split_once(':').map(|(user, password)| [user.to_string(), password.to_string()]);
                 std::iter::once(pair).chain(parts.into_iter().flatten())
             });
         std::iter::once(value.to_string()).chain(token).chain(basic).filter(|s| !s.is_empty())
@@ -8737,6 +8738,27 @@ Connection: close
         assert_eq!(get(&format!("{base}/x?layer=SEKRET-1")), "http status: 401: bad api key");
     }
 
+    /// A secret echoed with its characters written as percent escapes, in either case of hex digit, is an
+    /// echo; an escape that isn't a secret's is just text, and the answer keeps its excerpt.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_refusal_that_echoes_a_secret_with_percent_escapes_is_status_only() {
+        let _turn = crate::cache::turn();
+        let (base, _asked) = serve_recorded(vec![
+            refusal("401 Unauthorized", "", b"bad key ab%2Fcd-7788"),
+            refusal("401 Unauthorized", "", b"bad key ab%2fcd-7788"),
+            refusal("401 Unauthorized", "", b"{\"key\":\"ab%2fcd\\u002d7788\"}"),
+            refusal("401 Unauthorized", "", b"bad key %41 and %zz"),
+        ]);
+        let agent = native::agent();
+        let get = |url: &str| native::get_detailed(&agent, url).unwrap_err().text();
+        let url = format!("{base}/x?api_key=ab/cd-7788");
+        assert_eq!(get(&url), "http status: 401");
+        assert_eq!(get(&url), "http status: 401");
+        assert_eq!(get(&url), "http status: 401");
+        assert_eq!(get(&url), "http status: 401: bad key %41 and %zz");
+    }
+
     /// The excerpt is checked as it is shown: an HTML page's character references are decoded for it, so a
     /// password with an `&` echoed as `&amp;` is still an echo.
     #[cfg(not(target_arch = "wasm32"))]
@@ -8836,6 +8858,10 @@ Connection: close
             (Method::Header("Authorization".into()), logins::basic("alice", "hunter-2299"), "", "hunter-2299", "hunter-2299"),
             // A password with a character a form writes as `%2F`.
             (Method::Header("Authorization".into()), logins::basic("alice", "hunter/2299"), "", "hunter%2F2299", "2F2299"),
+            // The same with its hex digits in lower case, and a Bearer token with a `/`.
+            (Method::Header("Authorization".into()), logins::basic("alice", "hunter/2299"), "", "hunter%2f2299", "2f2299"),
+            (Method::Header("Authorization".into()), "Bearer ab/cd-7788".to_string(), "", "ab%2Fcd-7788", "2Fcd-7788"),
+            (Method::Header("Authorization".into()), "Bearer ab/cd-7788".to_string(), "", "ab%2fcd-7788", "2fcd-7788"),
             // Spelled as a JSON string reads: `\u0068` is `h`.
             (Method::Header("Authorization".into()), logins::basic("alice", "hunter-2299"), "", "@u0068unter-2299", "unter-2299"),
         ];
