@@ -261,9 +261,10 @@ cargo build --release --target wasm32-unknown-unknown
   ```
 - `commands[].timeout`: seconds the command may run, from 1 to 86400; unset is 120. It holds on
   the command line, in Python and in scripts. The desktop app runs commands on its window's own
-  thread, which can't draw or cancel until a command answers, so there a process plugin's command
-  still stops after 120 seconds and its error says so (a WebAssembly command runs there on its
-  instruction budget alone). Long work such as downloading a dataset belongs in a
+  thread, which can't draw or cancel until a command answers, so there a `timeout` over 120
+  seconds isn't given: a process plugin's command still stops after 120 seconds and its error says
+  so, and a WebAssembly command has no clock limit, only its instruction budget. A `timeout` of
+  120 seconds or less holds there as elsewhere. Long work such as downloading a dataset belongs in a
   tool, which the desktop app runs in the background with progress and Cancel.
   A `timeout` doesn't raise a command's instruction budget (see [Heavy work](#heavy-work)).
 - `commands[].login`: the sign-in the command's data needs, one RustGIS keeps for the user:

@@ -485,23 +485,23 @@ fn call_with_timeout(
 }
 
 /// Calls a WebAssembly command that has a time limit. Once the limit has passed, host requests
-/// are refused, and a reply that arrives after it is an error. A host request already running
-/// runs to its end (the module's fuel bounds the rest).
+/// are refused, and a reply or an error that arrives after it is the time-limit error. A host
+/// request already running runs to its end (the module's fuel bounds the rest).
 #[cfg(not(target_arch = "wasm32"))]
 fn call_wasm_limited(module: &wasmi::Module, host: &mut dyn Host, request: &Value, limit: std::time::Duration) -> Result<Value, String> {
     let deadline = std::time::Instant::now() + limit;
     let mut timed = Timed { host, deadline, limit };
-    let out = runtime::call(module, &mut timed, request, runtime::COMMAND_FUEL)?;
+    let out = runtime::call(module, &mut timed, request, runtime::COMMAND_FUEL);
     if std::time::Instant::now() >= deadline {
         return Err(time_stop(limit));
     }
-    Ok(out)
+    out
 }
 
 /// The error for a WebAssembly command that passed its `timeout`. It isn't [`RAN_TOO_LONG`]: the
 /// desktop's explanation of its two minutes goes with that ending, for the process plugins it
-/// stops (a WebAssembly command that gets the app's two minutes has no `timeout` left, so what
-/// stops it is its fuel).
+/// stops (a WebAssembly command whose `timeout` is over the app's two minutes has none left
+/// there, so what stops it is its fuel).
 #[cfg(not(target_arch = "wasm32"))]
 fn time_stop(limit: std::time::Duration) -> String {
     format!("it ran for its {} s and was stopped: {}", limit.as_secs(), runtime::HEAVY_WORK)

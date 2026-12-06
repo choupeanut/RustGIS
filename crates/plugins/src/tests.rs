@@ -450,6 +450,36 @@ fn a_wasm_command_past_its_timeout_says_its_limit() {
     crate::unload("unit-timeout");
 }
 
+/// A command that fails after its `timeout` has passed gets the time-limit error too, not only one
+/// that answers: the slow request is why it failed.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_wasm_command_that_fails_past_its_timeout_says_its_limit() {
+    struct SlowAndFailing;
+    impl Host for SlowAndFailing {
+        fn call(&mut self, _: &str, _: &Value) -> Result<Value, String> {
+            std::thread::sleep(std::time::Duration::from_millis(1_100)); // test-wait: pass the command's one-second limit
+            Err("the server didn't answer".into())
+        }
+    }
+    let mut manifest: Value = serde_json::from_str(&testing::manifest("unit-timeout-fail", &[])).unwrap();
+    manifest["commands"][1]["timeout"] = json!(1);
+    let wasm = testing::wasm();
+    let pkg = Package::from_zip(&testing::zip_of(&[("plugin.json", manifest.to_string().as_bytes()), ("plugin.wasm", &wasm)])).unwrap();
+    crate::load(pkg, "test").unwrap();
+    let cmd = crate::command("plugin:unit-timeout-fail/f").unwrap();
+    let e = crate::run_command(&cmd, &mut SlowAndFailing, &json!({"op": "x"})).unwrap_err();
+    assert!(e.starts_with("Forward: it ran for its 1 s and was stopped: "), "{e}");
+    // Inside its limit, the plugin's own error stands.
+    manifest["commands"][1]["timeout"] = json!(60);
+    let pkg = Package::from_zip(&testing::zip_of(&[("plugin.json", manifest.to_string().as_bytes()), ("plugin.wasm", &wasm)])).unwrap();
+    crate::load(pkg, "test").unwrap();
+    let cmd = crate::command("plugin:unit-timeout-fail/f").unwrap();
+    let e = crate::run_command(&cmd, &mut SlowAndFailing, &json!({"op": "x"})).unwrap_err();
+    assert_eq!(e, "Forward: the server didn't answer");
+    crate::unload("unit-timeout-fail");
+}
+
 /// Enabled plugin tools register with geoprocessing and return layers or selections.
 #[test]
 fn tools_join_the_geoprocessing_tools() {
