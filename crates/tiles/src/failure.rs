@@ -141,16 +141,16 @@ impl Failure {
     /// The failure as a command's error text: `http status: 400: <excerpt>` when the server's answer
     /// is known (#3892), else the message. The excerpt has no `{ } [ ] < >`, so the redaction every
     /// error goes through keeps a JSON answer's words instead of omitting it as structured content;
-    /// one that holds the text of a wait is left out, so the wait the server asked for stays last,
+    /// no `( )` either, so the only `(retry after N s)` is the wait the server's header asked for, last,
     /// where [`crate::cache::retry_after`] reads it.
     pub fn text(&self) -> String {
-        let flat = self.excerpt().map(|e| plain(&e.replace(['{', '}', '[', ']', '<', '>'], " "))).filter(|e| !e.is_empty());
+        let flat = self
+            .excerpt()
+            .map(|e| plain(&e.replace(['{', '}', '[', ']', '<', '>'], " ").replace(['(', ')'], "")))
+            .filter(|e| !e.is_empty());
         let (Some(excerpt), true) = (flat, matches!(self.reason, Reason::Status(_)) && self.message.starts_with("http status: ")) else {
             return self.message.clone();
         };
-        if excerpt.contains("(retry after ") {
-            return self.message.clone();
-        }
         let text = match self.message.split_once(" (retry after ") {
             Some((status, wait)) => format!("{status}: {excerpt} (retry after {wait}"),
             None => format!("{}: {excerpt}", self.message),
@@ -464,8 +464,13 @@ mod tests {
         );
         let headers = h(&[("retry-after", "30")]);
         assert_eq!(Failure::answered("u", 503, &headers, b"busy").text(), "http status: 503: busy (retry after 30 s)");
-        // A body that says `(retry after` itself is not trusted with the wait.
-        assert_eq!(Failure::answered("u", 503, &headers, b"x (retry after 99 s)").text(), "http status: 503 (retry after 30 s)");
+        // A body that says `(retry after` itself is not trusted with the wait: its words stay, without parentheses.
+        assert_eq!(
+            Failure::answered("u", 503, &headers, b"x (retry after 99 s)").text(),
+            "http status: 503: x retry after 99 s (retry after 30 s)"
+        );
+        assert_eq!(Failure::answered("u", 500, &[], b"x (retry after 99 s)").text(), "http status: 500: x retry after 99 s");
+
         assert_eq!(Failure::answered("u", 404, &[], b" \n ").text(), "http status: 404");
         assert_eq!(Failure::without_answer("u", "http status: 404", Reason::Status(404)).text(), "http status: 404");
         assert_eq!(Failure::new("u", "too many redirects").text(), "too many redirects");
@@ -473,6 +478,16 @@ mod tests {
         let text = Failure::answered("u", 500, &[], format!("a\u{7}b {}", "z".repeat(5000)).as_bytes()).text();
         assert!(text.starts_with("http status: 500: a b zzz") && text.chars().count() == "http status: 500: ".len() + 200, "{text}");
         assert_eq!(crate::cache::http_status(&text), Some(500));
+    }
+
+    /// However a body spells it, it can't ask for a wait the server's `Retry-After` header didn't.
+    #[test]
+    fn a_body_cannot_ask_for_a_wait() {
+        let _turn = crate::cache::turn();
+        for body in ["((retry after 9 s)", "(((retry after 9 s))", "(retry (retry after 9 s) after 9 s)", "( retry after 9 s)"] {
+            let text = Failure::answered("u", 429, &[], body.as_bytes()).text();
+            assert_eq!(crate::cache::retry_after(&text), None, "{body}: {text}");
+        }
     }
 
     #[test]

@@ -3671,6 +3671,7 @@ mod native {
         // references (`&amp;`) are decoded for it, and its markup flattened.
         if echoed(&text)
             || echoed(&text.replace('\\', ""))
+            || echoed(&json_unescaped(&text))
             || headers.iter().any(|(_, v)| echoed(v))
             || echoed(answered.excerpt().unwrap_or(""))
             || echoed(&answered.text())
@@ -3738,11 +3739,90 @@ mod native {
         found
     }
 
+    /// The values a login adds to a request's address (`applied`, the address as sent): the query pairs it
+    /// has that `at` lacks, decoded and as written, whatever the pair's name. A query login's key is
+    /// not in the address asked for, and is no longer registered once the login is revoked.
+    fn applied_secrets(at: &str, applied: &str) -> Vec<String> {
+        let query = |a: &str| a.split('#').next().and_then(|a| a.split_once('?')).map_or(String::new(), |(_, q)| q.to_string());
+        let (before, after) = (query(at), query(applied));
+        let had: Vec<&str> = before.split('&').collect();
+        let mut found = Vec::new();
+        for pair in after.split('&').filter(|pair| !had.contains(pair)) {
+            let value = pair.split_once('=').map_or("", |(_, v)| v);
+            found.push(rustgis_data::address::form_decode(value));
+            found.push(value.to_string());
+        }
+        found
+    }
+
     /// A header value a request carries as the secrets in it: itself, and what follows a scheme
     /// word (`Bearer abc` carries `abc`).
-    fn header_secrets(value: &str) -> impl Iterator<Item = String> {
+    pub(super) fn header_secrets(value: &str) -> impl Iterator<Item = String> {
         let token = value.split_once(' ').map(|(_, t)| t.to_string());
-        std::iter::once(value.to_string()).chain(token).filter(|s| !s.is_empty())
+        // A Basic credential is `user:password` in base64: the pair and both parts are carried too,
+        // as a login revoked while its request waits has no redaction patterns left for them.
+        let basic = value
+            .split_once(' ')
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("basic"))
+            .and_then(|(_, payload)| base64::Engine::decode(&base64::engine::general_purpose::STANDARD, payload.trim()).ok())
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .into_iter()
+            .flat_map(|pair| {
+                let parts = pair.split_once(':').map(|(user, password)| [user.to_string(), password.to_string()]);
+                std::iter::once(pair).chain(parts.into_iter().flatten())
+            });
+        std::iter::once(value.to_string()).chain(token).chain(basic).filter(|s| !s.is_empty())
+    }
+
+    /// `text` with its JSON string escapes read (`\u0053` is `S`, `\/` is `/`): an answer may spell a
+    /// secret that way. A pair of `\u` surrogates is one character, a lone one is left out, and an escape
+    /// that doesn't read leaves its characters as they are, less the backslash.
+    pub(super) fn json_unescaped(text: &str) -> String {
+        let chars: Vec<char> = text.chars().collect();
+        let hex4 = |at: usize| -> Option<u32> {
+            let digits = chars.get(at..at.checked_add(4)?)?;
+            if !digits.iter().all(char::is_ascii_hexdigit) {
+                return None;
+            }
+            u32::from_str_radix(&digits.iter().collect::<String>(), 16).ok()
+        };
+        let mut out = String::with_capacity(text.len());
+        let mut i = 0;
+        while let Some(&c) = chars.get(i) {
+            i += 1;
+            if c != '\\' {
+                out.push(c);
+                continue;
+            }
+            let Some(&next) = chars.get(i) else { break };
+            i += 1;
+            match next {
+                'u' => match hex4(i) {
+                    Some(unit) => {
+                        i += 4;
+                        let low = (chars.get(i) == Some(&'\\') && chars.get(i + 1) == Some(&'u'))
+                            .then(|| hex4(i + 2))
+                            .flatten()
+                            .filter(|low| (0xdc00..0xe000).contains(low));
+                        match (unit, low) {
+                            (0xd800..0xdc00, Some(low)) => {
+                                i += 6;
+                                out.extend(char::from_u32(0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00)));
+                            }
+                            (0xd800..0xe000, _) => {}
+                            _ => out.extend(char::from_u32(unit)),
+                        }
+                    }
+                    None => out.push('u'),
+                },
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                'b' | 'f' => {}
+                other => out.push(other),
+            }
+        }
+        out
     }
 
     /// [`get`], telling what is known of a failure.
@@ -3913,6 +3993,9 @@ mod native {
                 let login = if !bare && same_origin { crate::logins::apply(&bound)? } else { None };
                 carried_login |= login.is_some();
                 remember(&mut secrets, address_secrets(&at));
+                if let Some(applied) = &login {
+                    remember(&mut secrets, applied_secrets(&at, &applied.url));
+                }
                 let sending = if ceiling == Reach::Public && initial != Reach::Public { public } else { agent };
                 let mut req = sending.get(login.as_ref().map_or(at.as_str(), |a| a.url.as_str()));
                 if let Some((name, value)) = login.as_ref().and_then(|a| a.header.as_ref()) {
@@ -8534,10 +8617,13 @@ Connection: close
         assert_eq!(ask("c"), "http status: 404");
         assert_eq!(ask("d"), "http status: 500");
         assert_eq!(ask("e"), "http status: 502: Bad gateway here");
-        // A body that holds the text of a wait is not one: the excerpt is left out, the header's wait kept.
-        assert_eq!(ask("f"), "http status: 500");
+        // A body that holds the text of a wait is not one: its words stay, without parentheses, the wait
+        // is read by, and the header's wait is the one read.
+        let e = ask("f");
+        assert_eq!((e.as_str(), http_status(&e)), ("http status: 500: nothing retry after 99 s", Some(500)));
         let e = ask("g");
-        assert_eq!(e, "http status: 429 (retry after 7 s)");
+        assert_eq!(e, "http status: 429: wait retry after 99 s (retry after 7 s)");
+        assert_eq!((http_status(&e), retry_after(&e)), (Some(429), Some(Duration::from_secs(7))));
     }
 
     /// The asked-for status and wait are read from a text that holds an excerpt.
@@ -8695,6 +8781,88 @@ Connection: close
         assert_eq!(get(), "http status: 401");
         assert_eq!(get(), "http status: 401");
         assert_eq!(get(), "http status: 401: you sent nothing");
+    }
+
+    /// A JSON string may spell any character `\uXXXX`, so an answer can repeat a key without its text ever
+    /// holding the key: the answer is checked as the strings read.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_refusal_that_escapes_a_secret_in_json_is_status_only() {
+        let _turn = crate::cache::turn();
+        let (base, _asked) = serve_recorded(vec![
+            refusal("400 Bad Request", "", br#"{"error":"bad \u0053ec-ret-77x"}"#),
+            refusal("400 Bad Request", "", br#"{"error":"bad \ud83d\ude00 \u0053ec\u002dret\u002d77x"}"#),
+            refusal("400 Bad Request", "", br#"{"error":"bad \u0053ec-ret-78y \ud83d"}"#),
+        ]);
+        let agent = native::agent();
+        let get = || native::get_detailed(&agent, &format!("{base}/x?api_key=Sec-ret-77x")).unwrap_err().text();
+        assert_eq!(get(), "http status: 400");
+        assert_eq!(get(), "http status: 400");
+        assert_eq!(get(), r#"http status: 400: "error":"bad \u0053ec-ret-78y \ud83d""#);
+        assert_eq!(native::json_unescaped(r#"a\u0041\/\"\\\n\ud83d\ude00\ud83d\u00e9\uZZ\u00"#), "aA/\"\\\n\u{1f600}\u{e9}uZZu00");
+    }
+
+    /// What the secrets a request sends are, as a refusal may repeat them: a Basic header's user and
+    /// password too, not only its base64.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_basic_header_carries_its_user_and_password() {
+        let basic = crate::logins::basic("alice", "hunter-22");
+        let carried: Vec<String> = native::header_secrets(&basic).collect();
+        for part in [basic.as_str(), basic.trim_start_matches("Basic "), "alice:hunter-22", "alice", "hunter-22"] {
+            assert!(carried.iter().any(|c| c == part), "{part} in {carried:?}");
+        }
+        let carried: Vec<String> = native::header_secrets("Bearer tok-1").collect();
+        assert_eq!(carried, ["Bearer tok-1", "tok-1"]);
+    }
+
+    /// A login revoked while its request waits no longer has redaction patterns: what the request carried
+    /// is still kept from the refusal and from the diagnostics, for a query login (whose key is in the
+    /// request's address, not the one asked for) and a Basic one (its password is inside its header).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_login_revoked_while_its_request_waits_is_not_echoed() {
+        let _turn = crate::cache::turn();
+        use crate::logins::{self, Method};
+        use rustgis_data::diagnostics::{Capture, Filter, History};
+        use std::io::Write;
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        let cases = [
+            (Method::Query("kk".into()), "query-secret-77".to_string(), "query-secret-77"),
+            (Method::Header("Authorization".into()), logins::basic("alice", "hunter-2299"), "hunter-2299"),
+        ];
+        for (method, value, echoed) in cases {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let (received_tx, received_rx) = channel();
+            let (release_tx, release_rx) = channel();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = read_request(&mut stream);
+                received_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                write!(stream, "HTTP/1.1 403 Forbidden\r\nx-request-id: {echoed}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .unwrap();
+            });
+            let binding = logins::activate(&base, "revoked-in-flight", method, &value, true).unwrap();
+            let url = logins::bind(&binding, &format!("{base}/start")).unwrap();
+            let history = History::default();
+            let _scope = history.enter();
+            let capture = Capture::current();
+            let worker = std::thread::spawn(move || {
+                let _scope = capture.enter();
+                native::get_detailed(&native::agent(), &url)
+            });
+            received_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(logins::deactivate(&binding));
+            release_tx.send(()).unwrap();
+            let failure = worker.join().unwrap().unwrap_err();
+            server.join().unwrap();
+            let records = history.records();
+            let text = format!("{failure:?} {} {records:?}", history.report(Filter::All));
+            assert!(!text.contains(echoed), "{echoed} reached the failure or diagnostics: {text}");
+        }
     }
 
     /// A short secret (a key of 3 characters, a 2-character password) is looked for as a word, a longer one

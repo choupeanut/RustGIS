@@ -53,11 +53,17 @@ when the next word looks like base64: it has a digit or punctuation (a sentence-
 after the first letter. So a very short Basic credential such as `YTpi` is kept.
 
 A download a server refuses has its error say what the server answered: the status, then the start of
-its answer as plain text (at most 200 characters, an HTML page as its title, without braces, brackets or
+its answer as plain text (at most 200 characters, an HTML page as its title, without braces, brackets, parentheses or
 angle brackets), as Add From Service's details show it. A request that carried a login, token, key, user
-or password keeps only the status when the answer holds any of them, raw, percent-encoded or in a JSON
-string's escapes, in its body or its headers: the answer is left out whole, never partly hidden. Signed
-S3 requests and Copernicus Data Space tokens keep only the status. Diagnostics never hold the answer.
+or password keeps only the status when the answer holds any of them: the answer is left out whole, never
+partly hidden. What is looked for is each value the request carried (a Basic header's user and password
+too, and a login's key even if the login was revoked while the request waited), raw, percent-encoded,
+decoded from an HTML page's character references or a JSON string's escapes (`\u0053`, `\/`), in the
+first 16 KiB of the body and in the headers kept for the details (not in others). A value of
+fewer than 4 characters counts only as a word of its own (a key `abc` is repeated by `key abc` and not
+by `abcdef`), and a value another program holds, or an echo spelled any other way, isn't found. Signed S3
+requests and Copernicus Data Space tokens keep only the status. The network diagnostic record never holds
+the answer; the error notice of a refused download can hold the excerpt, as described above.
 
 Notices and request errors redact a known address before attaching its failure reason, so a
 token or signature does not hide the HTTP status or other explanation. The complete query and
