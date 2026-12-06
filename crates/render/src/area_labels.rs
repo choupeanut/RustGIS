@@ -304,7 +304,8 @@ pub(super) fn centre_line(rings: &[Vec<(f32, f32)>], w: f32, h: f32, half_width:
 /// at no Cancel: a step bounded by the outline's points near the view (each read once or a few
 /// times to thin it, about [`MAX_VERTICES`] projected) and a grid of at most [`MAX_SIDE`] + 2 cells
 /// a side, walked three times. For a polygon narrower than the text that is six, and the outline is
-/// read once more for each of about 32 points of the centre line ([`clearance`]).
+/// read for each of about 32 points of the centre line ([`clearance`]) and, for each place the text
+/// is tried at, once for each of its characters.
 pub(super) fn glyphs(
     ctx: &super::Ctx<'_>,
     polys: &[Vec<Vec<Coord>>],
@@ -526,14 +527,12 @@ fn curved(
     let pts = centre_line(&rings, w, h, 0.0)?;
     let off = beside_off(clearance(&rings, &pts), height, w.hypot(h))?;
     // Clear of every outline where it is set, not only the nearest to the line: another part of the
-    // polygon, or a hole, may lie on that side.
+    // polygon, or a hole, may lie on that side. Each character's centre is read against the outline
+    // (the text is at most [`line_labels::MAX_CURVED_CHARS`] long), per place tried.
     let clear = |c: &Curved| {
         let ((cx, cy), turns) = c;
-        let (n, room) = (turns.len(), (height / 2.0 - BESIDE_CLEAR).max(0.0));
-        turns
-            .iter()
-            .step_by(n.div_ceil(32).max(1))
-            .all(|(dx, dy, _)| rustgis_tiles::symbols::signed_distance((cx + dx, cy + dy), &rings) <= -room)
+        let room = (height / 2.0 - BESIDE_CLEAR).max(0.0);
+        turns.iter().all(|(dx, dy, _)| rustgis_tiles::symbols::signed_distance((cx + dx, cy + dy), &rings) <= -room)
     };
     course(&pts, off, &clear).or_else(|| course(&pts, -off, &clear))
 }
@@ -822,6 +821,28 @@ mod tests {
             assert!(!(low - 4.0..=high + 4.0).contains(&at), "{} over the upper strip: {at} in {low}..{high}", g.text);
             assert!(at > y(0.0), "{} below the main strip: {at}", g.text);
         }
+    }
+
+    /// Every character of a long name is checked against the other parts, not every other one: a small
+    /// part just over one character moves the name to the other side (#3877).
+    #[test]
+    fn a_long_label_beside_a_polygon_is_checked_at_every_character() {
+        let name = "Rio Estreito Largo Comprido de Teste";
+        let main = strip(0.0, 0.047, -2.2, 2.2);
+        let (alone, view) = rivers(vec![(name, vec![vec![main.clone()]])]);
+        let first = alone.iter().find(|l| l.text == name).expect("placed");
+        assert!(first.glyphs.len() > 32, "more characters than are sampled: {first:?}");
+        let y = |lat: f64| view.to_screen(rustgis_geom::lonlat_to_merc(Coord::new(0.0, lat))).1 as f32;
+        // Above the strip, and the second character is one that every other one skips.
+        let g = first.glyphs.get(1).expect("a second character");
+        assert!(first.y + g.dy < y(0.0), "above the strip with nothing else: {first:?}");
+        let at = view.camera.to_map(f64::from(first.x + g.dx), f64::from(first.y + g.dy), view.width, view.height);
+        let at = rustgis_geom::merc_to_lonlat(at);
+        let speck = strip(at.y, 0.04, at.x - 0.01, at.x + 0.01);
+        let (labels, _) = rivers(vec![(name, vec![vec![main], vec![speck]])]);
+        let l = labels.iter().find(|l| l.text == name).expect("placed");
+        assert_eq!(l.glyphs.len(), first.glyphs.len(), "{l:?}");
+        assert!(l.glyphs.iter().all(|g| l.y + g.dy > y(0.0)), "below the strip, off the speck: {l:?}");
     }
 
     /// A label beside its polygon is set only as far off as the view could hold.
