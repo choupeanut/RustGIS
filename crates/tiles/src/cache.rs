@@ -3672,7 +3672,7 @@ mod native {
         if echoed(&text)
             || echoed(&text.replace('\\', ""))
             || echoed(&json_unescaped(&text))
-            || headers.iter().any(|(_, v)| echoed(v))
+            || headers.iter().any(|(_, v)| echoed(v) || echoed(&json_unescaped(v)))
             || echoed(answered.excerpt().unwrap_or(""))
             || echoed(&answered.text())
         {
@@ -3739,20 +3739,17 @@ mod native {
         found
     }
 
-    /// The values a login adds to a request's address (`applied`, the address as sent): the query pairs it
-    /// has that `at` lacks, decoded and as written, whatever the pair's name. A query login's key is
-    /// not in the address asked for, and is no longer registered once the login is revoked.
-    fn applied_secrets(at: &str, applied: &str) -> Vec<String> {
-        let query = |a: &str| a.split('#').next().and_then(|a| a.split_once('?')).map_or(String::new(), |(_, q)| q.to_string());
-        let (before, after) = (query(at), query(applied));
-        let had: Vec<&str> = before.split('&').collect();
-        let mut found = Vec::new();
-        for pair in after.split('&').filter(|pair| !had.contains(pair)) {
-            let value = pair.split_once('=').map_or("", |(_, v)| v);
-            found.push(rustgis_data::address::form_decode(value));
-            found.push(value.to_string());
+    /// The value a query login puts in a request's address (`applied`, the address as sent), decoded and
+    /// as written, whatever the pair's name: the last pair, where the login sets it, even when the address
+    /// asked for already had the same one. A query login's key is not in the address asked for, and is no
+    /// longer registered once the login is revoked. A header login leaves the address as it was.
+    fn applied_secrets(applied: &crate::logins::Applied) -> Vec<String> {
+        if applied.header.is_some() {
+            return Vec::new();
         }
-        found
+        let query = applied.url.split('#').next().and_then(|a| a.split_once('?')).map_or("", |(_, q)| q);
+        let value = query.rsplit('&').next().and_then(|pair| pair.split_once('=')).map_or("", |(_, v)| v);
+        vec![rustgis_data::address::form_decode(value), value.to_string()]
     }
 
     /// A header value a request carries as the secrets in it: itself, and what follows a scheme
@@ -3768,7 +3765,10 @@ mod native {
             .and_then(|bytes| String::from_utf8(bytes).ok())
             .into_iter()
             .flat_map(|pair| {
-                let parts = pair.split_once(':').map(|(user, password)| [user.to_string(), password.to_string()]);
+                // Each part too as a form or address writes it (`hunter/2` as `hunter%2F2`).
+                let parts = pair.split_once(':').map(|(user, password)| {
+                    [user, password].map(|part| [part.to_string(), crate::logins::percent_encode(part)]).into_iter().flatten()
+                });
                 std::iter::once(pair).chain(parts.into_iter().flatten())
             });
         std::iter::once(value.to_string()).chain(token).chain(basic).filter(|s| !s.is_empty())
@@ -3994,7 +3994,7 @@ mod native {
                 carried_login |= login.is_some();
                 remember(&mut secrets, address_secrets(&at));
                 if let Some(applied) = &login {
-                    remember(&mut secrets, applied_secrets(&at, &applied.url));
+                    remember(&mut secrets, applied_secrets(applied));
                 }
                 let sending = if ceiling == Reach::Public && initial != Reach::Public { public } else { agent };
                 let mut req = sending.get(login.as_ref().map_or(at.as_str(), |a| a.url.as_str()));
@@ -8828,11 +8828,20 @@ Connection: close
         use std::io::Write;
         use std::sync::mpsc::channel;
         use std::time::Duration;
+        // (method, value, the start's query, what the refusal's `x-request-id` says, a part of it that must not reach the failure)
         let cases = [
-            (Method::Query("kk".into()), "query-secret-77".to_string(), "query-secret-77"),
-            (Method::Header("Authorization".into()), logins::basic("alice", "hunter-2299"), "hunter-2299"),
+            (Method::Query("kk".into()), "query-secret-77".to_string(), "", "query-secret-77", "query-secret-77"),
+            // The address already holds the pair the login sets: the key is the same, so not "added".
+            (Method::Query("kk".into()), "needle-8642".to_string(), "?kk=needle-8642", "needle-8642", "needle-8642"),
+            (Method::Header("Authorization".into()), logins::basic("alice", "hunter-2299"), "", "hunter-2299", "hunter-2299"),
+            // A password with a character a form writes as `%2F`.
+            (Method::Header("Authorization".into()), logins::basic("alice", "hunter/2299"), "", "hunter%2F2299", "2F2299"),
+            // Spelled as a JSON string reads: `\u0068` is `h`.
+            (Method::Header("Authorization".into()), logins::basic("alice", "hunter-2299"), "", "@u0068unter-2299", "unter-2299"),
         ];
-        for (method, value, echoed) in cases {
+        for (method, value, start, echoed, needle) in cases {
+            let echoed = echoed.replace("@u", &format!("{}u", char::from(92)));
+            let said = echoed.clone();
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let base = format!("http://{}", listener.local_addr().unwrap());
             let (received_tx, received_rx) = channel();
@@ -8846,7 +8855,7 @@ Connection: close
                     .unwrap();
             });
             let binding = logins::activate(&base, "revoked-in-flight", method, &value, true).unwrap();
-            let url = logins::bind(&binding, &format!("{base}/start")).unwrap();
+            let url = logins::bind(&binding, &format!("{base}/start{start}")).unwrap();
             let history = History::default();
             let _scope = history.enter();
             let capture = Capture::current();
@@ -8861,7 +8870,7 @@ Connection: close
             server.join().unwrap();
             let records = history.records();
             let text = format!("{failure:?} {} {records:?}", history.report(Filter::All));
-            assert!(!text.contains(echoed), "{echoed} reached the failure or diagnostics: {text}");
+            assert!(!text.contains(needle), "{said} reached the failure or diagnostics: {text}");
         }
     }
 

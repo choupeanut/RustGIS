@@ -57,9 +57,10 @@ its answer as plain text (at most 200 characters, an HTML page as its title, wit
 angle brackets), as Add From Service's details show it. A request that carried a login, token, key, user
 or password keeps only the status when the answer holds any of them: the answer is left out whole, never
 partly hidden. What is looked for is each value the request carried (a Basic header's user and password
-too, and a login's key even if the login was revoked while the request waited), raw, percent-encoded,
-decoded from an HTML page's character references or a JSON string's escapes (`\u0053`, `\/`), in the
-first 16 KiB of the body and in the headers kept for the details (not in others). A value of
+too, and a login's key even if the login was revoked while the request waited), raw, percent-encoded (a
+Basic header's user and password too), and decoded from a JSON string's escapes (`\u0053`, `\/`), in the
+first 16 KiB of the body and in the headers kept for the details (not in others); an HTML page's
+character references (`&amp;`) are decoded only in the excerpt shown, not in the rest of the body. A value of
 fewer than 4 characters counts only as a word of its own (a key `abc` is repeated by `key abc` and not
 by `abcdef`), and a value another program holds, or an echo spelled any other way, isn't found. Signed S3
 requests and Copernicus Data Space tokens keep only the status. The network diagnostic record never holds
