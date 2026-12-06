@@ -294,7 +294,7 @@ pub(super) fn centre_line(rings: &[Vec<(f32, f32)>], w: f32, h: f32, half_width:
 /// of the polygon `polys` as drawn: the label's centre and its characters. Tried at the line's
 /// middle, then at places either side of it ([`line_labels::positions`]); the text must fit on the
 /// line, with the polygon at least half its height either side of it. Where the polygon is narrower
-/// than that, the text goes along the line moved off it to one side, clear of the outline (above as
+/// than that, the text goes along the line moved off it to one side, clear of every outline (above as
 /// it reads, else below; #3877). `None` when it fits nowhere, or no part of the polygon is on the
 /// near side of the globe: the label is then placed as `Auto`. With a `stretch`, the letters are
 /// first spaced to cover its share of the centre line, then (where that text can't follow it)
@@ -492,7 +492,7 @@ fn curved(
     (gap, stretch): (f32, Option<line_labels::Stretch>),
     size: f32,
     height: f32,
-) -> Option<((f32, f32), Vec<(f32, f32, f32)>)> {
+) -> Option<Curved> {
     let rings = screen_rings(ctx, polys)?;
     // The shortest the text can be set: a stretch may set it tighter than its own spacing.
     let len = line_labels::curved_len(advances, stretch.map_or(gap, |s| s.lo.min(gap)));
@@ -505,27 +505,41 @@ fn curved(
         return None;
     }
     let (w, h) = (ctx.view.width as f32, ctx.view.height as f32);
-    // The text along `pts`, moved `off` points off it (above as it reads; negative: below).
-    let course = |pts: &[(f32, f32)], off: f32| {
+    // The text along `pts`, moved `off` points off it (above as it reads; negative: below), where
+    // `keep` takes the places it is set at.
+    let course = |pts: &[(f32, f32)], off: f32, keep: &dyn Fn(&Curved) -> bool| {
         let line = Line::new(pts)?;
         let wide = stretch.and_then(|s| s.gap(advances, line.length()));
         wide.into_iter().chain([gap]).find_map(|g| {
             let len = line_labels::curved_len(advances, g);
-            line_labels::positions(line.length(), len, 0.0)
-                .into_iter()
-                .find_map(|at| line.curved(advances, g, size, 0.0, Some(at)).and_then(|c| line_labels::curved_off(c, off)))
+            line_labels::positions(line.length(), len, 0.0).into_iter().find_map(|at| {
+                line.curved(advances, g, size, 0.0, Some(at)).and_then(|c| line_labels::curved_off(c, off)).filter(|c| keep(c))
+            })
         })
     };
     if let Some(pts) = centre_line(&rings, w, h, height / 2.0) {
-        return course(&pts, 0.0);
+        return course(&pts, 0.0, &|_| true);
     }
     // The polygon is narrower than the text (a river drawn as an area, small on the screen): the text
     // follows its centre line off to one side, clear of the outline (#3877), above first. This walks
     // the grid a second time, for these polygons only.
     let pts = centre_line(&rings, w, h, 0.0)?;
     let off = beside_off(clearance(&rings, &pts), height, w.hypot(h))?;
-    course(&pts, off).or_else(|| course(&pts, -off))
+    // Clear of every outline where it is set, not only the nearest to the line: another part of the
+    // polygon, or a hole, may lie on that side.
+    let clear = |c: &Curved| {
+        let ((cx, cy), turns) = c;
+        let (n, room) = (turns.len(), (height / 2.0 - BESIDE_CLEAR).max(0.0));
+        turns
+            .iter()
+            .step_by(n.div_ceil(32).max(1))
+            .all(|(dx, dy, _)| rustgis_tiles::symbols::signed_distance((cx + dx, cy + dy), &rings) <= -room)
+    };
+    course(&pts, off, &clear).or_else(|| course(&pts, -off, &clear))
 }
+
+/// A label's centre, and each character's centre from it and its angle, as [`Line::curved`] gives them.
+type Curved = ((f32, f32), Vec<(f32, f32, f32)>);
 
 /// How far clear of a polygon's outline a label set beside its centre line keeps, in points.
 const BESIDE_CLEAR: f32 = 2.0;
@@ -789,6 +803,24 @@ mod tests {
             let mid = view.to_screen(rustgis_geom::lonlat_to_merc(Coord::new(0.0, lat))).1 as f32;
             let edge = (view.to_screen(rustgis_geom::lonlat_to_merc(Coord::new(0.0, lat - 0.03))).1 as f32 - mid).abs();
             assert!(l.glyphs.iter().all(|g| ((l.y + g.dy) - mid).abs() >= edge + 3.0), "{name} clear of the outline: {l:?}");
+        }
+    }
+
+    /// A polygon in two parts, a strip and a thinner one just above it: the name goes below the strip,
+    /// the side where it isn't over the other part (#3877).
+    #[test]
+    fn a_label_beside_one_part_stays_off_the_other() {
+        // The upper strip lies 7 to 11 points above the main one's top edge: a name moved up by half
+        // its height and the main strip's half width lands in it.
+        let (labels, view) = rivers(vec![("Rio Estreito", vec![vec![strip(0.0, 0.047, -1.1, 1.1)], vec![strip(0.17, 0.027, -1.1, 1.1)]])]);
+        let l = labels.iter().find(|l| l.text == "Rio Estreito").expect("placed");
+        assert_eq!(l.glyphs.len(), 12, "{l:?}");
+        let y = |lat: f64| view.to_screen(rustgis_geom::lonlat_to_merc(Coord::new(0.0, lat))).1 as f32;
+        let (low, high) = (y(0.17 + 0.027), y(0.17 - 0.027));
+        for g in &l.glyphs {
+            let at = l.y + g.dy;
+            assert!(!(low - 4.0..=high + 4.0).contains(&at), "{} over the upper strip: {at} in {low}..{high}", g.text);
+            assert!(at > y(0.0), "{} below the main strip: {at}", g.text);
         }
     }
 
