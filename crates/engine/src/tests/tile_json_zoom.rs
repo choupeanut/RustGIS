@@ -46,3 +46,40 @@ fn a_raster_tilejson_layer_zooms_to_its_documents_bounds() {
         assert!(!e.contains("SECRETKEY"), "the secret reached the error: {e}");
     }
 }
+
+/// Zoom To Tile Layer reads an anonymous raster TileJSON layer's document unsigned, as its own
+/// address says (the address wrapped for an anonymous read: no saved S3 connection can sign it,
+/// whatever endpoint it matches), and one that isn't anonymous as its address is.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn zooming_to_an_anonymous_raster_tilejson_layer_reads_its_document_unsigned() {
+    if isolate_process_test("tests::tile_json_zoom::zooming_to_an_anonymous_raster_tilejson_layer_reads_its_document_unsigned") {
+        return;
+    }
+    use crate::render::rustgis_tiles::{cache, s3};
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen = asked.clone();
+    cache::set_fetcher(move |url, done| {
+        seen.lock().unwrap().push(url);
+        done(Ok(br#"{"tiles": ["https://tj-anon.example/{z}/{x}/{y}.png"], "bounds": [-10, 40, 20, 60]}"#.to_vec()));
+    });
+    let mut s = world();
+    for (name, anonymous) in [("Open", true), ("Ordinary", false)] {
+        let url = format!("https://tj-anon.example/{name}.json?token=SECRETKEY");
+        s.run("map.addTiles", &json!({"url": url, "kind": "raster", "name": name, "anonymous": anonymous})).unwrap();
+        assert_eq!(s.map().tiles.iter().find(|t| t.name == name).map(|t| t.anonymous), Some(anonymous));
+        let mut zoomed = Err(String::new());
+        for _ in 0..5 {
+            zoomed = s.run("map.zoomToTiles", &json!({"name": name}));
+            if !zoomed.as_ref().err().is_some_and(|e| e.contains("still being read")) {
+                break;
+            }
+            cache::wait(std::time::Duration::from_secs(2));
+        }
+        assert_eq!(zoomed.unwrap()["bounds"], json!([-10.0, 40.0, 20.0, 60.0]), "{name}");
+        let asked = asked.lock().unwrap();
+        let read =
+            asked.iter().find(|u| s3::split_anonymous(u).0.contains(&format!("/{name}.json"))).unwrap_or_else(|| panic!("{asked:?}"));
+        assert_eq!(s3::split_anonymous(read).1, anonymous, "{name}: {read}");
+    }
+}
