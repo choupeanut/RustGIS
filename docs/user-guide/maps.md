@@ -547,7 +547,10 @@ The gallery also offers these tile layers.
 
 - **Raster tiles** from an XYZ or TMS template (`https://…/{z}/{x}/{y}.png`; `{-y}` for rows
   from the south, `{s}` for subdomains, `{q}` for Bing-style quadkeys) or a WMS through
-  `{bbox-epsg-3857}`. PNG, JPEG and WebP.
+  `{bbox-epsg-3857}`. PNG, JPEG and WebP. An address with no placeholder is read as a TileJSON
+  document, as a dynamic tile service answers for an item or a mosaic: the layer takes its tile
+  template (query parameters included), its zoom range and its credit, and Zoom To Layer its
+  `bounds`; a zoom range you give stays when the document names none.
 - **Vector tiles** (Mapbox Vector Tiles, `.pbf`) from a template or a TileJSON address, drawn in
   a built-in style that knows the OpenMapTiles, Protomaps and Shortbread schemas.
 - **PMTiles archives** (`.pmtiles`) of raster or vector tiles: a web address, read a tile at a
