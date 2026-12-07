@@ -337,6 +337,12 @@ pub(crate) fn add_with_metadata_wait(s: &mut Session, p: &Value, metadata_wait: 
     Ok(out)
 }
 
+/// Whether a raster layer's coverage is the `bounds` of the TileJSON document its address names
+/// (#3760). The one test `extent_of`, `coverage_reach` and the layer menu's Zoom To Layer share.
+pub fn coverage_in_tilejson(t: &TileLayer) -> bool {
+    t.kind == TileKind::Raster && rustgis_render::rustgis_tiles::template::is_tilejson(&t.url)
+}
+
 /// What a tile layer covers, from service metadata or an archive/GeoTIFF header.
 /// `None` while a header is still being read.
 fn extent_of(t: &TileLayer) -> Result<Option<rustgis_geom::Extent>, String> {
@@ -347,7 +353,7 @@ fn extent_of(t: &TileLayer) -> Result<Option<rustgis_geom::Extent>, String> {
         (None, TileKind::MbTiles) => mbtiles::info_ready(&t.url, web_time::Duration::ZERO)?.map(|i| i.bounds),
         (None, TileKind::Cog) => cog::info(&t.url)?.map(|i| i.bounds),
         // A raster TileJSON address (#3760): its document's `bounds`.
-        (None, TileKind::Raster) if rustgis_render::rustgis_tiles::template::is_tilejson(&t.url) => {
+        (None, TileKind::Raster) if coverage_in_tilejson(t) => {
             rustgis_render::rustgis_tiles::source::tilejson_bounds(&t.url).map_err(|e| format!("{}: {e}", t.name))?
         }
         _ => return Err(format!("{}: a {} doesn't say what it covers", t.name, t.kind.label().to_lowercase())),
@@ -604,8 +610,7 @@ pub(crate) fn metadata_reach(input: &impl super::InputSource, p: &Value) -> crat
 
 /// Coverage is read only when it was not supplied by the service or project.
 pub(crate) fn coverage_reach(t: &TileLayer) -> crate::policy::Effects {
-    let tilejson = t.kind == TileKind::Raster && rustgis_render::rustgis_tiles::template::is_tilejson(&t.url);
-    if t.bounds.is_none() && (tilejson || matches!(t.kind, TileKind::PmTiles | TileKind::MbTiles | TileKind::Cog)) {
+    if t.bounds.is_none() && (coverage_in_tilejson(t) || matches!(t.kind, TileKind::PmTiles | TileKind::MbTiles | TileKind::Cog)) {
         tile_source_reach(t)
     } else {
         crate::policy::Effects::NONE

@@ -585,8 +585,9 @@ fn resolve_source(src: &mut Source, spec: &Spec, base: &address::Origin) -> Resu
             address::check(&u, None)?;
         }
         let fetched = fetch_json(&u, (spec.kind == Kind::Style).then_some(base)).map_err(|e| {
-            // A raster address that isn't a TileJSON was meant as a template: say how it reads.
-            if spec.kind == Kind::Raster {
+            // A raster address that answered with no JSON document was meant as a template: say
+            // how it reads (not for a refusal, a timeout or a missing page: those say their own).
+            if spec.kind == Kind::Raster && (e.contains("not JSON") || e.contains("not a JSON document")) {
                 format!("{e} (a raster tile address has {{z}}, {{x}} and {{y}} in it, unless it answers with a TileJSON document)")
             } else {
                 e
@@ -730,6 +731,7 @@ pub fn tilejson_bounds(url: &str) -> Result<Option<[f64; 4]>, String> {
     crate::logins::check(url).map_err(|e| e.to_string())?;
     address::check(url, None)?;
     let Some((document, _)) = fetch_json(url, None)? else { return Ok(None) };
+    // Whether the box is ordered and in range is for the caller (`extent_of`) to judge.
     let bounds = document.get("bounds").and_then(Value::as_array).map(|a| a.iter().map(Value::as_f64).collect::<Option<Vec<f64>>>());
     match bounds.flatten().as_deref() {
         Some(&[w, s, e, n]) => Ok(Some([w, s, e, n])),
@@ -1306,6 +1308,28 @@ mod tests {
         };
         let Some((_, Source::Raster { min_zoom, max_zoom, .. })) = r.style.sources.first() else { panic!("a raster source") };
         assert_eq!((*min_zoom, *max_zoom), (0, 30));
+    }
+
+    /// The hint about template placeholders is for an answer that isn't a JSON document (the
+    /// address was meant as a template), not for a server that refused, timed out or has nothing.
+    #[test]
+    fn the_template_hint_is_for_answers_that_are_no_json_document() {
+        let _turn = cache::turn();
+        const HINT: &str = "unless it answers with a TileJSON document";
+        for (case, error) in
+            ["HTTP 401 from the server", "timed out reading the answer", "HTTP 404 from the server"].into_iter().enumerate()
+        {
+            let document = format!("https://refused.example/{case}.json?token=SECRETKEY");
+            cache::set_fetcher(move |_, done| done(Err(error.into())));
+            let Resolve::Failed(e) = resolved_after_waiting(&spec(Kind::Raster, &document)) else { panic!("{error}: must fail") };
+            assert!(!e.contains(HINT), "{error}: {e}");
+            assert!(!e.contains("SECRETKEY"), "{e}");
+        }
+        cache::set_fetcher(|_, done| done(Ok(b"<html>not a tile</html>".to_vec())));
+        let Resolve::Failed(e) = resolved_after_waiting(&spec(Kind::Raster, "https://refused.example/html.json")) else {
+            panic!("an HTML page must fail")
+        };
+        assert!(e.contains(HINT), "{e}");
     }
 
     /// A TileJSON address of a raster layer keeps the login its address is wrapped in: the
