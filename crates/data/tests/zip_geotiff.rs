@@ -86,8 +86,23 @@ fn an_aux_xml_in_the_zip_is_applied_as_a_sidecar_is() {
 fn an_ovr_and_a_world_file_in_the_zip_are_named_not_read() {
     let bytes = zip(&[("d/m.tif", tiff(1.0)), ("d/m.tif.ovr", vec![1, 2, 3]), ("d/m.tfw", b"1\n0\n0\n-1\n0\n0\n".to_vec())]);
     let m = read_zip_geotiff("t.zip", &bytes, "d/m.tif").unwrap();
-    let note = m.raster.lost.iter().find(|n| n.loss == Some(LossCode::DroppedFeature)).unwrap();
-    assert!(note.text.contains("d/m.tif.ovr") && note.text.contains("d/m.tfw") && note.text.contains("not read"), "{}", note.text);
+    let said = |name: &str| {
+        m.raster
+            .lost
+            .iter()
+            .filter(|n| n.loss == Some(LossCode::DroppedFeature) && n.text.contains(name))
+            .map(|n| n.text.clone())
+            .collect::<Vec<_>>()
+    };
+    // Unzipping and adding the GeoTIFF by itself reads a world file: said so, for it alone.
+    let world = said("d/m.tfw");
+    assert_eq!(world.len(), 1, "{world:?}");
+    assert!(world[0].contains("not read; unzip it and add the GeoTIFF by itself") && !world[0].contains(".ovr"), "{}", world[0]);
+    // It doesn't read an external `.tif.ovr`: not offered as a way to use it.
+    let ovr = said("d/m.tif.ovr");
+    assert_eq!(ovr.len(), 1, "{ovr:?}");
+    assert!(ovr[0].contains("aren't read for a GeoTIFF added by itself either") && !ovr[0].contains("d/m.tfw"), "{}", ovr[0]);
+    assert!(!ovr[0].contains("unzip it and add"), "{}", ovr[0]);
 }
 
 #[test]
@@ -247,4 +262,47 @@ fn the_first_sidecar_that_parses_is_used_and_a_skipped_one_is_named() {
         "{:?}",
         neither.lost
     );
+}
+
+#[test]
+fn a_sidecar_that_only_places_the_raster_is_session_only_too_and_one_that_says_nothing_is_not() {
+    let read = |pam: &str| {
+        let zipped = zip(&[("m.tif", tiff(1.0)), ("m.tif.aux.xml", pam.as_bytes().to_vec())]);
+        read_zip_geotiff("t.zip", &zipped, "m.tif").unwrap()
+    };
+    let transform = read("<PAMDataset><GeoTransform>100, 2, 0, 200, 0, -2</GeoTransform></PAMDataset>");
+    assert_eq!(transform.raster.transform.origin_x, 100.0);
+    assert!(session_only(&transform, "m.tif.aux.xml"), "{:?}", transform.raster.lost);
+    let system = read("<PAMDataset><SRS>EPSG:3857</SRS></PAMDataset>");
+    assert_eq!(system.raster.crs, Crs::WebMercator);
+    assert!(session_only(&system, "m.tif.aux.xml"), "{:?}", system.raster.lost);
+    // Nothing the reader applies: nothing to say.
+    let nothing = read("<PAMDataset></PAMDataset>");
+    assert!(nothing.raster.lost.iter().all(|n| !n.text.contains("session only")), "{:?}", nothing.raster.lost);
+}
+
+/// `zipped` with the size its central directory gives for `name` made 1,000, so that the member
+/// inflates past it and is refused as damaged.
+fn damaged(mut zipped: Vec<u8>, name: &str) -> Vec<u8> {
+    let at = (0..zipped.len().saturating_sub(46))
+        .find(|&i| zipped[i..i + 4] == [0x50, 0x4B, 0x01, 0x02] && zipped[i + 46..].starts_with(name.as_bytes()))
+        .unwrap();
+    zipped[at + 24..at + 28].copy_from_slice(&1000u32.to_le_bytes());
+    zipped
+}
+
+#[test]
+fn a_fallback_sidecar_is_not_inflated_when_the_preferred_one_parses() {
+    let good = br#"<PAMDataset><PAMRasterBand band="1"><NoDataValue>5</NoDataValue></PAMRasterBand></PAMDataset>"#;
+    // The fallback holds 8 MiB of zeros that its directory says are 1,000 bytes: refused if inflated.
+    let zipped = damaged(zip(&[("m.tif", tiff(1.0)), ("m.tif.aux.xml", good.to_vec()), ("m.aux.xml", vec![0; 8 << 20])]), "m.aux.xml");
+    let m = read_zip_geotiff("t.zip", &zipped, "m.tif").unwrap();
+    assert_eq!(m.raster.nodata, Some(5.0));
+    assert!(m.raster.lost.iter().all(|n| !n.text.contains("m.aux.xml")), "{:?}", m.raster.lost);
+    // With the preferred one invalid, the fallback is taken out, found damaged, and named: no error.
+    let zipped =
+        damaged(zip(&[("m.tif", tiff(1.0)), ("m.tif.aux.xml", b"not xml".to_vec()), ("m.aux.xml", vec![0; 8 << 20])]), "m.aux.xml");
+    let m = read_zip_geotiff("t.zip", &zipped, "m.tif").unwrap();
+    assert_eq!(m.raster.nodata, None);
+    assert!(m.raster.lost.iter().any(|n| n.text.contains("m.tif.aux.xml") && n.text.contains("m.aux.xml")), "{:?}", m.raster.lost);
 }

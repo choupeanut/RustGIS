@@ -153,7 +153,7 @@ layer; `"crs"`, `"x"`, `"y"`, `"wkt"`, `"encoding"` and `"delimiter"` given with
 `.aux.xml` are inflated (the archive itself is read whole: a zip from a web address is downloaded
 whole first, and ZIP64 archives are refused). The project keeps the GeoTIFF as it is in the zip. The `.aux.xml` in the zip
 (`x.tif.aux.xml`, else `x.aux.xml`: the first that reads is used, and a skipped one is named) applies as one beside a file does, its no-data
-value, band names and classes for this session only, and a notice says so: they aren't kept when the project is saved and opened again. A scale and
+value, band names and classes, or the coordinate system or place it gives, for this session only, and a notice says so: they aren't kept when the project is saved and opened again. A scale and
 offset apply as for a GeoTIFF by itself, and `"scaled": false` keeps the stored values. A `.ovr` or world file (`.tfw`) in the zip is named in a notice and not read; unzipping the archive and adding the GeoTIFF by itself
 reads a world file but not an external `.tif.ovr`, which isn't read either way. On the desktop, `layer.addData` of a zip's path reads the member in the background;
 `layer.addUrl`, `layer.addDownload` and uploads read it as the command runs. Add Data's file list and dropping a zip can't pick a member yet: they add the zip's layers and name its GeoTIFFs.

@@ -5093,34 +5093,51 @@ pub fn read_zip_geotiff(zip_name: &str, bytes: &[u8], want: &str) -> Result<ZipG
     // The sidecars there are, in the order GDAL reads them (`x.tif.aux.xml`, then `x.aux.xml`).
     let sidecars: Vec<String> =
         crate::raster::pam::sidecar_paths(Path::new(&member)).into_iter().filter_map(|p| beside(vec![p]).into_iter().next()).collect();
-    let mut entries = crate::zip::read_matching_within(bytes, |n| n == member || sidecars.iter().any(|s| s == n), csv_memory_budget())
-        .map_err(|e| fail(error_said(&e)))?;
-    let take =
-        |entries: &mut Vec<(String, Vec<u8>)>, name: &str| entries.iter().position(|(n, _)| n == name).map(|i| entries.swap_remove(i).1);
-    let data = take(&mut entries, &member).ok_or_else(|| fail(format!("{} couldn't be read", name_said(&member))))?;
-    let candidates = sidecars.iter().filter_map(|name| Some((name_said(name), take(&mut entries, name)?)));
-    let (pam, sidecar) = crate::raster::pam::read_archived(candidates.collect::<Vec<_>>().into_iter());
+    // The member, then the sidecars one at a time in that order, only until one parses, all within
+    // the memory a zip's members are read in: a fallback that isn't needed is never inflated, and
+    // one that can't be (damaged, over what is left) is skipped and named like an invalid one.
+    let mut left = csv_memory_budget();
+    let one = |name: &str, left: usize| {
+        let mut got = crate::zip::read_matching_within(bytes, |n| n == name, left)?;
+        got.pop().map(|(_, data)| data).ok_or_else(|| "it couldn't be read".to_string())
+    };
+    let data = one(&member, left).map_err(|e| fail(error_said(&e)))?;
+    left = left.saturating_sub(data.len());
+    let candidates = sidecars.iter().map(|name| {
+        let read = one(name, left).inspect(|d| left = left.saturating_sub(d.len())).map_err(|e| error_said(&e));
+        (name_said(name), read)
+    });
+    let (pam, sidecar) = crate::raster::pam::read_archived(candidates);
     let file_name = member.rsplit('/').next().unwrap_or(&member).to_string();
     let mut raster = crate::raster::read_tiff_with_sidecar(&file_name, &data, pam.as_ref())?;
     raster.source = Some(format!("{zip_name}/{member}"));
     // A project keeps the member as the zip holds it and reads it again without the sidecar, so
-    // what the sidecar says (no-data, band names, classes, a scale) applies to this session only.
+    // what the sidecar says (no-data, band names, classes, a scale, a system or a place) applies
+    // to this session only.
     if let (Some(pam), Some(sidecar)) = (&pam, &sidecar)
-        && !pam.bands.is_empty()
+        && (!pam.bands.is_empty() || pam.crs.is_some() || pam.transform.is_some())
     {
         raster.lost.push(crate::loss::Note::loss(
             crate::loss::LossCode::DroppedFeature,
             format!("{sidecar}: its settings apply to this session only; the project keeps the GeoTIFF as it is in the zip"),
         ));
     }
-    // Beside the member and not read: its external overviews and world file.
-    let mut unread = beside(vec![std::path::PathBuf::from(format!("{member}.ovr"))]);
-    unread.extend(beside(crate::raster::world::names(Path::new(&member))));
-    if !unread.is_empty() {
-        let (are, them) = if unread.len() == 1 { ("is", "it") } else { ("are", "them") };
+    // Beside the member and not read: its world file (read when the GeoTIFF is unzipped and added by
+    // itself) and its external overviews (not read whether unzipped or not).
+    let world = beside(crate::raster::world::names(Path::new(&member)));
+    if !world.is_empty() {
+        let (are, them) = if world.len() == 1 { ("is", "it") } else { ("are", "them") };
         raster.lost.push(crate::loss::Note::loss(
             crate::loss::LossCode::DroppedFeature,
-            format!("{} in the archive {are} not read; unzip it and add the GeoTIFF by itself to use {them}", names_said(&unread)),
+            format!("{} in the archive {are} not read; unzip it and add the GeoTIFF by itself to use {them}", names_said(&world)),
+        ));
+    }
+    let ovr = beside(vec![std::path::PathBuf::from(format!("{member}.ovr"))]);
+    if !ovr.is_empty() {
+        let (are, them) = if ovr.len() == 1 { ("is", "it") } else { ("are", "them") };
+        raster.lost.push(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedFeature,
+            format!("{} in the archive {are} not read; external .tif.ovr overviews aren't read for a GeoTIFF added by itself either, so unzipping won't use {them}", names_said(&ovr)),
         ));
     }
     Ok(ZipGeoTiff { raster, bytes: std::sync::Arc::new(data), file_name })

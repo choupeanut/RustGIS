@@ -167,8 +167,9 @@ fn a_class_raster_in_a_projected_system_reopens_as_the_file_the_zip_held() {
     let cells: Vec<f32> = (0..12).map(|i| (i % 3) as f32).collect();
     let palette = ColorHint::Palette((0..=255u8).map(|i| [i, 255 - i, 40, 255]).collect());
     let r = Raster::new("c", 4, 3, vec![cells], gt, Crs::Epsg(32633), None, palette, "UInt8").unwrap();
+    // `geotiff::write` writes no colour table; the COG writer does.
     let pam = br#"<PAMDataset><PAMRasterBand band="1"><Description>Cover</Description><NoDataValue>0</NoDataValue><CategoryNames><Category>none</Category><Category>wet</Category><Category>dry</Category></CategoryNames></PAMRasterBand></PAMDataset>"#;
-    let file = geotiff::write(&r, 0).unwrap();
+    let file = rustgis_data::raster::cogwrite::write(&r, 0).unwrap();
     let zipped = rustgis_data::zip::write(&[("d/c.tif".to_string(), file.clone()), ("d/c.tif.aux.xml".to_string(), pam.to_vec())]).unwrap();
     let mut s = world();
     let data = base64::engine::general_purpose::STANDARD.encode(zipped);
@@ -184,6 +185,7 @@ fn a_class_raster_in_a_projected_system_reopens_as_the_file_the_zip_held() {
     let reopened = t.map().layers.iter().find(|l| l.name == "c").unwrap().id;
     // The file the zip held: the same pixels, system, place, type and colours.
     let original = geotiff::read(std::io::Cursor::new(file), "c").unwrap();
+    assert!(matches!(original.color, ColorHint::Palette(_)), "{:?}", original.color);
     assert_eq!(look(&held(&t, reopened)), look(&original));
 }
 

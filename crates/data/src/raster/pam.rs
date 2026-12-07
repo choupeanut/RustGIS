@@ -549,15 +549,18 @@ fn first_parsed<K>(candidates: impl Iterator<Item = (K, String, Result<Pam, Stri
 }
 
 /// The sidecar among `candidates` taken out of an archive, in the order GDAL reads them, each its
-/// name as a notice writes it and its bytes: as [`read`] reads those beside a file (the first that
-/// parses; the others named when it isn't the first), with the name of the one used.
-pub(crate) fn read_archived(candidates: impl Iterator<Item = (String, Vec<u8>)>) -> (Option<Pam>, Option<String>) {
+/// name as a notice writes it and its bytes (or why they couldn't be taken out): as [`read`] reads
+/// those beside a file (the first that parses; the others named when it isn't the first), with
+/// the name of the one used. The iterator is read only as far as it must be.
+pub(crate) fn read_archived(candidates: impl Iterator<Item = (String, Result<Vec<u8>, String>)>) -> (Option<Pam>, Option<String>) {
     first_parsed(candidates.map(|(name, bytes)| {
-        let read = if bytes.len() as u64 > MAX_BYTES {
-            Err(format!("it is over {} MiB", MAX_BYTES >> 20))
-        } else {
-            std::str::from_utf8(&bytes).map_err(|e| format!("it isn't UTF-8 text ({e})")).and_then(parse_sidecar)
-        };
+        let read = bytes.and_then(|bytes| {
+            if bytes.len() as u64 > MAX_BYTES {
+                Err(format!("it is over {} MiB", MAX_BYTES >> 20))
+            } else {
+                std::str::from_utf8(&bytes).map_err(|e| format!("it isn't UTF-8 text ({e})")).and_then(parse_sidecar)
+            }
+        });
         (name.clone(), name, read)
     }))
 }
