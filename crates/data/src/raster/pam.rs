@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use roxmltree::ParsingOptions;
 
 /// Largest sidecar read (16 MiB): real ones hold a few histograms at most.
-const MAX_BYTES: u64 = 16 << 20;
+pub(crate) const MAX_BYTES: u64 = 16 << 20;
 /// Most bands described.
 const MAX_BANDS: usize = 65_536;
 /// Most class names read for a band: one for each value of a 16-bit band.

@@ -73,6 +73,9 @@ fn an_aux_xml_in_the_zip_is_applied_as_a_sidecar_is() {
     let m = read_zip_geotiff("t.zip", &bytes, "d/m.tif").unwrap();
     assert_eq!(m.raster.nodata, Some(7.0));
     assert_eq!(m.raster.bands[0].name, "Mean");
+    // A project keeps the file, not the sidecar: what it said is in the file kept.
+    let kept = geotiff::read(std::io::Cursor::new(m.bytes.as_slice()), "m").unwrap();
+    assert_eq!((kept.nodata, kept.bands[0].name.as_str()), (Some(7.0), "Mean"));
     // No sidecar, nothing said.
     let plain = read_zip_geotiff("t.zip", &zip(&[("d/m.tif", tiff(7.0))]), "d/m.tif").unwrap();
     assert_eq!(plain.raster.nodata, None);
@@ -115,4 +118,45 @@ fn damaged_and_hostile_archives_are_errors_not_panics() {
     lying[at + 24..at + 28].copy_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
     let e = read_zip_geotiff("t.zip", &lying, "d/m.tif").map(|_| ()).unwrap_err().to_string();
     assert!(e.contains("too large"), "{e}");
+}
+
+#[test]
+fn member_names_in_notices_are_bounded_and_clean() {
+    let long = format!("{}.tif", "n".repeat(300));
+    let control = "a\u{1b}[31mb\nc.tif";
+    let bytes = zip(&[(long.as_str(), tiff(1.0)), (control, tiff(2.0))]);
+    let e = read_zip_layers("t.zip", &bytes, &CsvOptions::default()).map(|_| ()).unwrap_err().to_string();
+    assert!(!e.chars().any(char::is_control), "{e:?}");
+    assert!(e.contains(&format!("{}…", "n".repeat(80))) && !e.contains(&"n".repeat(81)), "{e}");
+    assert!(e.contains("a[31mbc.tif"), "{e}");
+    // The name asked for is bounded too, and more than 20 members are counted.
+    let e = read_zip_geotiff("t.zip", &bytes, &format!("{}.tif", "q".repeat(300))).map(|_| ()).unwrap_err().to_string();
+    assert!(e.contains(&format!("'{}…'", "q".repeat(80))), "{e}");
+    let many: Vec<(String, Vec<u8>)> = (0..25).map(|i| (format!("m{i:02}.tif"), vec![0])).collect();
+    let many = rustgis_data::zip::write(&many).unwrap();
+    let e = read_zip_layers("t.zip", &many, &CsvOptions::default()).map(|_| ()).unwrap_err().to_string();
+    assert!(e.contains("25 GeoTIFF members not added (m00.tif") && e.contains("m19.tif, and 5 more)"), "{e}");
+}
+
+#[test]
+fn a_member_named_like_a_path_out_of_the_folder_is_never_used_as_a_path() {
+    let bytes = zip(&[("../x.tif", tiff(4.0)), ("a\\b.tif", tiff(5.0))]);
+    let m = read_zip_geotiff("t.zip", &bytes, "../x.tif").unwrap();
+    assert_eq!((m.raster.bands[0].data[0], m.file_name.as_str()), (4.0, "x.tif"));
+    assert_eq!(m.raster.source.as_deref(), Some("t.zip/../x.tif"));
+    let m = read_zip_geotiff("t.zip", &bytes, "a\\b.tif").unwrap();
+    assert_eq!(m.raster.bands[0].data[0], 5.0);
+    // Nothing was written beside the test or above it.
+    assert!(!std::path::Path::new("../x.tif").exists() && !std::path::Path::new("x.tif").exists());
+}
+
+#[test]
+fn a_member_that_inflates_past_what_its_directory_says_is_refused() {
+    // 8 MiB of zeros deflate to a few KiB; the central directory says the member holds 1,000.
+    let mut bytes = zip(&[("d/m.tif", vec![0; 8 << 20])]);
+    let at = bytes.windows(4).position(|w| w == [0x50, 0x4B, 0x01, 0x02]).unwrap();
+    assert!(bytes.len() < 1 << 20);
+    bytes[at + 24..at + 28].copy_from_slice(&1000u32.to_le_bytes());
+    let e = read_zip_geotiff("t.zip", &bytes, "d/m.tif").map(|_| ()).unwrap_err().to_string();
+    assert!(e.contains("is damaged"), "{e}");
 }

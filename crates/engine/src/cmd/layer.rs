@@ -3356,15 +3356,14 @@ pub(crate) fn add_layers(
             Err(e) => s.notify(format!("{file_name}: its ground overlays (pictures) couldn't be read, so none is added: {e}"), false),
         }
     }
+    // A GeoTIFF member of a zip: a raster layer, not one of its vector layers.
+    if let Some(want) = zip_member_layer(p, file_name) {
+        let member = rustgis_data::io::read_zip_geotiff(file_name, bytes, want).map_err(|e| e.to_string())?;
+        return super::raster::add_zip_member(s, p, file_name, member, zoom);
+    }
     // A DXF drawing: its coordinate system (it never says) and one of its own layers.
     let dxf = rustgis_data::dxf::is_dxf_name(file_name);
     let reads = match crs.filter(|_| landxml) {
-        // A GeoTIFF member of a zip: a raster layer, not one of its vector layers.
-        _ if zip_member_layer(p, file_name).is_some() => {
-            let want = zip_member_layer(p, file_name).unwrap_or_default();
-            let member = rustgis_data::io::read_zip_geotiff(file_name, bytes, want).map_err(|e| e.to_string())?;
-            return super::raster::add_zip_member(s, p, file_name, member, zoom);
-        }
         _ if lower.ends_with(".zip") => {
             let crs = crs.map(|text| super::parse_crs(s, text)).transpose()?;
             rustgis_data::io::read_zip_layers_with_encoding(file_name, bytes, &zip_options(p, crs)?, encoding).map_err(|e| e.to_string())?

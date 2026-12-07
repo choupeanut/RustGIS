@@ -37,16 +37,87 @@ fn a_geotiff_member_picked_with_layer_is_a_raster_layer() {
     assert_eq!(s.map().layers.len(), before - 1);
 }
 
+/// Removed however the test ends, and its own each run.
+struct Dir(std::path::PathBuf);
+
+impl Dir {
+    fn new(what: &str) -> Dir {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("rustgis-zip-geotiff-{what}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Dir(dir)
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn a_geotiff_member_of_a_zip_on_disk_is_read_by_add_data() {
-    let dir = std::env::temp_dir().join(format!("rustgis-zip-geotiff-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("t.zip");
+    let dir = Dir::new("disk");
+    let path = dir.0.join("t.zip");
     std::fs::write(&path, zip()).unwrap();
     let mut s = world();
     let added = s.run("layer.addData", &json!({"path": path.display().to_string(), "layer": "d/a.tif"})).unwrap();
     assert_eq!(first_value(&s, added["layer"].as_u64().unwrap() as u32), 1.0);
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A zip with one GeoTIFF whose cells are 7 (and one 3), and the sidecar naming 7 no-data and the band.
+fn zip_with_sidecar() -> Vec<u8> {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 45.04, pixel_width: 0.01, pixel_height: -0.01 };
+    let mut cells = vec![7.0f32; 20];
+    cells[0] = 3.0;
+    let r = Raster::new("m", 5, 4, vec![cells], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    let pam =
+        br#"<PAMDataset><PAMRasterBand band="1"><Description>Mean</Description><NoDataValue>7</NoDataValue></PAMRasterBand></PAMDataset>"#;
+    rustgis_data::zip::write(&[("d/m.tif".to_string(), geotiff::write(&r, 0).unwrap()), ("d/m.tif.aux.xml".to_string(), pam.to_vec())])
+        .unwrap()
+}
+
+#[test]
+fn a_sidecar_in_the_zip_still_applies_after_the_project_is_saved_and_opened() {
+    let dir = Dir::new("saved");
+    let data = base64::engine::general_purpose::STANDARD.encode(zip_with_sidecar());
+    let mut s = world();
+    let added = s.run("layer.addDataBytes", &json!({"fileName": "t.zip", "data": data, "layer": "d/m.tif"})).unwrap();
+    let id = added["layer"].as_u64().unwrap() as u32;
+    let look = |s: &Session, id: u32| {
+        let r = s.map().layer(id).unwrap().raster.as_ref().unwrap().data.as_ref().unwrap().clone();
+        (r.nodata, r.bands[0].name.clone(), r.bands[0].data.iter().filter(|v| r.is_valid(**v)).count())
+    };
+    assert_eq!(look(&s, id), (Some(7.0), "Mean".to_string(), 1));
+    let path = dir.0.join("p.rgis");
+    s.run("project.saveAs", &json!({"path": path.display().to_string()})).unwrap();
+    let mut t = Session::new(Project::default());
+    t.run("project.open", &json!({"path": path.display().to_string()})).unwrap();
+    let reopened = t.map().layers.iter().find(|l| l.name == "m").unwrap().id;
+    assert_eq!(look(&t, reopened), (Some(7.0), "Mean".to_string(), 1));
+}
+
+#[test]
+fn what_is_given_for_tables_is_said_to_be_left_out_of_a_geotiff_member() {
+    let data = base64::engine::general_purpose::STANDARD.encode(zip());
+    let said = |extra: Value| {
+        let mut s = world();
+        let mark = s.notice_mark();
+        let mut p = json!({"fileName": "t.zip", "data": data, "layer": "d/a.tif"});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        s.run("layer.addDataBytes", &p).unwrap();
+        s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("given with a GeoTIFF member")).collect::<Vec<_>>()
+    };
+    let one = said(json!({"crs": "EPSG:4326"}));
+    assert_eq!(one.len(), 1, "{one:?}");
+    assert!(one[0].contains(r#""crs" given with a GeoTIFF member isn't applied to it"#), "{one:?}");
+    let two = said(json!({"x": "lon", "y": "lat", "crs": " "}));
+    assert!(two[0].contains(r#""x", "y" given with a GeoTIFF member aren't applied"#), "{two:?}");
+    // Nothing given (or blank), nothing said.
+    assert!(said(json!({"crs": "", "delimiter": null})).is_empty());
 }
 
 #[test]

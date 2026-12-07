@@ -1528,6 +1528,23 @@ pub(crate) fn add_zip_member(
     if as_scan(p)? {
         s.notify(format!("{zip_name}: \"as\": \"scan\" isn't applied to a GeoTIFF in a zip; unzip it and add it by itself"), false);
     }
+    // What is given for a zip's tables and Shapefiles means nothing to a GeoTIFF, which says its own
+    // coordinate system and is placed by it.
+    let ignored: Vec<String> = ["crs", "x", "y", "wkt", "encoding", "delimiter"]
+        .into_iter()
+        .filter(|k| p.get(k).is_some_and(|v| v.as_str().is_none_or(|t| !t.trim().is_empty()) && !v.is_null()))
+        .map(|k| format!("\"{k}\""))
+        .collect();
+    if !ignored.is_empty() {
+        let isnt = if ignored.len() == 1 { "isn't" } else { "aren't" };
+        s.notify(
+            format!(
+                "{zip_name}: {} given with a GeoTIFF member {isnt} applied to it: a GeoTIFF is read with its own coordinates and values",
+                ignored.join(", ")
+            ),
+            false,
+        );
+    }
     let title = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| member.raster.name.clone());
     add_raster_after(s, &title, RasterLayer::from_shared(member.raster, member.file_name, member.bytes), zoom)
 }

@@ -145,6 +145,19 @@ unresponsive. The original JPEG 2000 byte buffer is released once it has been st
 before GDAL runs or the GeoTIFF is read back. The converted GeoTIFF and decoded raster still
 occupy memory together; the 512 MiB file limit is not a limit on total process memory.
 
+A GeoTIFF inside a zip (research data often comes so) is not one of the zip's layers: without
+`"layer"`, `layer.addData`, `layer.addUrl` and the other adding commands name the GeoTIFF members
+(`.tif`, `.tiff`) in a notice, and in the error when the zip holds nothing else readable. `"layer"` ending in `.tif` or `.tiff`
+(the member's path, or its file name when only one member has it) adds that member as a raster
+layer; `"crs"`, `"x"`, `"y"`, `"wkt"`, `"encoding"` and `"delimiter"` given with it are not applied, and a notice says so. Only that member and its
+`.aux.xml` are inflated (the archive itself is read whole: a zip from a web address is downloaded
+whole first, and ZIP64 archives are refused). The `.aux.xml` in the zip applies as one beside a file does, and its no-data
+value, band names and classes are written into the GeoTIFF the project keeps, so they are there when the project is opened again
+(a raster that can't be written again keeps the member as it is, and a notice says its
+sidecar's settings apply to this session only). A `.ovr` or world file (`.tfw`) in the zip is named in a notice and not read: unzip the archive
+and add the GeoTIFF by itself to use them. On the desktop, `layer.addData` of a zip's path reads the member in the background;
+`layer.addUrl`, `layer.addDownload` and uploads read it as the command runs. Add Data's file list and dropping a zip can't pick a member yet: they add the zip's layers and name its GeoTIFFs.
+
 A tiled GeoTIFF (a cloud-optimised one) is read in place rather than downloaded: its header
 first, then, by HTTP range requests, only the parts the map needs. It is a raster layer like a
 GeoTIFF file, saved by its address: the Symbology pane, the raster commands (`raster.symbology`,

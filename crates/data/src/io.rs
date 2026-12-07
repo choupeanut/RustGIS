@@ -4999,16 +4999,33 @@ pub fn is_zip_geotiff_layer(layer: &str) -> bool {
 /// At most this many member names are written in a notice; the rest are counted.
 const NAMED_MEMBERS: usize = 20;
 
-/// `names` (at most [`NAMED_MEMBERS`]) with the count of the rest.
+/// Longest member name written in a notice, in characters.
+const NAME_CHARS: usize = 80;
+
+/// A member name of the archive (which is untrusted) as a notice writes it: control characters
+/// taken out and at most [`NAME_CHARS`] characters, an ellipsis ending a longer one.
+fn name_said(name: &str) -> String {
+    let clean: String = name.chars().filter(|c| !c.is_control()).collect();
+    if clean.chars().count() > NAME_CHARS { format!("{}…", clean.chars().take(NAME_CHARS).collect::<String>()) } else { clean }
+}
+
+/// An error from reading the archive's members, which names them, without control characters and
+/// at most a few hundred characters.
+fn error_said(text: &str) -> String {
+    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+    if clean.chars().count() > 4 * NAME_CHARS { format!("{}…", clean.chars().take(4 * NAME_CHARS).collect::<String>()) } else { clean }
+}
+
+/// `names` (at most [`NAMED_MEMBERS`], each as [`name_said`] writes it) with the count of the rest.
 fn names_said(names: &[String]) -> String {
-    let shown: Vec<&str> = names.iter().take(NAMED_MEMBERS).map(String::as_str).collect();
+    let shown: Vec<String> = names.iter().take(NAMED_MEMBERS).map(|n| name_said(n)).collect();
     let more = names.len().saturating_sub(NAMED_MEMBERS);
     if more > 0 { format!("{}, and {more} more", shown.join(", ")) } else { shown.join(", ") }
 }
 
 /// What a zip says of the GeoTIFF members it holds that its layers leave out.
 fn geotiffs_said(names: &[String]) -> String {
-    let (count, first) = (names.len(), names.first().map_or("", String::as_str));
+    let (count, first) = (names.len(), names.first().map_or_else(String::new, |n| name_said(n)));
     let what = if count == 1 { "member" } else { "members" };
     format!("{count} GeoTIFF {what} not added ({}): name one with \"layer\", such as {first}", names_said(names))
 }
@@ -5029,7 +5046,8 @@ fn zip_file_names(bytes: &[u8]) -> std::result::Result<Vec<String>, String> {
     Ok(names)
 }
 
-/// A GeoTIFF read from a zip: the raster, and the member's bytes (what a project keeps of it).
+/// A GeoTIFF read from a zip: the raster, and the file a project keeps of it (the member's bytes,
+/// or when its `.aux.xml` changed what the raster says, the raster written again with that).
 pub struct ZipGeoTiff {
     pub raster: crate::raster::Raster,
     pub bytes: std::sync::Arc<Vec<u8>>,
@@ -5044,7 +5062,7 @@ pub struct ZipGeoTiff {
 /// said. Inflating one member can't be interrupted.
 pub fn read_zip_geotiff(zip_name: &str, bytes: &[u8], want: &str) -> Result<ZipGeoTiff> {
     let fail = |why: String| DataError::Format(format!("{zip_name}: {why}"));
-    let files = zip_file_names(bytes).map_err(fail)?;
+    let files = zip_file_names(bytes).map_err(|e| fail(error_said(&e)))?;
     let geotiffs: Vec<String> = files.iter().filter(|n| is_zip_geotiff(n)).cloned().collect();
     let want = want.trim();
     let leaf = |n: &str| n.rsplit('/').next().unwrap_or(n).to_ascii_lowercase();
@@ -5056,11 +5074,16 @@ pub fn read_zip_geotiff(zip_name: &str, bytes: &[u8], want: &str) -> Result<ZipG
         [one] => (*one).clone(),
         [] => {
             let held = if geotiffs.is_empty() { "none".to_string() } else { names_said(&geotiffs) };
-            return Err(fail(format!("no GeoTIFF member '{want}' (GeoTIFF members: {held})")));
+            return Err(fail(format!("no GeoTIFF member '{}' (GeoTIFF members: {held})", name_said(want))));
         }
         many => {
             let paths: Vec<String> = many.iter().map(|n| (*n).clone()).collect();
-            return Err(fail(format!("'{want}' is in {} places in the archive; give its path: {}", paths.len(), names_said(&paths))));
+            return Err(fail(format!(
+                "'{}' is in {} places in the archive; give its path: {}",
+                name_said(want),
+                paths.len(),
+                names_said(&paths)
+            )));
         }
     };
     let beside = |paths: Vec<std::path::PathBuf>| -> Vec<String> {
@@ -5070,28 +5093,44 @@ pub fn read_zip_geotiff(zip_name: &str, bytes: &[u8], want: &str) -> Result<ZipG
     let sidecars = beside(crate::raster::pam::sidecar_paths(Path::new(&member)));
     // `x.tif.aux.xml` before `x.aux.xml`, the one GDAL reads first: the longer name.
     let sidecar = sidecars.iter().max_by_key(|n| n.len()).cloned();
-    let mut entries =
-        crate::zip::read_matching_within(bytes, |n| n == member || sidecar.as_deref() == Some(n), csv_memory_budget()).map_err(fail)?;
+    let mut entries = crate::zip::read_matching_within(bytes, |n| n == member || sidecar.as_deref() == Some(n), csv_memory_budget())
+        .map_err(|e| fail(error_said(&e)))?;
     let take =
         |entries: &mut Vec<(String, Vec<u8>)>, name: &str| entries.iter().position(|(n, _)| n == name).map(|i| entries.swap_remove(i).1);
     let pam = sidecar.as_deref().and_then(|name| {
         let text = take(&mut entries, name)?;
+        let (shown, max) = (name_said(name), crate::raster::pam::MAX_BYTES as usize);
         // The size a sidecar beside a file is read within.
         Some(match std::str::from_utf8(&text) {
             Err(_) => crate::raster::pam::Pam::losing(format!(
-                "{name}: it isn't UTF-8 text: its statistics, no-data, band names and wavelengths are left out"
+                "{shown}: it isn't UTF-8 text: its statistics, no-data, band names and wavelengths are left out"
             )),
-            Ok(_) if text.len() > PAM_BYTES => crate::raster::pam::Pam::losing(format!(
-                "{name}: it is over {} MiB: its statistics, no-data, band names and wavelengths are left out",
-                PAM_BYTES >> 20
+            Ok(_) if text.len() > max => crate::raster::pam::Pam::losing(format!(
+                "{shown}: it is over {} MiB: its statistics, no-data, band names and wavelengths are left out",
+                max >> 20
             )),
             Ok(t) => crate::raster::pam::parse(t)?,
         })
     });
-    let data = take(&mut entries, &member).ok_or_else(|| fail(format!("{member} couldn't be read")))?;
+    let mut data = take(&mut entries, &member).ok_or_else(|| fail(format!("{} couldn't be read", name_said(&member))))?;
     let file_name = member.rsplit('/').next().unwrap_or(&member).to_string();
     let mut raster = crate::raster::read_tiff_with_sidecar(&file_name, &data, pam.as_ref())?;
     raster.source = Some(format!("{zip_name}/{member}"));
+    // A project keeps only the file, and reads it again without the sidecar: what the sidecar said
+    // (no-data, band names, classes) goes into the file kept, which says it as its own tags. Where
+    // the raster can't be written (not north-up), the member is kept as it is and that is said.
+    if pam.as_ref().is_some_and(|p| !p.bands.is_empty()) {
+        match crate::raster::geotiff::write_all(&raster) {
+            Ok(written) => data = written,
+            Err(e) => raster.lost.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedFeature,
+                format!(
+                    "{}: its settings aren't kept when the project is saved ({e}); they apply to this session only",
+                    name_said(sidecar.as_deref().unwrap_or_default())
+                ),
+            )),
+        }
+    }
     // Beside the member and not read: its external overviews and world file.
     let mut unread = beside(vec![std::path::PathBuf::from(format!("{member}.ovr"))]);
     unread.extend(beside(crate::raster::world::names(Path::new(&member))));
@@ -5099,14 +5138,11 @@ pub fn read_zip_geotiff(zip_name: &str, bytes: &[u8], want: &str) -> Result<ZipG
         let (are, them) = if unread.len() == 1 { ("is", "it") } else { ("are", "them") };
         raster.lost.push(crate::loss::Note::loss(
             crate::loss::LossCode::DroppedFeature,
-            format!("{} in the archive {are} not read; unzip it and add the GeoTIFF by itself to use {them}", unread.join(", ")),
+            format!("{} in the archive {are} not read; unzip it and add the GeoTIFF by itself to use {them}", names_said(&unread)),
         ));
     }
     Ok(ZipGeoTiff { raster, bytes: std::sync::Arc::new(data), file_name })
 }
-
-/// The most a `.aux.xml` sidecar is read from, as beside a file.
-const PAM_BYTES: usize = 16 << 20;
 
 /// Most layers and standalone tables read together from one zip archive.
 pub const MAX_ZIP_LAYERS: usize = 32;
