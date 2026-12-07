@@ -5104,7 +5104,9 @@ pub fn read_zip_geotiff(zip_name: &str, bytes: &[u8], want: &str) -> Result<ZipG
     let data = one(&member, left).map_err(|e| fail(error_said(&e)))?;
     left = left.saturating_sub(data.len());
     let candidates = sidecars.iter().map(|name| {
-        let read = one(name, left).inspect(|d| left = left.saturating_sub(d.len())).map_err(|e| error_said(&e));
+        let read = one(name, left.min(usize::try_from(crate::raster::pam::MAX_BYTES).unwrap_or(usize::MAX)))
+            .inspect(|d| left = left.saturating_sub(d.len()))
+            .map_err(|e| error_said(&e));
         (name_said(name), read)
     });
     let (pam, sidecar) = crate::raster::pam::read_archived(candidates);
