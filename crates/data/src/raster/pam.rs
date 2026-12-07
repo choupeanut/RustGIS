@@ -502,17 +502,28 @@ pub fn read(path: &Path) -> Option<Pam> {
 
 /// Also records which sidecar successfully parsed, if any.
 fn read_with_path(path: &Path) -> (Option<Pam>, Option<PathBuf>) {
-    let mut whys: Vec<(String, String)> = Vec::new();
-    for candidate in Candidate::ORDER {
+    first_parsed(Candidate::ORDER.into_iter().filter_map(|candidate| {
         let p = candidate.path(path);
         let read = match std::fs::metadata(&p) {
             // No sidecar by that name (or none can be, the name being too long).
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidFilename) => continue,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidFilename) => return None,
             Err(e) => Err(format!("it can't be read ({e})")),
-            Ok(meta) if !meta.is_file() => continue,
+            Ok(meta) if !meta.is_file() => return None,
             Ok(meta) => read_candidate(&p, meta.len()),
         };
         let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        Some((p, name, read))
+    }))
+}
+
+/// The first of `candidates`, in order, that parsed (each with what names it, its name as a notice
+/// writes it, and what reading it gave): with the one that did. When one before it didn't, the
+/// first is named as left out; when none did, it names nothing and says why for each
+/// ([`Pam::losing`]). `None` when there are no candidates. Lazy: those after the one that parsed
+/// aren't asked for.
+fn first_parsed<K>(candidates: impl Iterator<Item = (K, String, Result<Pam, String>)>) -> (Option<Pam>, Option<K>) {
+    let mut whys: Vec<(String, String)> = Vec::new();
+    for (key, name, read) in candidates {
         match read {
             Ok(mut pam) => {
                 if let Some((skipped, e)) = whys.first() {
@@ -524,7 +535,7 @@ fn read_with_path(path: &Path) -> (Option<Pam>, Option<PathBuf>) {
                         ),
                     );
                 }
-                return (Some(pam), Some(p));
+                return (Some(pam), Some(key));
             }
             Err(e) => whys.push((name, e)),
         }
@@ -535,6 +546,20 @@ fn read_with_path(path: &Path) -> (Option<Pam>, Option<PathBuf>) {
         all => all.iter().map(|(name, e)| format!("{name}: {e}")).collect::<Vec<_>>().join("; "),
     };
     (Some(Pam::losing(format!("{reason}: its statistics, no-data, band names and wavelengths are left out"))), None)
+}
+
+/// The sidecar among `candidates` taken out of an archive, in the order GDAL reads them, each its
+/// name as a notice writes it and its bytes: as [`read`] reads those beside a file (the first that
+/// parses; the others named when it isn't the first), with the name of the one used.
+pub(crate) fn read_archived(candidates: impl Iterator<Item = (String, Vec<u8>)>) -> (Option<Pam>, Option<String>) {
+    first_parsed(candidates.map(|(name, bytes)| {
+        let read = if bytes.len() as u64 > MAX_BYTES {
+            Err(format!("it is over {} MiB", MAX_BYTES >> 20))
+        } else {
+            std::str::from_utf8(&bytes).map_err(|e| format!("it isn't UTF-8 text ({e})")).and_then(parse_sidecar)
+        };
+        (name.clone(), name, read)
+    }))
 }
 
 fn read_candidate(path: &Path, size: u64) -> Result<Pam, String> {

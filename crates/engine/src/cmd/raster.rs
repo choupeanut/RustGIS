@@ -1564,7 +1564,10 @@ pub(crate) fn add_zip_member(
     // coordinate system and is placed by it.
     let ignored: Vec<String> = ["crs", "x", "y", "wkt", "encoding", "delimiter"]
         .into_iter()
-        .filter(|k| p.get(k).is_some_and(|v| v.as_str().is_none_or(|t| !t.trim().is_empty()) && !v.is_null()))
+        // A tab is the one separator that is all white space: given.
+        .filter(|k| {
+            p.get(k).is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|t| !t.trim().is_empty() || (*k == "delimiter" && t == "\t")))
+        })
         .map(|k| format!("\"{k}\""))
         .collect();
     if !ignored.is_empty() {
@@ -1578,7 +1581,11 @@ pub(crate) fn add_zip_member(
         );
     }
     let title = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| member.raster.name.clone());
-    add_raster_after(s, &title, RasterLayer::from_shared(member.raster, member.file_name, member.bytes), zoom)
+    // Scales and offsets apply as for a GeoTIFF by itself, unless `"scaled": false`.
+    let scaled = super::layer::scaled(p);
+    let mut raster = member.raster;
+    rustgis_map::raster::physical_units(&mut raster, scaled);
+    add_raster_after(s, &title, RasterLayer::from_shared(raster, member.file_name, member.bytes).with_scaled(scaled), zoom)
 }
 
 /// Like [`add_named_bytes`], also accepts a PDF page drawn off the frame, a WCS coverage's
@@ -1603,7 +1610,8 @@ pub(crate) fn add_named_bytes_read(
     let scan = wants_scan(p, &name)?;
     // `"scaled"` is for a raster's bands: said ignored for anything else.
     let photo = !scan && rustgis_data::photo::is_photo_name(&name);
-    if photo || !(raster::is_jpeg2000_name(&name) || raster::is_raster_name(&name)) {
+    let member = super::layer::zip_member_layer(p, &name).is_some();
+    if photo || !(raster::is_jpeg2000_name(&name) || raster::is_raster_name(&name) || member) {
         super::layer::scaled_ignored(s, p, super::layer::SCALED_NO_BANDS);
     }
     if photo {

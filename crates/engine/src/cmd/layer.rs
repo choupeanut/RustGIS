@@ -2395,7 +2395,7 @@ fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
     let (gdal, zarr) = (false, false);
     if zarr {
         scaled_ignored(s, p, "scaled was ignored because a Zarr store's scale and offset are always applied");
-    } else if photo || !(rustgis_data::raster::is_raster_name(path) || gdal) {
+    } else if photo || !(rustgis_data::raster::is_raster_name(path) || gdal || zip_member_layer(p, path).is_some()) {
         scaled_ignored(s, p, SCALED_NO_BANDS);
     }
     if photo {
@@ -2771,7 +2771,7 @@ fn read_zip_member_file(path: &str, layer: &str) -> ZipMemberRead {
 
 /// The GeoTIFF member of a zip that `"layer"` names, when it names one: `Some` for a name ending
 /// in `.tif` or `.tiff`.
-fn zip_member_layer<'a>(p: &'a Value, path: &str) -> Option<&'a str> {
+pub(crate) fn zip_member_layer<'a>(p: &'a Value, path: &str) -> Option<&'a str> {
     ps(p, "layer").filter(|l| path.to_ascii_lowercase().ends_with(".zip") && rustgis_data::io::is_zip_geotiff_layer(l))
 }
 

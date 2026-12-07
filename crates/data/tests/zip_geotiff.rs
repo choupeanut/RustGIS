@@ -73,9 +73,9 @@ fn an_aux_xml_in_the_zip_is_applied_as_a_sidecar_is() {
     let m = read_zip_geotiff("t.zip", &bytes, "d/m.tif").unwrap();
     assert_eq!(m.raster.nodata, Some(7.0));
     assert_eq!(m.raster.bands[0].name, "Mean");
-    // A project keeps the file, not the sidecar: what it said is in the file kept.
-    let kept = geotiff::read(std::io::Cursor::new(m.bytes.as_slice()), "m").unwrap();
-    assert_eq!((kept.nodata, kept.bands[0].name.as_str()), (Some(7.0), "Mean"));
+    // A project keeps the file as the zip held it, and the sidecar's settings are for this session.
+    assert_eq!(m.bytes.as_slice(), tiff(7.0).as_slice());
+    assert!(session_only(&m, "d/m.tif.aux.xml"), "{:?}", m.raster.lost);
     // No sidecar, nothing said.
     let plain = read_zip_geotiff("t.zip", &zip(&[("d/m.tif", tiff(7.0))]), "d/m.tif").unwrap();
     assert_eq!(plain.raster.nodata, None);
@@ -183,45 +183,68 @@ where
     out.into_inner()
 }
 
-/// What a project keeps of a member (the file) read again: the pieces it must give as the layer added.
-fn kept(m: &rustgis_data::io::ZipGeoTiff) -> Raster {
-    geotiff::read(std::io::Cursor::new(m.bytes.as_slice()), "m").unwrap()
-}
-
 const WGS84: [u16; 12] = [1, 1, 0, 2, 1024, 0, 1, 2, 2048, 0, 1, 4326];
 
-fn session_only(m: &rustgis_data::io::ZipGeoTiff) -> bool {
-    m.raster.lost.iter().any(|n| n.text.contains("settings apply to this session only"))
+fn session_only(m: &rustgis_data::io::ZipGeoTiff, sidecar: &str) -> bool {
+    let said = format!("{sidecar}: its settings apply to this session only; the project keeps the GeoTIFF as it is in the zip");
+    m.raster.lost.iter().any(|n| n.text.contains(&said))
 }
 
 #[test]
-fn a_member_that_would_change_type_when_written_again_is_kept_as_it_is() {
-    use tiff::encoder::colortype::GrayI16;
-    // Read as Int16; written again it would be Float32.
-    let zipped = zip(&[("m.tif", placed::<GrayI16>(&[1, 2, 3, 4], &WGS84)), ("m.tif.aux.xml", NODATA.to_vec())]);
-    let m = read_zip_geotiff("t.zip", &zipped, "m.tif").unwrap();
-    assert_eq!((m.raster.data_type.as_str(), m.raster.nodata), ("Int16", Some(-1.0)));
-    assert_eq!(kept(&m).data_type, "Int16");
-    assert!(session_only(&m), "{:?}", m.raster.lost);
-}
-
-#[test]
-fn a_member_whose_system_is_assumed_stays_assumed_in_the_file_kept() {
-    use tiff::encoder::colortype::Gray32Float;
-    // The file names no system: WGS 84 is assumed, and said; written again it would declare it.
+fn the_project_keeps_a_member_as_the_zip_held_it_whatever_its_type_or_system() {
+    use tiff::encoder::colortype::{Gray32Float, GrayI16};
     let unnamed = [1u16, 1, 0, 1, 1025, 0, 1, 1];
-    let zipped = zip(&[("m.tif", placed::<Gray32Float>(&[1.0, 2.0, 3.0, 4.0], &unnamed)), ("m.tif.aux.xml", NODATA.to_vec())]);
-    let m = read_zip_geotiff("t.zip", &zipped, "m.tif").unwrap();
-    assert!(m.raster.crs_assumed);
-    assert!(kept(&m).crs_assumed);
-    assert!(session_only(&m), "{:?}", m.raster.lost);
+    let files = [
+        placed::<GrayI16>(&[1, 2, 3, 4], &WGS84),
+        placed::<Gray32Float>(&[1.0, 2.0, 3.0, 4.0], &unnamed),
+        placed::<Gray32Float>(&[1.0, 2.0, 3.0, 4.0], &WGS84),
+    ];
+    for file in files {
+        let zipped = zip(&[("m.tif", file.clone()), ("m.tif.aux.xml", NODATA.to_vec())]);
+        let m = read_zip_geotiff("t.zip", &zipped, "m.tif").unwrap();
+        assert_eq!(m.raster.nodata, Some(-1.0));
+        assert_eq!(m.bytes.as_slice(), file.as_slice());
+        assert!(session_only(&m, "m.tif.aux.xml"), "{:?}", m.raster.lost);
+    }
+    // Without a sidecar there is nothing to say.
+    let m = read_zip_geotiff("t.zip", &zip(&[("m.tif", tiff(1.0))]), "m.tif").unwrap();
+    assert!(m.raster.lost.iter().all(|n| !n.text.contains("session only")), "{:?}", m.raster.lost);
 }
 
 #[test]
-fn a_float_member_that_names_its_system_is_written_again_with_the_sidecar_and_says_nothing() {
-    use tiff::encoder::colortype::Gray32Float;
-    let zipped = zip(&[("m.tif", placed::<Gray32Float>(&[1.0, 2.0, 3.0, 4.0], &WGS84)), ("m.tif.aux.xml", NODATA.to_vec())]);
-    let m = read_zip_geotiff("t.zip", &zipped, "m.tif").unwrap();
-    assert_eq!((kept(&m).nodata, kept(&m).crs_assumed), (Some(-1.0), false));
-    assert!(!session_only(&m), "{:?}", m.raster.lost);
+fn the_first_sidecar_that_parses_is_used_and_a_skipped_one_is_named() {
+    let (long, short) = ("m.tif.aux.xml", "m.aux.xml");
+    let xml = |nodata: &str| {
+        format!(r#"<PAMDataset><PAMRasterBand band="1"><NoDataValue>{nodata}</NoDataValue></PAMRasterBand></PAMDataset>"#).into_bytes()
+    };
+    let read = |entries: &[(&str, Vec<u8>)]| {
+        let mut all = vec![("m.tif", tiff(1.0))];
+        all.extend(entries.iter().map(|(n, b)| (*n, b.clone())));
+        read_zip_geotiff("t.zip", &zip(&all), "m.tif").unwrap().raster
+    };
+    // Both fine: x.tif.aux.xml first, as GDAL reads it.
+    let both = read(&[(long, xml("5")), (short, xml("6"))]);
+    assert_eq!(both.nodata, Some(5.0));
+    // The first isn't XML: the second is read, and the first is named.
+    let second = read(&[(long, b"not xml".to_vec()), (short, xml("6"))]);
+    assert_eq!(second.nodata, Some(6.0));
+    assert!(
+        second
+            .lost
+            .iter()
+            .any(|n| n.text.contains("m.tif.aux.xml: it doesn't read as XML") && n.text.contains("left out, m.aux.xml read instead")),
+        "{:?}",
+        second.lost
+    );
+    // Neither parses: nothing is applied, and both are named.
+    let neither = read(&[(long, b"not xml".to_vec()), (short, vec![0xff, 0xfe])]);
+    assert_eq!(neither.nodata, None);
+    assert!(
+        neither
+            .lost
+            .iter()
+            .any(|n| n.text.contains("m.tif.aux.xml: it doesn't read as XML") && n.text.contains("m.aux.xml: it isn't UTF-8 text")),
+        "{:?}",
+        neither.lost
+    );
 }

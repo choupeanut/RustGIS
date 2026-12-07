@@ -5046,8 +5046,8 @@ fn zip_file_names(bytes: &[u8]) -> std::result::Result<Vec<String>, String> {
     Ok(names)
 }
 
-/// A GeoTIFF read from a zip: the raster, and the file a project keeps of it (the member's bytes,
-/// or when its `.aux.xml` changed what the raster says, the raster written again with that).
+/// A GeoTIFF read from a zip: the raster, and the member's bytes, which a project keeps as they
+/// are.
 pub struct ZipGeoTiff {
     pub raster: crate::raster::Raster,
     pub bytes: std::sync::Arc<Vec<u8>>,
@@ -5058,8 +5058,8 @@ pub struct ZipGeoTiff {
 /// The GeoTIFF member of a zip that `want` names, read as a raster: by its path, or by its file
 /// name when only one member has it (not told apart by case). Only that member and its
 /// `.aux.xml` sidecar are inflated, within the memory a zip's members are read in; the sidecar
-/// is applied as one beside a file is, and a `.ovr` or world file in the zip, which isn't read, is
-/// said. Inflating one member can't be interrupted.
+/// is applied as one beside a file is (this session only: said), and a `.ovr` or world file in
+/// the zip, which isn't read, is said. Inflating one member can't be interrupted.
 pub fn read_zip_geotiff(zip_name: &str, bytes: &[u8], want: &str) -> Result<ZipGeoTiff> {
     let fail = |why: String| DataError::Format(format!("{zip_name}: {why}"));
     let files = zip_file_names(bytes).map_err(|e| fail(error_said(&e)))?;
@@ -5090,62 +5090,28 @@ pub fn read_zip_geotiff(zip_name: &str, bytes: &[u8], want: &str) -> Result<ZipG
         let wanted: Vec<String> = paths.iter().map(|p| p.to_string_lossy().replace('\\', "/").to_ascii_lowercase()).collect();
         files.iter().filter(|n| wanted.contains(&n.to_ascii_lowercase())).cloned().collect()
     };
-    let sidecars = beside(crate::raster::pam::sidecar_paths(Path::new(&member)));
-    // `x.tif.aux.xml` before `x.aux.xml`, the one GDAL reads first: the longer name.
-    let sidecar = sidecars.iter().max_by_key(|n| n.len()).cloned();
-    let mut entries = crate::zip::read_matching_within(bytes, |n| n == member || sidecar.as_deref() == Some(n), csv_memory_budget())
+    // The sidecars there are, in the order GDAL reads them (`x.tif.aux.xml`, then `x.aux.xml`).
+    let sidecars: Vec<String> =
+        crate::raster::pam::sidecar_paths(Path::new(&member)).into_iter().filter_map(|p| beside(vec![p]).into_iter().next()).collect();
+    let mut entries = crate::zip::read_matching_within(bytes, |n| n == member || sidecars.iter().any(|s| s == n), csv_memory_budget())
         .map_err(|e| fail(error_said(&e)))?;
     let take =
         |entries: &mut Vec<(String, Vec<u8>)>, name: &str| entries.iter().position(|(n, _)| n == name).map(|i| entries.swap_remove(i).1);
-    let pam = sidecar.as_deref().and_then(|name| {
-        let text = take(&mut entries, name)?;
-        let (shown, max) = (name_said(name), crate::raster::pam::MAX_BYTES as usize);
-        // The size a sidecar beside a file is read within.
-        Some(match std::str::from_utf8(&text) {
-            Err(_) => crate::raster::pam::Pam::losing(format!(
-                "{shown}: it isn't UTF-8 text: its statistics, no-data, band names and wavelengths are left out"
-            )),
-            Ok(_) if text.len() > max => crate::raster::pam::Pam::losing(format!(
-                "{shown}: it is over {} MiB: its statistics, no-data, band names and wavelengths are left out",
-                max >> 20
-            )),
-            Ok(t) => crate::raster::pam::parse(t)?,
-        })
-    });
-    let mut data = take(&mut entries, &member).ok_or_else(|| fail(format!("{} couldn't be read", name_said(&member))))?;
+    let data = take(&mut entries, &member).ok_or_else(|| fail(format!("{} couldn't be read", name_said(&member))))?;
+    let candidates = sidecars.iter().filter_map(|name| Some((name_said(name), take(&mut entries, name)?)));
+    let (pam, sidecar) = crate::raster::pam::read_archived(candidates.collect::<Vec<_>>().into_iter());
     let file_name = member.rsplit('/').next().unwrap_or(&member).to_string();
     let mut raster = crate::raster::read_tiff_with_sidecar(&file_name, &data, pam.as_ref())?;
     raster.source = Some(format!("{zip_name}/{member}"));
-    // A project keeps only the file, and reads it again without the sidecar: what the sidecar said
-    // (no-data, band names, classes) goes into the file kept, which says it as its own tags. A
-    // raster the writer would change (its cells other than bytes or 32-bit floats, in fewer bits
-    // than a byte, or a system the file doesn't name, which it would declare) is kept as the member
-    // is, and so is one that can't be written (not north-up): that is said.
-    if pam.as_ref().is_some_and(|p| !p.bands.is_empty()) {
-        let why = if !matches!(raster.data_type.as_str(), "UInt8" | "Float32") {
-            Some(format!("{} cells would be written as Float32", raster.data_type))
-        } else if let Some(bits) = raster.sample_bits {
-            Some(format!("its cells are {bits}-bit"))
-        } else if raster.crs_assumed {
-            Some("it names no coordinate system, which would be written as its own".to_string())
-        } else {
-            match crate::raster::geotiff::write_all(&raster) {
-                Ok(written) => {
-                    data = written;
-                    None
-                }
-                Err(e) => Some(e.to_string()),
-            }
-        };
-        if let Some(why) = why {
-            raster.lost.push(crate::loss::Note::loss(
-                crate::loss::LossCode::DroppedFeature,
-                format!(
-                    "{}: its settings apply to this session only; they aren't kept when the project is saved ({why})",
-                    name_said(sidecar.as_deref().unwrap_or_default())
-                ),
-            ));
-        }
+    // A project keeps the member as the zip holds it and reads it again without the sidecar, so
+    // what the sidecar says (no-data, band names, classes, a scale) applies to this session only.
+    if let (Some(pam), Some(sidecar)) = (&pam, &sidecar)
+        && !pam.bands.is_empty()
+    {
+        raster.lost.push(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedFeature,
+            format!("{sidecar}: its settings apply to this session only; the project keeps the GeoTIFF as it is in the zip"),
+        ));
     }
     // Beside the member and not read: its external overviews and world file.
     let mut unread = beside(vec![std::path::PathBuf::from(format!("{member}.ovr"))]);
