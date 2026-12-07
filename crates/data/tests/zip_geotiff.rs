@@ -306,3 +306,29 @@ fn a_fallback_sidecar_is_not_inflated_when_the_preferred_one_parses() {
     assert_eq!(m.raster.nodata, None);
     assert!(m.raster.lost.iter().any(|n| n.text.contains("m.tif.aux.xml") && n.text.contains("m.aux.xml")), "{:?}", m.raster.lost);
 }
+
+#[test]
+fn the_pam_limit_holds_for_each_sidecar_not_for_its_namesakes_together() {
+    // 9 MiB each: within the 16 MiB a sidecar may hold, past it together. The last of two
+    // members with one name is the one read.
+    let big = |nodata: &str| {
+        format!(
+            r#"<PAMDataset>{}<PAMRasterBand band="1"><NoDataValue>{nodata}</NoDataValue></PAMRasterBand></PAMDataset>"#,
+            " ".repeat(9 << 20)
+        )
+        .into_bytes()
+    };
+    let twice = zip(&[("m.tif", tiff(1.0)), ("m.tif.aux.xml", big("5")), ("m.tif.aux.xml", big("7"))]);
+    let m = read_zip_geotiff("t.zip", &twice, "m.tif").unwrap();
+    assert_eq!(m.raster.nodata, Some(7.0), "{:?}", m.raster.lost);
+    // Over 16 MiB: the PAM limit is the reason given, not what's left of the archive.
+    let good = br#"<PAMDataset><PAMRasterBand band="1"><NoDataValue>6</NoDataValue></PAMRasterBand></PAMDataset>"#;
+    let over = zip(&[("m.tif", tiff(1.0)), ("m.tif.aux.xml", vec![b' '; 17 << 20]), ("m.aux.xml", good.to_vec())]);
+    let m = read_zip_geotiff("t.zip", &over, "m.tif").unwrap();
+    assert_eq!(m.raster.nodata, Some(6.0));
+    assert!(
+        m.raster.lost.iter().any(|n| n.text.contains("m.tif.aux.xml") && n.text.contains("16 MiB a member may expand to")),
+        "{:?}",
+        m.raster.lost
+    );
+}

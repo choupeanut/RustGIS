@@ -5097,16 +5097,16 @@ pub fn read_zip_geotiff(zip_name: &str, bytes: &[u8], want: &str) -> Result<ZipG
     // the memory a zip's members are read in: a fallback that isn't needed is never inflated, and
     // one that can't be (damaged, over what is left) is skipped and named like an invalid one.
     let mut left = csv_memory_budget();
-    let one = |name: &str, left: usize| {
-        let mut got = crate::zip::read_matching_within(bytes, |n| n == name, left)?;
+    // A sidecar past what one may hold is refused before it is inflated.
+    let one = |name: &str, left: usize, each: usize| {
+        let mut got = crate::zip::read_matching_each_within(bytes, |n| n == name, left, each)?;
         got.pop().map(|(_, data)| data).ok_or_else(|| "it couldn't be read".to_string())
     };
-    let data = one(&member, left).map_err(|e| fail(error_said(&e)))?;
+    let data = one(&member, left, usize::MAX).map_err(|e| fail(error_said(&e)))?;
     left = left.saturating_sub(data.len());
+    let pam_most = usize::try_from(crate::raster::pam::MAX_BYTES).unwrap_or(usize::MAX);
     let candidates = sidecars.iter().map(|name| {
-        let read = one(name, left.min(usize::try_from(crate::raster::pam::MAX_BYTES).unwrap_or(usize::MAX)))
-            .inspect(|d| left = left.saturating_sub(d.len()))
-            .map_err(|e| error_said(&e));
+        let read = one(name, left, pam_most).inspect(|d| left = left.saturating_sub(d.len())).map_err(|e| error_said(&e));
         (name_said(name), read)
     });
     let (pam, sidecar) = crate::raster::pam::read_archived(candidates);
