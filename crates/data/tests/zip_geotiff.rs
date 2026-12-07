@@ -160,3 +160,68 @@ fn a_member_that_inflates_past_what_its_directory_says_is_refused() {
     let e = read_zip_geotiff("t.zip", &bytes, "d/m.tif").map(|_| ()).unwrap_err().to_string();
     assert!(e.contains("is damaged"), "{e}");
 }
+
+const NODATA: &[u8] = br#"<PAMDataset><PAMRasterBand band="1"><NoDataValue>-1</NoDataValue></PAMRasterBand></PAMDataset>"#;
+
+/// A 2 × 2 TIFF of `C` samples, placed at (10, 50) in 0.5° cells, with the GeoTIFF `keys` given.
+fn placed<C: tiff::encoder::colortype::ColorType>(data: &[C::Inner], keys: &[u16]) -> Vec<u8>
+where
+    [C::Inner]: tiff::encoder::TiffValue,
+{
+    use tiff::encoder::TiffEncoder;
+    use tiff::tags::Tag;
+    let mut out = std::io::Cursor::new(Vec::new());
+    {
+        let mut enc = TiffEncoder::new(&mut out).unwrap();
+        let mut img = enc.new_image::<C>(2, 2).unwrap();
+        let e = img.encoder();
+        e.write_tag(Tag::ModelPixelScaleTag, &[0.5f64, 0.5, 0.0][..]).unwrap();
+        e.write_tag(Tag::ModelTiepointTag, &[0.0f64, 0.0, 0.0, 10.0, 50.0, 0.0][..]).unwrap();
+        e.write_tag(Tag::GeoKeyDirectoryTag, keys).unwrap();
+        img.write_data(data).unwrap();
+    }
+    out.into_inner()
+}
+
+/// What a project keeps of a member (the file) read again: the pieces it must give as the layer added.
+fn kept(m: &rustgis_data::io::ZipGeoTiff) -> Raster {
+    geotiff::read(std::io::Cursor::new(m.bytes.as_slice()), "m").unwrap()
+}
+
+const WGS84: [u16; 12] = [1, 1, 0, 2, 1024, 0, 1, 2, 2048, 0, 1, 4326];
+
+fn session_only(m: &rustgis_data::io::ZipGeoTiff) -> bool {
+    m.raster.lost.iter().any(|n| n.text.contains("settings apply to this session only"))
+}
+
+#[test]
+fn a_member_that_would_change_type_when_written_again_is_kept_as_it_is() {
+    use tiff::encoder::colortype::GrayI16;
+    // Read as Int16; written again it would be Float32.
+    let zipped = zip(&[("m.tif", placed::<GrayI16>(&[1, 2, 3, 4], &WGS84)), ("m.tif.aux.xml", NODATA.to_vec())]);
+    let m = read_zip_geotiff("t.zip", &zipped, "m.tif").unwrap();
+    assert_eq!((m.raster.data_type.as_str(), m.raster.nodata), ("Int16", Some(-1.0)));
+    assert_eq!(kept(&m).data_type, "Int16");
+    assert!(session_only(&m), "{:?}", m.raster.lost);
+}
+
+#[test]
+fn a_member_whose_system_is_assumed_stays_assumed_in_the_file_kept() {
+    use tiff::encoder::colortype::Gray32Float;
+    // The file names no system: WGS 84 is assumed, and said; written again it would declare it.
+    let unnamed = [1u16, 1, 0, 1, 1025, 0, 1, 1];
+    let zipped = zip(&[("m.tif", placed::<Gray32Float>(&[1.0, 2.0, 3.0, 4.0], &unnamed)), ("m.tif.aux.xml", NODATA.to_vec())]);
+    let m = read_zip_geotiff("t.zip", &zipped, "m.tif").unwrap();
+    assert!(m.raster.crs_assumed);
+    assert!(kept(&m).crs_assumed);
+    assert!(session_only(&m), "{:?}", m.raster.lost);
+}
+
+#[test]
+fn a_float_member_that_names_its_system_is_written_again_with_the_sidecar_and_says_nothing() {
+    use tiff::encoder::colortype::Gray32Float;
+    let zipped = zip(&[("m.tif", placed::<Gray32Float>(&[1.0, 2.0, 3.0, 4.0], &WGS84)), ("m.tif.aux.xml", NODATA.to_vec())]);
+    let m = read_zip_geotiff("t.zip", &zipped, "m.tif").unwrap();
+    assert_eq!((kept(&m).nodata, kept(&m).crs_assumed), (Some(-1.0), false));
+    assert!(!session_only(&m), "{:?}", m.raster.lost);
+}

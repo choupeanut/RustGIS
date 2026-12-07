@@ -153,7 +153,7 @@ layer; `"crs"`, `"x"`, `"y"`, `"wkt"`, `"encoding"` and `"delimiter"` given with
 `.aux.xml` are inflated (the archive itself is read whole: a zip from a web address is downloaded
 whole first, and ZIP64 archives are refused). The `.aux.xml` in the zip applies as one beside a file does, and its no-data
 value, band names and classes are written into the GeoTIFF the project keeps, so they are there when the project is opened again
-(a raster that can't be written again keeps the member as it is, and a notice says its
+(only for a member of bytes or 32-bit floats, in whole bytes, that names its coordinate system: any other, such as 16-bit integers, a file that names no system or one that can't be written again, is kept as it is, and a notice says its
 sidecar's settings apply to this session only). A `.ovr` or world file (`.tfw`) in the zip is named in a notice and not read: unzip the archive
 and add the GeoTIFF by itself to use them. On the desktop, `layer.addData` of a zip's path reads the member in the background;
 `layer.addUrl`, `layer.addDownload` and uploads read it as the command runs. Add Data's file list and dropping a zip can't pick a member yet: they add the zip's layers and name its GeoTIFFs.

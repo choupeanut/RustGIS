@@ -5117,18 +5117,34 @@ pub fn read_zip_geotiff(zip_name: &str, bytes: &[u8], want: &str) -> Result<ZipG
     let mut raster = crate::raster::read_tiff_with_sidecar(&file_name, &data, pam.as_ref())?;
     raster.source = Some(format!("{zip_name}/{member}"));
     // A project keeps only the file, and reads it again without the sidecar: what the sidecar said
-    // (no-data, band names, classes) goes into the file kept, which says it as its own tags. Where
-    // the raster can't be written (not north-up), the member is kept as it is and that is said.
+    // (no-data, band names, classes) goes into the file kept, which says it as its own tags. A
+    // raster the writer would change (its cells other than bytes or 32-bit floats, in fewer bits
+    // than a byte, or a system the file doesn't name, which it would declare) is kept as the member
+    // is, and so is one that can't be written (not north-up): that is said.
     if pam.as_ref().is_some_and(|p| !p.bands.is_empty()) {
-        match crate::raster::geotiff::write_all(&raster) {
-            Ok(written) => data = written,
-            Err(e) => raster.lost.push(crate::loss::Note::loss(
+        let why = if !matches!(raster.data_type.as_str(), "UInt8" | "Float32") {
+            Some(format!("{} cells would be written as Float32", raster.data_type))
+        } else if let Some(bits) = raster.sample_bits {
+            Some(format!("its cells are {bits}-bit"))
+        } else if raster.crs_assumed {
+            Some("it names no coordinate system, which would be written as its own".to_string())
+        } else {
+            match crate::raster::geotiff::write_all(&raster) {
+                Ok(written) => {
+                    data = written;
+                    None
+                }
+                Err(e) => Some(e.to_string()),
+            }
+        };
+        if let Some(why) = why {
+            raster.lost.push(crate::loss::Note::loss(
                 crate::loss::LossCode::DroppedFeature,
                 format!(
-                    "{}: its settings aren't kept when the project is saved ({e}); they apply to this session only",
+                    "{}: its settings apply to this session only; they aren't kept when the project is saved ({why})",
                     name_said(sidecar.as_deref().unwrap_or_default())
                 ),
-            )),
+            ));
         }
     }
     // Beside the member and not read: its external overviews and world file.

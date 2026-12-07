@@ -137,3 +137,44 @@ fn a_zip_of_geotiffs_without_layer_says_how_to_pick() {
     let e = world().run("layer.addDataBytes", &json!({"fileName": "t.zip", "data": data})).unwrap_err();
     assert!(e.contains(r#"1 GeoTIFF member not added (a.tif): name one with "layer", such as a.tif"#), "{e}");
 }
+
+#[test]
+fn a_class_raster_in_a_projected_system_is_the_same_after_the_project_is_saved_and_opened() {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+    let dir = Dir::new("classes");
+    let gt = GeoTransform { origin_x: 500_000.0, origin_y: 5_000_000.0, pixel_width: 30.0, pixel_height: -30.0 };
+    let cells: Vec<f32> = (0..12).map(|i| (i % 3) as f32).collect();
+    let palette = ColorHint::Palette((0..=255u8).map(|i| [i, 255 - i, 40, 255]).collect());
+    let r = Raster::new("c", 4, 3, vec![cells], gt, Crs::Epsg(32633), None, palette, "UInt8").unwrap();
+    let pam = br#"<PAMDataset><PAMRasterBand band="1"><Description>Cover</Description><NoDataValue>0</NoDataValue><CategoryNames><Category>none</Category><Category>wet</Category><Category>dry</Category></CategoryNames></PAMRasterBand></PAMDataset>"#;
+    let zipped =
+        rustgis_data::zip::write(&[("d/c.tif".to_string(), geotiff::write(&r, 0).unwrap()), ("d/c.tif.aux.xml".to_string(), pam.to_vec())])
+            .unwrap();
+    let mut s = world();
+    let data = base64::engine::general_purpose::STANDARD.encode(zipped);
+    let added = s.run("layer.addDataBytes", &json!({"fileName": "t.zip", "data": data, "layer": "d/c.tif"})).unwrap();
+    let look = |s: &Session, id: u32| {
+        let layer = s.map().layer(id).unwrap().raster.as_ref().unwrap();
+        let r = layer.data.as_ref().unwrap().clone();
+        // The colours the layer is drawn with, as the raster and its style say them.
+        let drawn = format!("{:?} {:?}", r.color, layer.style);
+        (
+            r.transform,
+            r.crs,
+            r.bands[0].data.clone(),
+            r.data_type.clone(),
+            r.nodata,
+            r.bands[0].name.clone(),
+            r.bands[0].classes.clone(),
+            drawn,
+        )
+    };
+    let before = look(&s, added["layer"].as_u64().unwrap() as u32);
+    assert_eq!((before.1, before.3.as_str(), before.4, before.6.len()), (Crs::Epsg(32633), "UInt8", Some(0.0), 3));
+    let path = dir.0.join("p.rgis");
+    s.run("project.saveAs", &json!({"path": path.display().to_string()})).unwrap();
+    let mut t = Session::new(Project::default());
+    t.run("project.open", &json!({"path": path.display().to_string()})).unwrap();
+    let reopened = t.map().layers.iter().find(|l| l.name == "c").unwrap().id;
+    assert_eq!(look(&t, reopened), before);
+}
