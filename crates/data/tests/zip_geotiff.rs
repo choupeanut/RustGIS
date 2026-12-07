@@ -1,0 +1,118 @@
+//! GeoTIFFs in a zip (#3886): named when a zip's reader leaves them out.
+
+use rustgis_data::io::{CsvOptions, read_zip_layers};
+use rustgis_data::loss::LossCode;
+use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+
+fn tiff(fill: f32) -> Vec<u8> {
+    let transform = GeoTransform { origin_x: 10.0, origin_y: 20.0, pixel_width: 0.5, pixel_height: -0.5 };
+    let r = Raster::new("m", 4, 3, vec![vec![fill; 12]], transform, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    geotiff::write(&r, 0).unwrap()
+}
+
+fn zip(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let entries: Vec<(String, Vec<u8>)> = entries.iter().map(|(n, b)| (n.to_string(), b.clone())).collect();
+    rustgis_data::zip::write(&entries).unwrap()
+}
+
+#[test]
+fn a_zip_with_only_geotiffs_names_them() {
+    let bytes = zip(&[("a/x.tif", tiff(1.0)), ("a/y.tif", tiff(2.0)), ("legend.txt", b"a legend".to_vec())]);
+    let e = read_zip_layers("t.zip", &bytes, &CsvOptions::default()).map(|_| ()).unwrap_err().to_string();
+    assert!(e.contains("2 GeoTIFF members not added (a/x.tif, a/y.tif)"), "{e}");
+    assert!(e.contains(r#"name one with "layer", such as a/x.tif"#), "{e}");
+}
+
+#[test]
+fn a_geotiff_left_out_beside_layers_is_a_loss_and_a_zip_without_one_says_nothing() {
+    let csv = b"id,x,y\n1,1,2\n".to_vec();
+    let with = zip(&[("p.csv", csv.clone()), ("d/m.tif", tiff(1.0))]);
+    let layers = read_zip_layers("t.zip", &with, &CsvOptions { x: Some("x".into()), y: Some("y".into()), ..Default::default() }).unwrap();
+    let note = layers[0].report.messages.iter().find(|n| n.loss == Some(LossCode::DroppedFeature)).unwrap();
+    assert!(note.text.contains("1 GeoTIFF member not added (d/m.tif)"), "{}", note.text);
+    let clean = zip(&[("p.csv", csv)]);
+    let layers = read_zip_layers("t.zip", &clean, &CsvOptions { x: Some("x".into()), y: Some("y".into()), ..Default::default() }).unwrap();
+    assert!(layers[0].report.messages.iter().all(|n| !n.text.contains("GeoTIFF")));
+}
+
+use rustgis_data::io::read_zip_geotiff;
+
+/// Noise does not deflate, so `zip::write` keeps that member stored; a constant one is deflated.
+fn noisy() -> Vec<u8> {
+    let mut x = 12345u32;
+    let cells: Vec<f32> = (0..64 * 64)
+        .map(|_| {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            (x >> 8) as f32
+        })
+        .collect();
+    let transform = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.01, pixel_height: -0.01 };
+    let r = Raster::new("n", 64, 64, vec![cells], transform, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    geotiff::write(&r, 0).unwrap()
+}
+
+#[test]
+fn a_stored_and_a_deflated_member_read_like_the_unzipped_file() {
+    let (flat, rough) = (tiff(7.0), noisy());
+    let bytes = zip(&[("d/flat.tif", flat.clone()), ("d/rough.tif", rough.clone())]);
+    for (want, file) in [("d/flat.tif", flat), ("d/rough.tif", rough)] {
+        let m = read_zip_geotiff("t.zip", &bytes, want).unwrap();
+        let direct = geotiff::read(std::io::Cursor::new(&file), "x").unwrap();
+        assert_eq!((m.raster.width, m.raster.height, m.raster.transform), (direct.width, direct.height, direct.transform));
+        assert_eq!(m.raster.bands[0].data, direct.bands[0].data);
+        assert_eq!(m.raster.source.as_deref(), Some(format!("t.zip/{want}").as_str()));
+        assert_eq!(m.bytes.as_slice(), file.as_slice());
+    }
+}
+
+#[test]
+fn an_aux_xml_in_the_zip_is_applied_as_a_sidecar_is() {
+    let pam =
+        br#"<PAMDataset><PAMRasterBand band="1"><Description>Mean</Description><NoDataValue>7</NoDataValue></PAMRasterBand></PAMDataset>"#;
+    let bytes = zip(&[("d/m.tif", tiff(7.0)), ("d/m.tif.aux.xml", pam.to_vec())]);
+    let m = read_zip_geotiff("t.zip", &bytes, "d/m.tif").unwrap();
+    assert_eq!(m.raster.nodata, Some(7.0));
+    assert_eq!(m.raster.bands[0].name, "Mean");
+    // No sidecar, nothing said.
+    let plain = read_zip_geotiff("t.zip", &zip(&[("d/m.tif", tiff(7.0))]), "d/m.tif").unwrap();
+    assert_eq!(plain.raster.nodata, None);
+    assert!(plain.raster.lost.is_empty());
+}
+
+#[test]
+fn an_ovr_and_a_world_file_in_the_zip_are_named_not_read() {
+    let bytes = zip(&[("d/m.tif", tiff(1.0)), ("d/m.tif.ovr", vec![1, 2, 3]), ("d/m.tfw", b"1\n0\n0\n-1\n0\n0\n".to_vec())]);
+    let m = read_zip_geotiff("t.zip", &bytes, "d/m.tif").unwrap();
+    let note = m.raster.lost.iter().find(|n| n.loss == Some(LossCode::DroppedFeature)).unwrap();
+    assert!(note.text.contains("d/m.tif.ovr") && note.text.contains("d/m.tfw") && note.text.contains("not read"), "{}", note.text);
+}
+
+#[test]
+fn a_member_is_found_by_its_file_name_only_when_that_is_unique() {
+    let bytes = zip(&[("a/m.tif", tiff(1.0)), ("b/m.tif", tiff(2.0)), ("b/n.tif", tiff(3.0)), ("__MACOSX/b/._n.tif", vec![0])]);
+    assert_eq!(read_zip_geotiff("t.zip", &bytes, "N.tif").unwrap().raster.bands[0].data[0], 3.0);
+    let e = read_zip_geotiff("t.zip", &bytes, "m.tif").map(|_| ()).unwrap_err().to_string();
+    assert!(e.contains("'m.tif' is in 2 places in the archive; give its path: a/m.tif, b/m.tif"), "{e}");
+    let e = read_zip_geotiff("t.zip", &bytes, "z.tif").map(|_| ()).unwrap_err().to_string();
+    assert!(e.contains("no GeoTIFF member 'z.tif' (GeoTIFF members: a/m.tif, b/m.tif, b/n.tif)"), "{e}");
+}
+
+#[test]
+fn damaged_and_hostile_archives_are_errors_not_panics() {
+    let bytes = zip(&[("d/m.tif", tiff(1.0))]);
+    for n in 0..bytes.len() {
+        let _ = read_zip_geotiff("t.zip", &bytes[..n], "d/m.tif");
+    }
+    assert!(read_zip_geotiff("t.zip", b"not a zip", "m.tif").is_err());
+    assert!(read_zip_geotiff("t.zip", &bytes, "").is_err());
+    // A member that isn't a GeoTIFF is refused by the reader, naming nothing else.
+    let junk = zip(&[("d/m.tif", vec![0; 64])]);
+    assert!(read_zip_geotiff("t.zip", &junk, "d/m.tif").is_err());
+    // A central directory that says the member is larger than the budget allows is refused
+    // before anything is inflated: the uncompressed size field sits at offset 24 of its record.
+    let mut lying = bytes.clone();
+    let at = lying.windows(4).position(|w| w == [0x50, 0x4B, 0x01, 0x02]).unwrap();
+    lying[at + 24..at + 28].copy_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
+    let e = read_zip_geotiff("t.zip", &lying, "d/m.tif").map(|_| ()).unwrap_err().to_string();
+    assert!(e.contains("too large"), "{e}");
+}

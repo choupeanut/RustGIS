@@ -1516,6 +1516,22 @@ pub(crate) struct ByteRead<'a> {
     pub encoding: Option<&'a str>,
 }
 
+/// Adds a GeoTIFF read out of the zip `zip_name` as a raster layer, named by `"name"` or the
+/// member's file name. The project keeps the member as an embedded GeoTIFF, as for an upload.
+pub(crate) fn add_zip_member(
+    s: &mut Session,
+    p: &Value,
+    zip_name: &str,
+    member: rustgis_data::io::ZipGeoTiff,
+    zoom: Option<bool>,
+) -> CmdResult {
+    if as_scan(p)? {
+        s.notify(format!("{zip_name}: \"as\": \"scan\" isn't applied to a GeoTIFF in a zip; unzip it and add it by itself"), false);
+    }
+    let title = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| member.raster.name.clone());
+    add_raster_after(s, &title, RasterLayer::from_shared(member.raster, member.file_name, member.bytes), zoom)
+}
+
 /// Like [`add_named_bytes`], also accepts a PDF page drawn off the frame, a WCS coverage's
 /// requested CRS for an answer that doesn't say it, and an explicit dBASE encoding.
 pub(crate) fn add_named_bytes_read(
