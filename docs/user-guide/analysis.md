@@ -18,7 +18,7 @@ Mercator stops, is measured on the ground instead, so it may be selected outside
 left out inside it. On the desktop, Select by Radius measures the features on a thread of its own,
 with progress and **Cancel** in the status bar; Cancel leaves the selection as it was. A result is
 dropped, with a notice, if the project, the map or a searched layer's rows, query or display filters
-changed while it ran (zooming does not drop it); Shift and Ctrl/Cmd apply to the selection as it is
+changed while it ran (zooming does not drop it, unless the zoom changes which layers or filters apply); Shift and Ctrl/Cmd apply to the selection as it is
 when the result lands. The browser searches in one step. The main Select button remains
 click/rectangle selection.
 All selection tools take only features that are drawn, in selectable layers: a definition query or

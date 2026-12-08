@@ -1181,12 +1181,13 @@ pub struct WithinReport {
 }
 
 /// Searches like [`within_counted`], also counting shapes refused for invalid latitudes and
-/// shapes measured without vertices whose coordinates are missing or infinite. It looks at Cancel
-/// between shapes, not inside one (a single shape of millions of vertices is measured without a
-/// check), and a cancelled search gives an empty report: a caller running under a `Control` checks
-/// for Cancel afterwards. Shapes are measured
+/// shapes measured without vertices whose coordinates are missing or infinite. Shapes are measured
 /// in longitude/latitude, converted from the dataset's own coordinates ([`Dataset::coord_crs`]),
 /// which they are already today; a place that doesn't convert counts as missing.
+///
+/// It looks at Cancel between shapes, not inside one (a single shape of millions of vertices is
+/// measured without a check), and a cancelled search gives an empty report: a caller running under
+/// a `Control` must check `rustgis_data::progress::check` after it, before it uses the report.
 pub fn within_report(ds: &Dataset, rows: &[usize], at: Coord, radius_m: f64) -> WithinReport {
     use rustgis_geom::MAX_LAT;
     // A center that's no place (a latitude past ±90°, a coordinate missing) reaches nothing.

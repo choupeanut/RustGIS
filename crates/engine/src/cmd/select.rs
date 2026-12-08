@@ -1061,8 +1061,12 @@ mod tests {
         assert!(refused.contains("changed while Select by Radius searched"), "{refused}");
         assert_eq!(selected(&s, id), kept);
         // A request that can't run prepares nothing: the command says why, with no scan.
+        let mut refused = vec![json!({"lon": 181, "lat": 0.5, "radius": 100000}), json!({"lon": 0.5, "lat": 86, "radius": 100000})];
+        refused.push(json!({"lon": 0.5, "lat": 0.5, "radius": 100000, "mode": "bogus"}));
         for radius in [json!(0), json!(-1), json!("1e400"), json!("NaN"), json!(5_000_001)] {
-            let p = json!({"lon": 0.5, "lat": 0.5, "radius": radius});
+            refused.push(json!({"lon": 0.5, "lat": 0.5, "radius": radius}));
+        }
+        for p in refused {
             let read = read_ahead(&mut s, "select.byRadius", &p).unwrap();
             assert!(!read.reads(), "{p}");
             assert!(read_land(&mut s, read.run(&Control::stoppable()).unwrap()).is_err(), "{p}");
