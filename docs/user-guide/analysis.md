@@ -2635,10 +2635,9 @@ no spikes or pits. On the desktop it runs in the background with progress and Ca
 
 **Flowpath Characteristics** (`flowpathCharacteristics`) measures the 10-85 and centroidal flowpaths of
 a layer of longest flowpaths, as HEC-HMS's Basin Characteristics defines them, from an elevation
-model. To make the inputs in the GeoLibre suite: fill the model's depressions (Fill Depressions),
-then run Longest Flowpath. Give this tool that line layer (`flowpath`), the
-filled model (`input`, and its `band`) and, for the centroidal flowpath, the basins as polygons
-(`basins`).
+model. In the GeoLibre suite, fill the model's depressions (Fill Depressions), then run Longest
+Flowpath to make the lines. Give this tool that line layer (`flowpath`), the filled model (`input`,
+and its `band`) and, for the centroidal flowpath, the basins as polygons (`basins`).
 
 It writes a line layer with up to three rows for each flowpath, with `source` (the flowpath's row,
 from 1), `kind`, `LENGTH` in metres, `UP_ELEV` and `DN_ELEV` (the heights at the upstream and
@@ -2659,7 +2658,7 @@ flowpath is found with longitude scaled by the cosine of the centroid's latitude
 What can't be measured is left out and counted: a feature that isn't one line of two or more
 points, one wider than 180° of longitude, with no length, with fewer than two points on the model,
 or as high at both ends; a segment whose height is off the model or no-data; a flowpath in no
-basin, or whose nearest point to the centroid is the outlet. The tool says when a segment doesn't
+basin, in a basin wider than 180° of longitude, or whose nearest point to the centroid is the outlet. The tool says when a segment doesn't
 fall toward its outlet (a model whose depressions aren't filled), and refuses when nothing could be
 measured. Only the selected features are measured when some are selected. On the desktop it runs in
 the background with progress and Cancel.

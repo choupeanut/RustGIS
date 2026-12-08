@@ -380,6 +380,73 @@ mod tests {
         assert!(clean.losses.is_empty() && clean.messages.len() == 1, "{:?} {:?}", clean.losses, clean.messages);
     }
 
+    /// The world in 1° cells on the equator's row, a short flowpath beside one from -170° to 170°
+    /// (both ends on the model, at different heights), and basins: one around the short flowpath
+    /// and one spanning -170° to 170°. The wide ones are 20° apart across the antimeridian, so
+    /// without the 180° guard they would be measured the short way round.
+    struct World(Dataset, Dataset, Raster);
+
+    impl Inputs for World {
+        fn dataset(&self, name: &str) -> Option<&Dataset> {
+            match name {
+                "fp" => Some(&self.0),
+                "b" => Some(&self.1),
+                _ => None,
+            }
+        }
+        fn selection(&self, _: &str) -> &[usize] {
+            &[]
+        }
+        fn raster(&self, name: &str) -> Option<crate::RasterInput<'_>> {
+            (name == "dem").then_some(crate::RasterInput { raster: &self.2, path: None, embedded: None })
+        }
+    }
+
+    fn world(basin_x: (f64, f64)) -> World {
+        let transform = GeoTransform { origin_x: -180.0, origin_y: 0.5, pixel_width: 1.0, pixel_height: -1.0 };
+        let dem = Raster::new(
+            "dem",
+            360,
+            1,
+            vec![(0..360).map(|c| 100.0 - c as f32 / 4.0).collect()],
+            transform,
+            Crs::Epsg(4326),
+            Some(-9999.),
+            ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap();
+        let mut fp = Dataset::new("fp", GeometryType::Polyline, vec![]);
+        for (a, b) in [(0.5, 5.5), (-169.5, 169.5)] {
+            fp.push_next(Some(Geometry::Line(vec![vec![Coord::new(a, 0.0), Coord::new(b, 0.0)]])), vec![]);
+        }
+        let (x0, x1) = basin_x;
+        let ring = [(x0, -5.0), (x1, -5.0), (x1, 5.0), (x0, 5.0), (x0, -5.0)].map(|(x, y)| Coord::new(x, y));
+        let mut b = Dataset::new("b", GeometryType::Polygon, vec![]);
+        b.push_next(Some(Geometry::Polygon(vec![vec![ring.to_vec()]])), vec![]);
+        World(fp, b, dem)
+    }
+
+    #[test]
+    fn a_flowpath_or_basin_across_the_antimeridian_is_left_out_and_counted() {
+        // The line from -169.5 to 169.5 is on the model but wider than 180°: left out, counted.
+        let r = run(&world((-3.0, 8.0)), &serde_json::json!({"flowpath": "fp", "input": "dem"})).unwrap();
+        assert_eq!(texts(&r).len(), 1, "{:?}", texts(&r));
+        assert!(texts(&r)[0].starts_with("1 flowpath(s) were left out: not a single line"), "{:?}", texts(&r));
+        assert!(r.messages[0].starts_with("Measured 1 flowpath(s) of 'fp'"), "{:?}", r.messages);
+        // A basin 340° wide holds the short flowpath's midpoint, but its centroid can't be placed.
+        let r = run(&world((-170.0, 170.0)), &serde_json::json!({"flowpath": "fp", "input": "dem", "basins": "b"})).unwrap();
+        assert_eq!(texts(&r).len(), 2, "{:?}", texts(&r));
+        assert!(texts(&r)[1].starts_with("1 flowpath(s) have no centroidal flowpath"), "{:?}", texts(&r));
+        let Output::Layer(out) = &r.output else { panic!("a layer") };
+        assert_eq!(out.features.len(), 2, "longest and 10-85 only");
+        // A narrow basin gives the centroidal row, with nothing said of it.
+        let r = run(&world((-3.0, 8.0)), &serde_json::json!({"flowpath": "fp", "input": "dem", "basins": "b"})).unwrap();
+        assert_eq!(texts(&r).len(), 1, "{:?}", texts(&r));
+        let Output::Layer(out) = &r.output else { panic!("a layer") };
+        assert_eq!(out.features.len(), 3);
+    }
+
     #[test]
     fn a_height_off_the_model_drops_its_segment_and_a_level_stretch_is_said() {
         // No-data at 10% of the way (the vertex of column 9 from the outlet, column 1 from the head).
