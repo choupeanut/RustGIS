@@ -332,3 +332,12 @@ fn the_pam_limit_holds_for_each_sidecar_not_for_its_namesakes_together() {
         m.raster.lost
     );
 }
+
+#[test]
+fn only_the_last_of_same_named_sidecars_is_inflated() {
+    // An earlier namesake over the PAM limit doesn't stop the last, which is the one read.
+    let good = br#"<PAMDataset><PAMRasterBand band="1"><NoDataValue>7</NoDataValue></PAMRasterBand></PAMDataset>"#;
+    let zipped = zip(&[("m.tif", tiff(1.0)), ("m.tif.aux.xml", vec![b' '; 17 << 20]), ("m.tif.aux.xml", good.to_vec())]);
+    let m = read_zip_geotiff("t.zip", &zipped, "m.tif").unwrap();
+    assert_eq!(m.raster.nodata, Some(7.0), "{:?}", m.raster.lost);
+}

@@ -5097,9 +5097,22 @@ pub fn read_zip_geotiff(zip_name: &str, bytes: &[u8], want: &str) -> Result<ZipG
     // the memory a zip's members are read in: a fallback that isn't needed is never inflated, and
     // one that can't be (damaged, over what is left) is skipped and named like an invalid one.
     let mut left = csv_memory_budget();
-    // A sidecar past what one may hold is refused before it is inflated.
+    // Of members with one name only the last is inflated (as an unzip leaves it), and a sidecar
+    // past what one may hold is refused before it is.
     let one = |name: &str, left: usize, each: usize| {
-        let mut got = crate::zip::read_matching_each_within(bytes, |n| n == name, left, each)?;
+        let seen = std::cell::Cell::new(0usize);
+        crate::zip::read_matching(bytes, |n| {
+            seen.set(seen.get() + usize::from(n == name));
+            false
+        })?;
+        let (count, nth) = (seen.get(), std::cell::Cell::new(0usize));
+        let last = |n: &str| {
+            n == name && {
+                nth.set(nth.get() + 1);
+                nth.get() == count
+            }
+        };
+        let mut got = crate::zip::read_matching_each_within(bytes, last, left, each)?;
         got.pop().map(|(_, data)| data).ok_or_else(|| "it couldn't be read".to_string())
     };
     let data = one(&member, left, usize::MAX).map_err(|e| fail(error_said(&e)))?;
