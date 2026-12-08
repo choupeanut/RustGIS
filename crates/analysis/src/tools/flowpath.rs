@@ -1,0 +1,413 @@
+//! Flowpath Characteristics (#3084): the 10-85 and centroidal flowpaths of longest flowpaths, with
+//! their lengths, end heights and slopes, as HEC-HMS's Basin Characteristics defines them.
+//!
+//! Each flowpath is turned to run from its outlet, the end with the lower height, and measured
+//! from there along the line in metres on the WGS 84 ellipsoid. The 10-85 flowpath is the part
+//! between 10% and 85% of its length. The centroidal flowpath runs from the outlet to the point
+//! nearest the centroid of the basin that holds the flowpath's midpoint. Heights are those of the
+//! cell under each vertex, interpolated along the line between vertices.
+//!
+//! The work is per flowpath, on the shared threads, with a look at Cancel between flowpaths; one
+//! flowpath is measured without a look, a single pass over its vertices.
+use super::*;
+use geo::Centroid;
+use rustgis_data::loss::{LossCode, LossMessage};
+use rustgis_data::raster::Raster;
+
+/// A flowpath wider than this many degrees of longitude crosses the antimeridian, where the
+/// measures below, which cut and compare in longitude and latitude, would go the long way round.
+const MAX_SPAN_DEG: f64 = 180.0;
+
+/// One written segment of a flowpath, from the outlet up.
+struct Row {
+    kind: &'static str,
+    line: Vec<Coord>,
+    length: f64,
+    up: f64,
+    dn: f64,
+}
+
+/// What one flowpath didn't give, counted.
+#[derive(Default)]
+struct Tally {
+    unusable: usize,
+    no_height: usize,
+    no_centroidal: usize,
+    rising: usize,
+}
+
+/// A basin's shape and centroid, `None` where it can't be placed.
+struct Basin {
+    shape: geo::MultiPolygon<f64>,
+    centroid: Option<Coord>,
+}
+
+/// A flowpath from its outlet: its vertices, the distance to each along the line (metres) and the
+/// height under each, where the elevation model has one.
+struct Profile {
+    pts: Vec<Coord>,
+    dist: Vec<f64>,
+    z: Vec<Option<f64>>,
+}
+
+impl Profile {
+    /// The flowpath `g` turned to run from its lower end; `None` when it isn't one line of two or
+    /// more finite points, crosses the antimeridian, has no length, has fewer than two heights, or
+    /// is as high at both ends.
+    fn new(g: &Geometry, r: &Raster, band: usize) -> Option<Profile> {
+        let Geometry::Line(parts) = g else { return None };
+        let [pts] = parts.as_slice() else { return None };
+        let e = g.extent();
+        if pts.len() < 2 || pts.iter().any(|c| !c.is_finite()) || e.max_x - e.min_x > MAX_SPAN_DEG {
+            return None;
+        }
+        let mut pts = pts.clone();
+        let mut z: Vec<Option<f64>> =
+            pts.iter().map(|c| r.pixel_at(*c).and_then(|(col, row)| r.value(band, col, row)).map(f64::from)).collect();
+        let (head, tail) = (z.iter().flatten().next()?, z.iter().flatten().next_back()?);
+        if z.iter().flatten().count() < 2 || head == tail {
+            return None;
+        }
+        if head > tail {
+            pts.reverse();
+            z.reverse();
+        }
+        let mut dist = vec![0.0];
+        for w in pts.windows(2) {
+            if let [a, b] = w {
+                dist.push(dist.last().copied().unwrap_or(0.0) + rustgis_geom::wgs84_step_m(*a, *b));
+            }
+        }
+        let length = dist.last().copied()?;
+        (length.is_finite() && length > 0.0).then_some(Profile { pts, dist, z })
+    }
+
+    fn length(&self) -> f64 {
+        self.dist.last().copied().unwrap_or(0.0)
+    }
+
+    /// The height `x` metres from the outlet: linear between the nearest vertices with a height on
+    /// either side; `None` where there is no such vertex.
+    fn height(&self, x: f64) -> Option<f64> {
+        let known = || self.dist.iter().zip(&self.z).filter_map(|(d, z)| z.map(|z| (*d, z)));
+        let (d0, z0) = known().rfind(|(d, _)| *d <= x)?;
+        let (d1, z1) = known().find(|(d, _)| *d >= x)?;
+        Some(if d1 > d0 { z0 + (z1 - z0) * (x - d0) / (d1 - d0) } else { z0 })
+    }
+
+    /// The place `x` metres from the outlet.
+    fn at(&self, x: f64) -> Option<Coord> {
+        let after = self.dist.partition_point(|d| *d <= x);
+        let j = after.checked_sub(1)?;
+        let a = *self.pts.get(j)?;
+        let Some(b) = self.pts.get(after) else { return Some(a) };
+        let (da, db) = (*self.dist.get(j)?, *self.dist.get(after)?);
+        let t = (x - da) / (db - da);
+        Some(Coord::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t))
+    }
+
+    /// The segment from `a` to `b` metres from the outlet.
+    fn segment(&self, kind: &'static str, a: f64, b: f64) -> Option<Row> {
+        let (dn, up) = (self.height(a)?, self.height(b)?);
+        let mut line = vec![self.at(a)?];
+        line.extend(self.pts.iter().zip(&self.dist).filter(|(_, d)| **d > a && **d < b).map(|(c, _)| *c));
+        line.push(self.at(b)?);
+        Some(Row { kind, line, length: b - a, up, dn })
+    }
+
+    /// How far from the outlet the line comes nearest `c`: the foot of the perpendicular from it,
+    /// in a plane with longitude scaled by the cosine of its latitude.
+    fn nearest(&self, c: Coord) -> Option<f64> {
+        let k = c.y.to_radians().cos().max(0.01);
+        let mut best: Option<(f64, f64)> = None;
+        for (w, d) in self.pts.windows(2).zip(&self.dist) {
+            let [a, b] = w else { continue };
+            let (vx, vy, wx, wy) = ((b.x - a.x) * k, b.y - a.y, (c.x - a.x) * k, c.y - a.y);
+            let len2 = vx * vx + vy * vy;
+            let t = if len2 > 0.0 { ((wx * vx + wy * vy) / len2).clamp(0.0, 1.0) } else { 0.0 };
+            let off = (wx - t * vx).hypot(wy - t * vy);
+            if best.is_none_or(|(o, _)| off < o) {
+                best = Some((off, d + rustgis_geom::wgs84_step_m(*a, Coord::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t))));
+            }
+        }
+        best.map(|(_, at)| at)
+    }
+
+    /// The segments of this flowpath, with the basin that holds its midpoint when there are any.
+    fn rows(&self, basins: Option<&[Basin]>, tally: &mut Tally) -> Vec<Row> {
+        let length = self.length();
+        let mut rows = Vec::new();
+        let mut take = |row: Option<Row>, tally: &mut Tally| match row {
+            Some(row) => {
+                tally.rising += usize::from(row.up <= row.dn);
+                rows.push(row);
+            }
+            None => tally.no_height += 1,
+        };
+        take(self.segment("longest", 0.0, length), tally);
+        take(self.segment("10-85", 0.10 * length, 0.85 * length), tally);
+        if let Some(basins) = basins {
+            let mid = self.at(length / 2.0).map(|m| geo::Point::new(m.x, m.y));
+            let centroid = mid.and_then(|m| basins.iter().find(|b| b.shape.contains(&m))).and_then(|b| b.centroid);
+            match centroid.and_then(|c| self.nearest(c)).filter(|at| *at > 0.0) {
+                Some(at) => take(self.segment("centroidal", 0.0, at.min(length)), tally),
+                None => tally.no_centroidal += 1,
+            }
+        }
+        rows
+    }
+}
+
+/// A polygon geometry as a shape in longitude and latitude, as it is held: not in the analysis
+/// plane `convert::to_multipolygon` makes, where the centroid would be a Mercator one.
+fn shape(g: &Geometry) -> Option<geo::MultiPolygon<f64>> {
+    let Geometry::Polygon(polys) = g else { return None };
+    let ring = |r: &Vec<Coord>| geo::LineString::from(r.iter().map(|c| (c.x, c.y)).collect::<Vec<_>>());
+    Some(geo::MultiPolygon::new(
+        polys
+            .iter()
+            .filter_map(|rings| {
+                let mut it = rings.iter();
+                Some(geo::Polygon::new(ring(it.next()?), it.map(ring).collect()))
+            })
+            .collect(),
+    ))
+}
+
+/// The basins of a polygon layer's selected rows.
+fn basins_of(inp: &dyn Inputs, p: &Json, ds: &Dataset) -> Vec<Basin> {
+    selected_features(inp.selection(s(p, "basins")), ds)
+        .filter_map(|f| {
+            let g = f.geometry()?;
+            let shape = shape(g).filter(|_| !polygon_not_finite(g))?;
+            let e = g.extent();
+            let centroid = shape.centroid().map(|c| Coord::new(c.x(), c.y())).filter(|_| e.max_x - e.min_x <= MAX_SPAN_DEG);
+            Some(Basin { shape, centroid })
+        })
+        .collect()
+}
+
+/// Measures the flowpaths of a line layer on a band of an elevation model.
+pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
+    if s(p, "flowpath").is_empty() {
+        return Err("choose a flowpath layer".into());
+    }
+    let ds = input(inp, p, "flowpath")?;
+    if ds.geometry_type != GeometryType::Polyline {
+        return Err(format!("layer '{}' is {} data; Flowpath Characteristics needs line geometries", ds.name, ds.geometry_type.label()));
+    }
+    let raster = s(p, "input");
+    if raster.is_empty() {
+        return Err("choose an elevation raster".into());
+    }
+    let r = inp.raster(raster).ok_or_else(|| format!("no raster layer named '{raster}'"))?.raster;
+    r.require_coordinates()?;
+    let bands = zonal_bands(p.get("band").unwrap_or(&Json::Null), r.band_count())?;
+    let [band] = bands.as_slice() else { return Err("choose one band of elevations".into()) };
+    let basins = if s(p, "basins").trim().is_empty() {
+        None
+    } else {
+        let b = input(inp, p, "basins")?;
+        if b.geometry_type != GeometryType::Polygon {
+            return Err(format!(
+                "Basins layer '{}' is {} data; Flowpath Characteristics needs polygon geometries",
+                b.name,
+                b.geometry_type.label()
+            ));
+        }
+        Some(basins_of(inp, p, b))
+    };
+
+    let target = rows(inp, p, "flowpath", ds);
+    crate::control::begin(target.len());
+    let measured = crate::parallel::try_map(
+        &target,
+        256,
+        || (),
+        |_, _, &i| {
+            let mut tally = Tally::default();
+            let profile = ds.features.row(i).and_then(|f| f.geometry()).and_then(|g| Profile::new(g, r, *band));
+            let rows = match profile {
+                Some(profile) => profile.rows(basins.as_deref(), &mut tally),
+                None => {
+                    tally.unusable += 1;
+                    Vec::new()
+                }
+            };
+            Ok::<_, String>((i, rows, tally))
+        },
+    )?;
+    crate::control::finish();
+
+    let fields = vec![
+        Field::new("source", FieldType::Integer),
+        Field::new("kind", FieldType::Text),
+        Field::new("LENGTH", FieldType::Double),
+        Field::new("UP_ELEV", FieldType::Double),
+        Field::new("DN_ELEV", FieldType::Double),
+        Field::new("AVG_SLOPE", FieldType::Double),
+    ];
+    let mut out = Dataset::new(out_name(p, format!("{}_Flowpaths", ds.name)), GeometryType::Polyline, fields);
+    let mut total = Tally::default();
+    let (mut flowpaths, mut written) = (0usize, 0usize);
+    for (i, rows, t) in measured {
+        total.unusable += t.unusable;
+        total.no_height += t.no_height;
+        total.no_centroidal += t.no_centroidal;
+        total.rising += t.rising;
+        flowpaths += usize::from(!rows.is_empty());
+        for row in rows {
+            written += 1;
+            out.push_next(
+                Some(Geometry::Line(vec![row.line])),
+                vec![
+                    Value::Int(i as i64 + 1),
+                    Value::Text(row.kind.into()),
+                    Value::Float(row.length),
+                    Value::Float(row.up),
+                    Value::Float(row.dn),
+                    Value::Float((row.up - row.dn) / row.length * 100.0),
+                ],
+            );
+        }
+    }
+    let mut losses = Vec::new();
+    let mut lost = |count: usize, text: String| {
+        if count > 0 {
+            losses.push(LossMessage { code: LossCode::DroppedFeature, text });
+        }
+    };
+    lost(
+        total.unusable,
+        format!(
+            "{} flowpath(s) were left out: not a single line of two or more points, wider than 180° of longitude, with no length, with fewer than two points on the elevation model, or with the same height at both ends",
+            total.unusable
+        ),
+    );
+    lost(
+        total.no_height,
+        format!("{} segment(s) were left out because a height they need is off the elevation model or no-data", total.no_height),
+    );
+    lost(
+        total.no_centroidal,
+        format!(
+            "{} flowpath(s) have no centroidal flowpath: no basin holds their midpoint, the basin's centroid can't be placed, or the point nearest it is the outlet",
+            total.no_centroidal
+        ),
+    );
+    if written == 0 {
+        let why: Vec<&str> = losses.iter().map(|l| l.text.as_str()).collect();
+        return Err(format!("no flowpath of '{}' could be measured: {}", ds.name, why.join("; ")));
+    }
+    let mut messages = vec![format!(
+        "Measured {flowpaths} flowpath(s) of '{}' on band {} of '{raster}': {written} segment(s) written. Lengths are geodesic on the WGS 84 ellipsoid, heights are read as metres from the cell under each vertex, and AVG_SLOPE is the fall over the length in percent",
+        ds.name,
+        band + 1
+    )];
+    if total.rising > 0 {
+        messages.push(format!("{} flowpath segment(s) don't fall from their upstream to their downstream end (AVG_SLOPE is 0 or negative): fill the elevation model's depressions first", total.rising));
+    }
+    if let Some((fw, fh)) = r.overview {
+        messages.push(format!(
+            "'{raster}' is held as an overview of its file ({} × {} of its {fw} × {fh} cells): a vertex's height is read from a coarser cell than at full resolution",
+            r.width, r.height
+        ));
+    }
+    Ok(ToolResult { output: Output::Layer(out), messages, losses })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform};
+
+    struct Layers(Dataset, Raster);
+
+    impl Inputs for Layers {
+        fn dataset(&self, name: &str) -> Option<&Dataset> {
+            (name == "fp").then_some(&self.0)
+        }
+        fn selection(&self, _: &str) -> &[usize] {
+            &[]
+        }
+        fn raster(&self, name: &str) -> Option<crate::RasterInput<'_>> {
+            (name == "dem").then_some(crate::RasterInput { raster: &self.1, path: None, embedded: None })
+        }
+    }
+
+    /// 11 columns of 0.001° on the equator's row, each `z(col)`; no-data is -9999.
+    fn dem(z: impl Fn(u32) -> f32) -> Raster {
+        let transform = GeoTransform { origin_x: 0.0, origin_y: 0.0005, pixel_width: 0.001, pixel_height: -0.001 };
+        Raster::new("dem", 11, 1, vec![(0..11).map(z).collect()], transform, Crs::Epsg(4326), Some(-9999.), ColorHint::Gray, "Float32")
+            .unwrap()
+    }
+
+    /// A line over the cell centres of columns 0 to 10 (head first), and the given other features.
+    fn flowpaths(others: Vec<Geometry>) -> Dataset {
+        let line: Vec<Coord> = (0..11).map(|k| Coord::new(0.0005 + 0.001 * f64::from(k), 0.0)).collect();
+        let mut ds = Dataset::new("fp", GeometryType::Polyline, vec![]);
+        for g in std::iter::once(Geometry::Line(vec![line])).chain(others) {
+            ds.push_next(Some(g), vec![]);
+        }
+        ds
+    }
+
+    fn run_on_layers(l: &Layers) -> Result<ToolResult, String> {
+        run(l, &serde_json::json!({"flowpath": "fp", "input": "dem"}))
+    }
+
+    fn texts(r: &ToolResult) -> Vec<&str> {
+        r.losses.iter().map(|l| l.text.as_str()).collect()
+    }
+
+    #[test]
+    fn what_cannot_be_measured_is_left_out_and_counted() {
+        let at = |x: f64| Coord::new(x, 0.0);
+        let others = vec![
+            Geometry::Line(vec![vec![at(0.0005)]]),
+            Geometry::Line(vec![vec![at(0.0005), at(0.0035)], vec![at(0.0045), at(0.0055)]]),
+            Geometry::Line(vec![vec![at(0.0005), Coord::new(f64::NAN, 0.0)]]),
+            Geometry::Line(vec![vec![at(0.0045), at(0.0045)]]),
+            Geometry::Line(vec![vec![at(-170.0), at(170.0)]]),
+            Geometry::Point(at(0.0)),
+        ];
+        let r = run_on_layers(&Layers(flowpaths(others), dem(|c| 100.0 - c as f32))).unwrap();
+        assert_eq!(r.losses.len(), 1, "{:?}", texts(&r));
+        assert!(r.losses[0].text.starts_with("6 flowpath(s) were left out: not a single line"), "{:?}", texts(&r));
+        assert!(r.messages[0].starts_with("Measured 1 flowpath(s) of 'fp' on band 1 of 'dem': 2 segment(s) written."), "{:?}", r.messages);
+        // A clean layer says nothing of the sort, and the profile falls, so there is no notice.
+        let clean = run_on_layers(&Layers(flowpaths(vec![]), dem(|c| 100.0 - c as f32))).unwrap();
+        assert!(clean.losses.is_empty() && clean.messages.len() == 1, "{:?} {:?}", clean.losses, clean.messages);
+    }
+
+    #[test]
+    fn a_height_off_the_model_drops_its_segment_and_a_level_stretch_is_said() {
+        // No-data at 10% of the way (the vertex of column 9 from the outlet, column 1 from the head).
+        let r = run_on_layers(&Layers(flowpaths(vec![]), dem(|c| if c == 9 { -9999.0 } else { 100.0 - c as f32 }))).unwrap();
+        assert!(r.losses.is_empty(), "{:?}", texts(&r));
+        // The no-data vertex is bridged by its neighbours, so the heights there are still read.
+        let Output::Layer(out) = &r.output else { panic!("a layer") };
+        assert_eq!(out.features.len(), 2);
+        // No-data at the outlet end: the segments that start there can't be measured.
+        let r = run_on_layers(&Layers(flowpaths(vec![]), dem(|c| if c == 10 { -9999.0 } else { 100.0 - c as f32 }))).unwrap();
+        assert_eq!(texts(&r), ["1 segment(s) were left out because a height they need is off the elevation model or no-data"]);
+        // A rising stretch at the 10-85 ends, where the model isn't filled: written, and said.
+        let r = run_on_layers(&Layers(flowpaths(vec![]), dem(|c| if c == 0 || c == 10 { 100.0 - c as f32 } else { 50.0 }))).unwrap();
+        assert!(r.messages.iter().any(|m| m.starts_with("1 flowpath segment(s) don't fall")), "{:?}", r.messages);
+    }
+
+    #[test]
+    fn the_inputs_are_checked() {
+        let l = Layers(flowpaths(vec![]), dem(|c| 100.0 - c as f32));
+        for (p, says) in [
+            (serde_json::json!({}), "choose a flowpath layer"),
+            (serde_json::json!({"flowpath": "fp"}), "choose an elevation raster"),
+            (serde_json::json!({"flowpath": "fp", "input": "x"}), "no raster layer named 'x'"),
+            (serde_json::json!({"flowpath": "fp", "input": "dem", "band": 2}), "band"),
+            (serde_json::json!({"flowpath": "fp", "input": "dem", "basins": "nope"}), "no layer named 'nope'"),
+            (serde_json::json!({"flowpath": "fp", "input": "dem", "basins": "fp"}), "needs polygon geometries"),
+        ] {
+            assert!(run(&l, &p).unwrap_err().contains(says), "{p}");
+        }
+    }
+}
