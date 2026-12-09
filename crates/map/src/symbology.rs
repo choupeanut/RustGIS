@@ -5423,6 +5423,7 @@ mod tests {
         assert_eq!(labels_of(&r), ["up to 5", "5 – 10", "10 – 20", "20 – 33"]);
         assert!(matches!(&r, Renderer::Graduated { min, .. } if *min == OPEN_BELOW));
         // A first bound at or above the smallest value closes the class there.
+        // A bound equal to the smallest value reads "6 – 6": the existing behaviour.
         assert_eq!(labels_of(&manual(&[6.0, 10.0])), ["6 – 6", "6 – 10", "10 – 33"]);
         assert_eq!(labels_of(&manual(&[8.0])), ["6 – 8", "8 – 33"]);
         // A last bound past the largest value never reads backwards.
