@@ -95,15 +95,27 @@ impl Profile {
         Some(if d1 > d0 { z0 + (z1 - z0) * (x - d0) / (d1 - d0) } else { z0 })
     }
 
-    /// The place `x` metres from the outlet.
+    /// The place `x` metres from the outlet, on the straight (in longitude and latitude) segment
+    /// that holds it, found with the same `wgs84_step_m` that measured the distances, so the cut
+    /// has the length asked for and `nearest`'s distance maps back to its own point.
     fn at(&self, x: f64) -> Option<Coord> {
         let after = self.dist.partition_point(|d| *d <= x);
         let j = after.checked_sub(1)?;
         let a = *self.pts.get(j)?;
         let Some(b) = self.pts.get(after) else { return Some(a) };
-        let (da, db) = (*self.dist.get(j)?, *self.dist.get(after)?);
-        let t = (x - da) / (db - da);
-        Some(Coord::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t))
+        let want = x - *self.dist.get(j)?;
+        let place = |t: f64| Coord::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
+        // The step grows with t along a segment: bisect it (fixed 60 rounds, far below a metre).
+        let (mut lo, mut hi) = (0.0, 1.0);
+        for _ in 0..60 {
+            let mid = (lo + hi) / 2.0;
+            if rustgis_geom::wgs84_step_m(a, place(mid)) < want {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        Some(place((lo + hi) / 2.0))
     }
 
     /// The segment from `a` to `b` metres from the outlet.
@@ -445,6 +457,42 @@ mod tests {
         assert_eq!(texts(&r).len(), 1, "{:?}", texts(&r));
         let Output::Layer(out) = &r.output else { panic!("a layer") };
         assert_eq!(out.features.len(), 3);
+    }
+
+    /// A sparse flowpath far from the equator: the geodesic distance to a point on it and the place
+    /// that distance cuts the line at agree (#3084), so the centroidal row ends on the centroid and
+    /// its LENGTH is the length of its own geometry.
+    #[test]
+    fn the_centroidal_cut_lands_on_the_centroid_and_its_length_matches_its_line() {
+        let transform = GeoTransform { origin_x: -1.0, origin_y: 61.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let cells = (0..12).flat_map(|row| [row as f32 * 10.0; 2]).collect();
+        let dem = Raster::new("dem", 2, 12, vec![cells], transform, Crs::Epsg(4326), Some(-9999.), ColorHint::Gray, "Float32").unwrap();
+        let mut fp = Dataset::new("fp", GeometryType::Polyline, vec![]);
+        fp.push_next(Some(Geometry::Line(vec![vec![Coord::new(0.0, 50.0), Coord::new(0.0, 60.0)]])), vec![]);
+        let ring = [(-1.0, 49.0), (1.0, 49.0), (1.0, 61.0), (-1.0, 61.0), (-1.0, 49.0)].map(|(x, y)| Coord::new(x, y));
+        let mut b = Dataset::new("b", GeometryType::Polygon, vec![]);
+        b.push_next(Some(Geometry::Polygon(vec![vec![ring.to_vec()]])), vec![]);
+        let r = run(&World(fp, b, dem), &serde_json::json!({"flowpath": "fp", "input": "dem", "basins": "b"})).unwrap();
+        let Output::Layer(out) = &r.output else { panic!("a layer") };
+        let lines: Vec<(Vec<Coord>, f64)> = out
+            .features
+            .iter()
+            .filter_map(|f| match (&f.geometry, f.attrs.get(2)) {
+                (Some(Geometry::Line(parts)), Some(Value::Float(len))) => Some((parts.first()?.clone(), *len)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines.len(), 3, "{:?}", texts(&r));
+        // Every row's LENGTH is the length of its geometry on the ellipsoid, the cuts included.
+        for (line, len) in &lines {
+            let got = rustgis_geom::wgs84_length_m(line);
+            assert!((got - len).abs() < 1.0, "LENGTH {len} but the line measures {got}");
+        }
+        // The outlet is the north end; the centroidal row ends on the centroid (0, 55).
+        let Some((line, _)) = lines.get(2) else { panic!("the centroidal row") };
+        let Some(end) = line.last() else { panic!("a point") };
+        let off = rustgis_geom::wgs84_distance_m(*end, Coord::new(0.0, 55.0));
+        assert!(off < 1.0, "the cut is {off} m from the centroid: {end:?}");
     }
 
     #[test]
