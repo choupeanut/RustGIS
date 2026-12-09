@@ -13,9 +13,6 @@ pub(super) fn grid_label(g: &Grid, v: f64, lon: bool, step: f64) -> String {
 /// lines up unless a step across is set, #4019): a step that would take more is widened.
 const MAX_UP_LINES: usize = 200;
 const MAX_ACROSS_LINES: usize = 400;
-/// Lines a step takes beyond those between a frame's edges: the first starts below the frame and
-/// the last runs past it.
-const EDGE_LINES: f64 = 2.0;
 
 /// A graticule's lines over `ext` (longitude/latitude), each with its label.
 pub(super) fn graticule_lines(g: &Grid, ext: Extent, comma: bool, lines: &mut Vec<(Vec<Coord>, String, bool)>) {
@@ -29,18 +26,22 @@ pub(super) fn graticule_lines(g: &Grid, ext: Extent, comma: bool, lines: &mut Ve
         *[0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 45.0].iter().find(|s| span / **s <= 8.0).unwrap_or(&60.0)
     };
     // A step too fine for the frame would be cut off from its bottom and left, leaving the rest bare:
-    // widened to about `WIDENED_LINES` lines, as a measured grid's is, and said (#4068). With a step
-    // across of its own, each way is measured along its own side; without, one step serves both, over
-    // the longer.
+    // widened to about `WIDENED_LINES` lines, as a measured grid's is, and said (#4068). Only where
+    // the loops below would cut it, counting the lines as they do. With a step across of its own, each
+    // way is counted and widened along its own side; without, one step serves both, which share the
+    // budget, and is widened over the longer side.
     let own_y = g.step_y.filter(|y| *y > 0.0).map(|y| y.max(0.001));
-    let (wide, tall) = if own_y.is_some() { (ext.width(), ext.height()) } else { (span, span) };
-    let widened = |asked: f64, along: f64, most: usize| {
-        if along.is_finite() && along / asked + EDGE_LINES > most as f64 { nice_step(along * 8.0 / WIDENED_LINES, asked) } else { asked }
-    };
+    let count = |lo: f64, hi: f64, step: f64| ((hi + step * 1e-9) / step).floor() - (lo / step).floor() + 1.0;
+    let (up, across) = (|s: f64| count(ext.min_x, ext.max_x, s), |s: f64| count(ext.min_y, ext.max_y, s));
+    let wider = |asked: f64, along: f64| if along.is_finite() { nice_step(along * 8.0 / WIDENED_LINES, asked) } else { asked };
     let asked = step;
-    let step = widened(asked, wide, MAX_UP_LINES);
+    let step = match own_y {
+        Some(_) if up(asked) > MAX_UP_LINES as f64 => wider(asked, ext.width()),
+        None if up(asked) > MAX_UP_LINES as f64 || up(asked) + across(asked) > MAX_ACROSS_LINES as f64 => wider(asked, span),
+        _ => asked,
+    };
     // The lines across keep the same step unless a Y step is given.
-    let step_y = own_y.map_or(step, |y| widened(y, tall, MAX_ACROSS_LINES));
+    let step_y = own_y.map_or(step, |y| if across(y) > MAX_ACROSS_LINES as f64 { wider(y, ext.height()) } else { y });
     if step > asked {
         crate::approximations::grid_step_widened(asked, step, MAX_UP_LINES);
     }

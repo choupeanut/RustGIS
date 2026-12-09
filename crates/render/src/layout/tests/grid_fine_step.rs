@@ -82,3 +82,38 @@ fn each_way_of_a_graticule_with_a_step_across_is_widened_over_its_own_length() {
     assert_eq!(said.len(), 1, "{said:?}");
     assert_eq!(said[0].loss, Some(LossCode::ChangedGridStep));
 }
+
+/// How many lines run up and across a graticule over `ext`, and the first step between those up.
+fn over(g: &Grid, ext: Extent) -> (usize, usize, Option<f64>) {
+    let mut lines = Vec::new();
+    graticule_lines(g, ext, false, &mut lines);
+    let up: Vec<f64> = lines.iter().filter(|l| l.2).filter_map(|l| l.0.first().map(|c| c.x)).collect();
+    (up.len(), lines.iter().filter(|l| !l.2).count(), up.windows(2).next().map(|w| w[1] - w[0]))
+}
+
+/// A step is widened only where the loop would cut it: the lines it draws are counted as it counts
+/// them, from the step's multiple at or below the edge to the one at or above the other.
+#[test]
+fn a_step_that_draws_all_its_lines_is_not_widened() {
+    use rustgis_data::loss::LossCode;
+    crate::approximations::take();
+    // -99° to 100° at 1° is 200 lines up, which the cap of 200 draws whole (and 3 across).
+    let fits = Extent { min_x: -99.0, min_y: -1.0, max_x: 100.0, max_y: 1.0 };
+    for g in [Grid { step: 1.0, step_y: Some(1.0), ..Grid::default() }, Grid { step: 1.0, ..Grid::default() }] {
+        assert_eq!(over(&g, fits), (200, 3, Some(1.0)), "{g:?}");
+        assert!(crate::approximations::take().is_empty(), "{g:?}");
+    }
+    // One more line up is 201: widened, and said.
+    let one_more = Extent { min_x: -100.0, ..fits };
+    let (up, _, first) = over(&Grid { step: 1.0, step_y: Some(1.0), ..Grid::default() }, one_more);
+    assert!(up < 200 && first.is_some_and(|s| s > 1.0), "{up} lines, {first:?}");
+    let said = crate::approximations::take();
+    assert!(said.len() == 1 && said[0].loss == Some(LossCode::ChangedGridStep), "{said:?}");
+    // Lines up and across that share a step share the budget of 400: 200 up and 251 across would be
+    // cut, as 200 and 181 are not.
+    let wide = Extent { min_x: 0.0, min_y: 0.0, max_x: 199.0, max_y: 180.0 };
+    assert_eq!(over(&Grid { step: 1.0, ..Grid::default() }, wide).2, Some(1.0));
+    let tall = Extent { max_y: 250.0, ..wide };
+    assert!(over(&Grid { step: 1.0, ..Grid::default() }, tall).2.is_some_and(|s| s > 1.0));
+    crate::approximations::take();
+}
