@@ -2651,7 +2651,10 @@ impl Renderer {
                 },
             ) if field == of => {
                 // A Graduated Colors edit belongs to a range: it stays only while the ranges do.
-                if breaks != ob || min != om {
+                // A project saved before a first bound below the smallest value kept that class open
+                // stored the smallest value: the same class as the open one.
+                let om = if ob.first().is_some_and(|b| b < om) { OPEN_BELOW } else { *om };
+                if breaks != ob || *min != om {
                     return;
                 }
                 class_labels.clone_from(ol);
@@ -5428,6 +5431,29 @@ mod tests {
         assert_eq!(labels_of(&manual(&[8.0])), ["6 – 8", "8 – 33"]);
         // A last bound past the largest value never reads backwards.
         assert_eq!(labels_of(&manual(&[10.0, 40.0])), ["6 – 10", "10 – 40"]);
+    }
+
+    #[test]
+    fn hand_edits_survive_applying_the_same_breaks_to_a_project_saved_with_a_closed_first_bound() {
+        let g = GeometryType::Polygon;
+        let base = Symbol::default_for(g, 0);
+        let d = heights(&[Some(6.0), Some(9.0), Some(16.0), Some(33.0)]);
+        let apply = || Renderer::graduated_manual(&d, &[], "height", &[5.0, 10.0, 20.0], Ramp::Ember, base).unwrap();
+        // What an earlier RustGIS saved: the first class closed at the data's smallest value.
+        let mut old = apply();
+        let red = Rgba::rgb(0xC0, 0x30, 0x20);
+        old.set_class_style(&ClassRef::Index(1), &ClassStyle { color: Some(red), label: Some("Low".into()), ..Default::default() }, g)
+            .unwrap();
+        if let Renderer::Graduated { min, .. } = &mut old {
+            *min = 6.0;
+        }
+        let mut again = apply();
+        again.carry_edits_from(&old, g);
+        assert_eq!(labels_of(&again), ["up to 5", "Low", "10 – 20", "20 – 33"]);
+        // Other breaks are another range: the edits go.
+        let mut other = Renderer::graduated_manual(&d, &[], "height", &[5.0, 12.0], Ramp::Ember, base).unwrap();
+        other.carry_edits_from(&old, g);
+        assert_eq!(labels_of(&other), ["up to 5", "5 – 12", "12 – 33"]);
     }
 
     #[test]
