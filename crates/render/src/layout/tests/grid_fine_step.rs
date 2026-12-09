@@ -59,3 +59,26 @@ fn hostile_graticule_steps_are_widened_within_the_caps() {
     }
     crate::approximations::take();
 }
+
+/// A graticule over a 1° wide, 40° tall frame: how many lines run up and across.
+fn narrow(g: &Grid) -> (usize, usize) {
+    let ext = Extent { min_x: 0.0, min_y: 0.0, max_x: 1.0, max_y: 40.0 };
+    let mut lines = Vec::new();
+    graticule_lines(g, ext, false, &mut lines);
+    (lines.iter().filter(|l| l.2).count(), lines.iter().filter(|l| !l.2).count())
+}
+
+#[test]
+fn each_way_of_a_graticule_with_a_step_across_is_widened_over_its_own_length() {
+    use rustgis_data::loss::LossCode;
+    crate::approximations::take();
+    // 0.01° over the frame's 1° width is 101 lines, which fit; the 40° it is tall don't matter to them.
+    assert_eq!(narrow(&Grid { step: 0.01, step_y: Some(1.0), ..Grid::default() }), (101, 41));
+    assert!(crate::approximations::take().is_empty(), "nothing widened, nothing said");
+    // Without a step across the lines keep one step both ways, widened over the longer side.
+    let (up, across) = narrow(&Grid { step: 0.01, ..Grid::default() });
+    assert!(up <= 41 && across <= 41, "{up} lines up, {across} across");
+    let said = crate::approximations::take();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert_eq!(said[0].loss, Some(LossCode::ChangedGridStep));
+}

@@ -13,6 +13,9 @@ pub(super) fn grid_label(g: &Grid, v: f64, lon: bool, step: f64) -> String {
 /// lines up unless a step across is set, #4019): a step that would take more is widened.
 const MAX_UP_LINES: usize = 200;
 const MAX_ACROSS_LINES: usize = 400;
+/// Lines a step takes beyond those between a frame's edges: the first starts below the frame and
+/// the last runs past it.
+const EDGE_LINES: f64 = 2.0;
 
 /// A graticule's lines over `ext` (longitude/latitude), each with its label.
 pub(super) fn graticule_lines(g: &Grid, ext: Extent, comma: bool, lines: &mut Vec<(Vec<Coord>, String, bool)>) {
@@ -26,20 +29,24 @@ pub(super) fn graticule_lines(g: &Grid, ext: Extent, comma: bool, lines: &mut Ve
         *[0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 45.0].iter().find(|s| span / **s <= 8.0).unwrap_or(&60.0)
     };
     // A step too fine for the frame would be cut off from its bottom and left, leaving the rest bare:
-    // widened to about `WIDENED_LINES` lines, as a measured grid's is, and said (#4068). (The first
-    // line starts below the frame and the last runs past it, hence the 2.)
-    let widen = |asked: f64, most: f64| {
-        if span.is_finite() && span / asked + 2.0 > most {
-            let widened = nice_step(span * 8.0 / WIDENED_LINES, asked);
-            crate::approximations::grid_step_widened(asked, widened);
-            widened
-        } else {
-            asked
-        }
+    // widened to about `WIDENED_LINES` lines, as a measured grid's is, and said (#4068). With a step
+    // across of its own, each way is measured along its own side; without, one step serves both, over
+    // the longer.
+    let own_y = g.step_y.filter(|y| *y > 0.0).map(|y| y.max(0.001));
+    let (wide, tall) = if own_y.is_some() { (ext.width(), ext.height()) } else { (span, span) };
+    let widened = |asked: f64, along: f64, most: usize| {
+        if along.is_finite() && along / asked + EDGE_LINES > most as f64 { nice_step(along * 8.0 / WIDENED_LINES, asked) } else { asked }
     };
-    let step = widen(step, MAX_UP_LINES as f64);
+    let asked = step;
+    let step = widened(asked, wide, MAX_UP_LINES);
     // The lines across keep the same step unless a Y step is given.
-    let step_y = g.step_y.filter(|y| *y > 0.0).map_or(step, |y| widen(y.max(0.001), MAX_ACROSS_LINES as f64));
+    let step_y = own_y.map_or(step, |y| widened(y, tall, MAX_ACROSS_LINES));
+    if step > asked {
+        crate::approximations::grid_step_widened(asked, step, MAX_UP_LINES);
+    }
+    if let Some(y) = own_y.filter(|y| step_y > *y) {
+        crate::approximations::grid_step_widened(y, step_y, MAX_ACROSS_LINES);
+    }
     // Lines run a little past the frame so they cross its edges rather than end on them.
     let pad = span * 0.02;
     let (lat0, lat1) = ((ext.min_y - pad).max(-89.9), (ext.max_y + pad).min(89.9));
