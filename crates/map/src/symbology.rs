@@ -1564,6 +1564,9 @@ impl Renderer {
         vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let breaks = breaks(&vals)?;
         let min = vals.first().copied().unwrap_or(0.0);
+        // A first bound below the smallest value leaves the first class empty: it stays open
+        // ("up to"), so its range never reads backwards (as `graduated_manual_within`).
+        let min = if breaks.first().is_some_and(|b| *b < min) { OPEN_BELOW } else { min };
         Ok(Self::graduated_on(ds, fi, method, ramp, base, breaks, min))
     }
 
@@ -5408,6 +5411,22 @@ mod tests {
         // The field must be there and numeric.
         assert!(Renderer::graduated_manual_open(&d, "nope", &[1.0], Ramp::Ember, base).is_err());
         assert!(Renderer::graduated_manual_open(&d, "name", &[1.0], Ramp::Ember, base).is_err());
+    }
+
+    #[test]
+    fn manual_classes_with_a_first_bound_below_the_smallest_value_stay_open_there() {
+        let base = Symbol::default_for(GeometryType::Polygon, 0);
+        let d = heights(&[Some(6.0), Some(9.0), Some(16.0), Some(33.0)]);
+        let manual = |b: &[f64]| Renderer::graduated_manual(&d, &[], "height", b, Ramp::Ember, base).unwrap();
+        // The first class is empty: it reads "up to 5", not "6 – 5".
+        let r = manual(&[5.0, 10.0, 20.0]);
+        assert_eq!(labels_of(&r), ["up to 5", "5 – 10", "10 – 20", "20 – 33"]);
+        assert!(matches!(&r, Renderer::Graduated { min, .. } if *min == OPEN_BELOW));
+        // A first bound at or above the smallest value closes the class there.
+        assert_eq!(labels_of(&manual(&[6.0, 10.0])), ["6 – 6", "6 – 10", "10 – 33"]);
+        assert_eq!(labels_of(&manual(&[8.0])), ["6 – 8", "8 – 33"]);
+        // A last bound past the largest value never reads backwards.
+        assert_eq!(labels_of(&manual(&[10.0, 40.0])), ["6 – 10", "10 – 40"]);
     }
 
     #[test]
