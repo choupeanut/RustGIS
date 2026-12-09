@@ -108,11 +108,13 @@ fn ten_85_and_centroidal_flowpaths_of_a_straight_slope() {
     assert!((first.x - 0.1005 + 0.01).abs() < 1e-12 && (last.x - 0.1005 + 0.085).abs() < 1e-12);
     // The centroid's foot is (0.05, 0), halfway between two vertices, so z is 101 there.
     let (_, len, up, dn, avg, first, last) = got[2];
-    close(len, 0.0505 * 6_378_137.0 * std::f64::consts::PI / 180.0);
-    close(up, 101.0);
+    // Found by a search along the geodesic, which resolves the nearest point to well under a millimetre.
+    let expect = 0.0505 * 6_378_137.0 * std::f64::consts::PI / 180.0;
+    assert!((len - expect).abs() < 1e-3, "{len} is not {expect}");
+    assert!((up - 101.0).abs() < 1e-6, "{up} is not 101");
     close(dn, 0.0);
-    close(avg, 100.0 * 101.0 / len);
-    assert!((first.x - 0.1005).abs() < 1e-12 && (last.x - 0.05).abs() < 1e-12 && last.y.abs() < 1e-12);
+    close(avg, 100.0 * up / len);
+    assert!((first.x - 0.1005).abs() < 1e-12 && (last.x - 0.05).abs() < 1e-8 && last.y.abs() < 1e-8);
     assert!(r.messages[0].starts_with("Measured 1 flowpath(s) of 'fp' on band 1 of 'dem': 3 segment(s) written."), "{:?}", r.messages);
     // The same line listed from its outlet gives the same rows.
     let l = Layers { data: vec![flowpath(false), basin()], dem: slope_dem(|c| 200.0 - 2.0 * c as f32) };

@@ -117,22 +117,54 @@ impl Profile {
         Some(Row { kind, line, length: b - a, up, dn })
     }
 
-    /// How far from the outlet the line comes nearest `c`: the foot of the perpendicular from it,
-    /// in a plane with longitude scaled by the cosine of its latitude.
+    /// How far from the outlet the line comes nearest `c`. The segment is the one nearest in a
+    /// plane with longitude scaled by the cosine of `c`'s latitude; the place on it is then found
+    /// on the segment's own geodesic, where `at` cuts, by a bounded search for the least distance
+    /// to `c`, so the cut lands on the point nearest `c`.
     fn nearest(&self, c: Coord) -> Option<f64> {
         let k = c.y.to_radians().cos().max(0.01);
-        let mut best: Option<(f64, f64)> = None;
-        for (w, d) in self.pts.windows(2).zip(&self.dist) {
+        let mut best: Option<(f64, usize)> = None;
+        for (j, w) in self.pts.windows(2).enumerate() {
             let [a, b] = w else { continue };
             let (vx, vy, wx, wy) = ((b.x - a.x) * k, b.y - a.y, (c.x - a.x) * k, c.y - a.y);
             let len2 = vx * vx + vy * vy;
             let t = if len2 > 0.0 { ((wx * vx + wy * vy) / len2).clamp(0.0, 1.0) } else { 0.0 };
             let off = (wx - t * vx).hypot(wy - t * vy);
             if best.is_none_or(|(o, _)| off < o) {
-                best = Some((off, d + rustgis_geom::wgs84_distance_m(*a, Coord::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t))));
+                best = Some((off, j));
             }
         }
-        best.map(|(_, at)| at)
+        let (_, j) = best?;
+        let (a, b) = (*self.pts.get(j)?, *self.pts.get(j + 1)?);
+        let (len, azimuth, _) = rustgis_geom::wgs84_inverse(a, b);
+        let from = |x: f64| rustgis_geom::wgs84_distance_m(c, rustgis_geom::wgs84_direct(a, azimuth, x).0);
+        // Golden-section search on [0, len]: the distance to `c` has one least along a segment.
+        // 80 rounds shrink the span by 1e-17, far past the metre.
+        let (mut lo, mut hi) = (0.0, len);
+        let g = (5f64.sqrt() - 1.0) / 2.0;
+        let (mut x1, mut x2) = (hi - g * (hi - lo), lo + g * (hi - lo));
+        let (mut f1, mut f2) = (from(x1), from(x2));
+        for _ in 0..80 {
+            if f1 < f2 {
+                hi = x2;
+                (x2, f2) = (x1, f1);
+                x1 = hi - g * (hi - lo);
+                f1 = from(x1);
+            } else {
+                lo = x1;
+                (x1, f1) = (x2, f2);
+                x2 = lo + g * (hi - lo);
+                f2 = from(x2);
+            }
+        }
+        // An end of the segment can be nearer than the least inside it.
+        let x = [(lo + hi) / 2.0, 0.0, len]
+            .into_iter()
+            .map(|x| (from(x), x))
+            .filter(|(f, _)| f.is_finite())
+            .min_by(|p, q| p.0.total_cmp(&q.0))?
+            .1;
+        Some(self.dist.get(j)? + x)
     }
 
     /// The segments of this flowpath, with the basin that holds its midpoint when there are any.
@@ -176,17 +208,43 @@ fn shape(g: &Geometry) -> Option<geo::MultiPolygon<f64>> {
     ))
 }
 
-/// The basins of a polygon layer's selected rows.
-fn basins_of(inp: &dyn Inputs, p: &Json, ds: &Dataset) -> Vec<Basin> {
-    selected_features(inp.selection(s(p, "basins")), ds)
-        .filter_map(|f| {
-            let g = f.geometry()?;
-            let shape = shape(g).filter(|_| !polygon_not_finite(g))?;
-            let e = g.extent();
-            let centroid = shape.centroid().map(|c| Coord::new(c.x(), c.y())).filter(|_| e.max_x - e.min_x <= MAX_SPAN_DEG);
-            Some(Basin { shape, centroid })
-        })
-        .collect()
+/// The basins of a polygon layer's selected rows, with a look at Cancel between them.
+fn basins_of(inp: &dyn Inputs, p: &Json, ds: &Dataset) -> Result<Vec<Basin>, String> {
+    let mut basins = Vec::new();
+    for f in selected_features(inp.selection(s(p, "basins")), ds) {
+        crate::control::check()?;
+        let Some(g) = f.geometry() else { continue };
+        let Some(shape) = shape(g).filter(|_| !polygon_not_finite(g)) else { continue };
+        let e = g.extent();
+        let centroid = shape.centroid().map(|c| Coord::new(c.x(), c.y())).filter(|_| e.max_x - e.min_x <= MAX_SPAN_DEG);
+        basins.push(Basin { shape, centroid });
+    }
+    Ok(basins)
+}
+
+/// Bytes the written rows keep, at most: for a flowpath of `vertices` points, its three rows' lines
+/// (each cut adds two points to the vertices between) and their fields and rows' headers.
+fn retained_bytes(flowpaths: usize, vertices: usize, rows: usize) -> u64 {
+    const POINT: u64 = std::mem::size_of::<Coord>() as u64;
+    const PER_ROW: u64 = 512;
+    let rows = rows as u64;
+    (vertices as u64)
+        .saturating_add((flowpaths as u64).saturating_mul(2))
+        .saturating_mul(POINT)
+        .saturating_mul(rows)
+        .saturating_add((flowpaths as u64).saturating_mul(rows).saturating_mul(PER_ROW))
+}
+
+/// Refuses a run whose rows would keep more than `limit` bytes (what the computer can give now,
+/// `memory::planned`), with a way out.
+fn within_budget(bytes: u64, limit: usize) -> Result<(), String> {
+    if bytes > limit as u64 {
+        return Err(format!(
+            "the segments of these flowpaths would take {} MB, more than this computer can give now: select fewer flowpaths, or split the layer",
+            bytes >> 20
+        ));
+    }
+    Ok(())
 }
 
 /// Measures the flowpaths of a line layer on a band of an elevation model.
@@ -217,10 +275,22 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
                 b.geometry_type.label()
             ));
         }
-        Some(basins_of(inp, p, b))
+        Some(basins_of(inp, p, b)?)
     };
 
     let target = rows(inp, p, "flowpath", ds);
+    // The rows' lines are kept until they are written: plan them before measuring, refuse past it.
+    let vertices = target
+        .iter()
+        .map(|&i| match ds.features.row(i).and_then(|f| f.geometry()) {
+            Some(Geometry::Line(parts)) => parts.iter().map(Vec::len).sum(),
+            _ => 0,
+        })
+        .fold(0usize, usize::saturating_add);
+    within_budget(
+        retained_bytes(target.len(), vertices, 2 + usize::from(basins.is_some())),
+        rustgis_data::memory::planned(256 << 20, usize::MAX, 1),
+    )?;
     crate::control::begin(target.len());
     let measured = crate::parallel::try_map(
         &target,
@@ -253,6 +323,7 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     let mut total = Tally::default();
     let (mut flowpaths, mut written) = (0usize, 0usize);
     for (i, rows, t) in measured {
+        crate::control::check()?;
         total.unusable += t.unusable;
         total.no_height += t.no_height;
         total.no_centroidal += t.no_centroidal;
@@ -512,6 +583,58 @@ mod tests {
             let got = rustgis_geom::wgs84_length_m(parts.first().map_or(&[], |l| l.as_slice()));
             assert!((got - len).abs() < 1.0, "LENGTH {len} but the line measures {got}");
         }
+    }
+
+    /// A centroid on the geodesic of a long segment, which bows away from its parallel: the
+    /// centroidal row ends on the centroid, not on the straight lon/lat chord's foot, ~199 m away.
+    #[test]
+    fn the_centroidal_cut_of_a_curved_segment_lands_on_the_geodesic() {
+        let transform = GeoTransform { origin_x: -1.0, origin_y: 60.5, pixel_width: 1.0, pixel_height: -1.0 };
+        let dem = Raster::new(
+            "dem",
+            12,
+            1,
+            vec![(0..12).map(|c| c as f32 * 10.0).collect()],
+            transform,
+            Crs::Epsg(4326),
+            Some(-9999.),
+            ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap();
+        let (a, b) = (Coord::new(0.0, 60.0), Coord::new(10.0, 60.0));
+        let (len, azimuth, _) = rustgis_geom::wgs84_inverse(a, b);
+        let mid = rustgis_geom::wgs84_direct(a, azimuth, len / 2.0).0;
+        let mut fp = Dataset::new("fp", GeometryType::Polyline, vec![]);
+        fp.push_next(Some(Geometry::Line(vec![vec![a, b]])), vec![]);
+        let ring = [
+            (mid.x - 1.0, mid.y - 1.0),
+            (mid.x + 1.0, mid.y - 1.0),
+            (mid.x + 1.0, mid.y + 1.0),
+            (mid.x - 1.0, mid.y + 1.0),
+            (mid.x - 1.0, mid.y - 1.0),
+        ]
+        .map(|(x, y)| Coord::new(x, y));
+        let mut basin = Dataset::new("b", GeometryType::Polygon, vec![]);
+        basin.push_next(Some(Geometry::Polygon(vec![vec![ring.to_vec()]])), vec![]);
+        let r = run(&World(fp, basin, dem), &serde_json::json!({"flowpath": "fp", "input": "dem", "basins": "b"})).unwrap();
+        let Output::Layer(out) = &r.output else { panic!("a layer") };
+        let rows: Vec<&Geometry> = out.features.iter().filter_map(|f| f.geometry.as_ref()).collect();
+        let Some(Geometry::Line(parts)) = rows.get(2) else { panic!("the centroidal row: {:?}", texts(&r)) };
+        let Some(end) = parts.first().and_then(|l| l.last()) else { panic!("a point") };
+        let off = rustgis_geom::wgs84_distance_m(*end, mid);
+        assert!(off < 1.0, "the cut is {off} m from the centroid: {end:?} not {mid:?}");
+    }
+
+    /// Rows are refused before they are measured when they would keep more than the budget, and
+    /// the way out is named; within it nothing is said.
+    #[test]
+    fn a_run_whose_rows_would_outgrow_the_budget_is_refused() {
+        let bytes = retained_bytes(100_000, 10_000_000, 3);
+        assert!(bytes > 400 << 20, "{bytes}");
+        let e = within_budget(bytes, 256 << 20).unwrap_err();
+        assert!(e.contains("select fewer flowpaths"), "{e}");
+        assert!(within_budget(retained_bytes(10, 1000, 3), 256 << 20).is_ok());
     }
 
     #[test]
