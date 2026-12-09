@@ -602,6 +602,19 @@ pub(crate) fn legend_shadow_left_out(name: &str, what: &str) {
     );
 }
 
+/// A map frame's graticule step of `asked` degrees was too fine for the frame, which would have
+/// taken more lines than a graticule draws, so it was drawn at `drawn` (#4068). One notice for all
+/// the frames, with the first step it was said for.
+pub(crate) fn grid_step_widened(asked: f64, drawn: f64) {
+    note_loss(
+        "\0graticule step widened".to_string(),
+        LossCode::ChangedGridStep,
+        format!(
+            "a graticule's step of {asked}° is too fine for its map frame, which it would take more than about 200 lines to cover, so it was drawn at {drawn}°; a larger step, or a smaller frame, keeps the step asked"
+        ),
+    );
+}
+
 /// Layer `name`'s drop shadow (#3734) falls mostly outside a legend row of it: its offset moves
 /// more than half of the swatch's shape out of the room the row gives it. Said as a dropped effect
 /// (#4109): the rows cut off what they don't show of it.

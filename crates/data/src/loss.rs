@@ -323,6 +323,12 @@ loss_codes! {
         "Positions were moved to fit the coordinate system they were written in, for example vertices beyond 85.05 degrees north or south in Web Mercator.",
         "Export in a coordinate system that holds the positions, such as WGS 84."
     ),
+    ChangedGridStep => (
+        "changed.grid-step",
+        Changed,
+        "A map frame's graticule was drawn at a wider step than asked, because its step was too fine for the frame: it would have taken more than about 200 lines each way.",
+        "Give the graticule a larger step, or draw it over a smaller frame, to keep the step asked.",
+    ),
     ApproximatedDatum => (
         "approximated.datum",
         Approximated,
