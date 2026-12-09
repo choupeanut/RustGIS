@@ -75,7 +75,7 @@ impl Profile {
         let mut dist = vec![0.0];
         for w in pts.windows(2) {
             if let [a, b] = w {
-                dist.push(dist.last().copied().unwrap_or(0.0) + rustgis_geom::wgs84_step_m(*a, *b));
+                dist.push(dist.last().copied().unwrap_or(0.0) + rustgis_geom::wgs84_distance_m(*a, *b));
             }
         }
         let length = dist.last().copied()?;
@@ -95,27 +95,17 @@ impl Profile {
         Some(if d1 > d0 { z0 + (z1 - z0) * (x - d0) / (d1 - d0) } else { z0 })
     }
 
-    /// The place `x` metres from the outlet, on the straight (in longitude and latitude) segment
-    /// that holds it, found with the same `wgs84_step_m` that measured the distances, so the cut
-    /// has the length asked for and `nearest`'s distance maps back to its own point.
+    /// The place `x` metres from the outlet, on the geodesic between the vertices that hold it.
+    /// Distances are those of `wgs84_distance_m`, so a cut is `wgs84_direct` along the same
+    /// geodesic, and any two points of one segment are as far apart as their distances differ.
     fn at(&self, x: f64) -> Option<Coord> {
         let after = self.dist.partition_point(|d| *d <= x);
         let j = after.checked_sub(1)?;
         let a = *self.pts.get(j)?;
         let Some(b) = self.pts.get(after) else { return Some(a) };
-        let want = x - *self.dist.get(j)?;
-        let place = |t: f64| Coord::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
-        // The step grows with t along a segment: bisect it (fixed 60 rounds, far below a metre).
-        let (mut lo, mut hi) = (0.0, 1.0);
-        for _ in 0..60 {
-            let mid = (lo + hi) / 2.0;
-            if rustgis_geom::wgs84_step_m(a, place(mid)) < want {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        Some(place((lo + hi) / 2.0))
+        let (_, azimuth, _) = rustgis_geom::wgs84_inverse(a, *b);
+        let at = rustgis_geom::wgs84_direct(a, azimuth, x - *self.dist.get(j)?).0;
+        at.is_finite().then_some(at)
     }
 
     /// The segment from `a` to `b` metres from the outlet.
@@ -139,7 +129,7 @@ impl Profile {
             let t = if len2 > 0.0 { ((wx * vx + wy * vy) / len2).clamp(0.0, 1.0) } else { 0.0 };
             let off = (wx - t * vx).hypot(wy - t * vy);
             if best.is_none_or(|(o, _)| off < o) {
-                best = Some((off, d + rustgis_geom::wgs84_step_m(*a, Coord::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t))));
+                best = Some((off, d + rustgis_geom::wgs84_distance_m(*a, Coord::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t))));
             }
         }
         best.map(|(_, at)| at)
@@ -493,6 +483,35 @@ mod tests {
         let Some(end) = line.last() else { panic!("a point") };
         let off = rustgis_geom::wgs84_distance_m(*end, Coord::new(0.0, 55.0));
         assert!(off < 1.0, "the cut is {off} m from the centroid: {end:?}");
+    }
+
+    /// A long east-west flowpath at 60°N, a geodesic that bows away from the parallel: the cuts of
+    /// its rows sit on that geodesic, so each row's LENGTH is the length of its own geometry.
+    #[test]
+    fn the_cuts_of_a_long_segment_are_on_its_geodesic() {
+        let transform = GeoTransform { origin_x: -1.0, origin_y: 60.5, pixel_width: 1.0, pixel_height: -1.0 };
+        let dem = Raster::new(
+            "dem",
+            12,
+            1,
+            vec![(0..12).map(|c| c as f32 * 10.0).collect()],
+            transform,
+            Crs::Epsg(4326),
+            Some(-9999.),
+            ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap();
+        let mut fp = Dataset::new("fp", GeometryType::Polyline, vec![]);
+        fp.push_next(Some(Geometry::Line(vec![vec![Coord::new(0.0, 60.0), Coord::new(10.0, 60.0)]])), vec![]);
+        let r = run_on_layers(&Layers(fp, dem)).unwrap();
+        let Output::Layer(out) = &r.output else { panic!("a layer") };
+        assert_eq!(out.features.len(), 2, "{:?}", texts(&r));
+        for f in out.features.iter() {
+            let (Some(Geometry::Line(parts)), Some(Value::Float(len))) = (&f.geometry, f.attrs.get(2)) else { panic!("a line") };
+            let got = rustgis_geom::wgs84_length_m(parts.first().map_or(&[], |l| l.as_slice()));
+            assert!((got - len).abs() < 1.0, "LENGTH {len} but the line measures {got}");
+        }
     }
 
     #[test]
