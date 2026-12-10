@@ -47,6 +47,17 @@ fn a_line_given_a_length_alone_is_that_long() {
         near(e.w.hypot(e.h), 60.0);
     }
 
+    // The shortest length keeps its distance: no side of its box is raised to the smallest an element has.
+    for name in ["horizontal", "vertical", "falling", "rising"] {
+        let (_, e) = added("landscape", "line", json!({"dir": name, "length": 0.1})).unwrap();
+        let (w, h) = match name {
+            "horizontal" => (e.w, 0.0),
+            "vertical" => (0.0, e.h),
+            _ => (e.w, e.h),
+        };
+        near(w.hypot(h), 0.1);
+    }
+
     // Longer than the page is wide: the page's width doesn't shorten it.
     let (_, e) = added("portrait", "line", json!({"length": 250})).unwrap();
     near(e.w, 250.0);
@@ -67,12 +78,16 @@ fn a_length_that_cannot_be_used_is_refused_and_changes_nothing() {
     s.run("layout.new", &json!({"name": "t", "page": "a4", "template": "blank"})).unwrap();
     let (before, depth) = (s.project.layouts[0].clone(), s.undo_depth());
     let cases = [
-        (json!({"length": 0}), "length is more than 0 mm and up to 5000 mm"),
-        (json!({"length": -5}), "length is more than 0 mm and up to 5000 mm"),
-        (json!({"length": 5001}), "length is more than 0 mm and up to 5000 mm"),
-        (json!({"length": 1e300}), "length is more than 0 mm and up to 5000 mm"),
-        (json!({"angle": 30, "length": 5001}), "length is more than 0 mm and up to 5000 mm"),
-        (json!({"angle": 30, "length": 0}), "length is more than 0 mm and up to 5000 mm"),
+        (json!({"dir": "falling", "length": 0.08}), "length is 0.1 mm or more and up to 5000 mm"),
+        (json!({"dir": "rising", "length": 0.09}), "length is 0.1 mm or more and up to 5000 mm"),
+        (json!({"length": 0.05}), "length is 0.1 mm or more and up to 5000 mm"),
+        (json!({"angle": 45, "length": 0.05}), "length is 0.1 mm or more and up to 5000 mm"),
+        (json!({"length": 0}), "length is 0.1 mm or more and up to 5000 mm"),
+        (json!({"length": -5}), "length is 0.1 mm or more and up to 5000 mm"),
+        (json!({"length": 5001}), "length is 0.1 mm or more and up to 5000 mm"),
+        (json!({"length": 1e300}), "length is 0.1 mm or more and up to 5000 mm"),
+        (json!({"angle": 30, "length": 5001}), "length is 0.1 mm or more and up to 5000 mm"),
+        (json!({"angle": 30, "length": 0}), "length is 0.1 mm or more and up to 5000 mm"),
         (json!({"length": "abc"}), "length is a number of mm"),
         (json!({"length": 50, "w": 30}), "give a line a length or a w and h, not both"),
         (json!({"length": 50, "h": 30}), "give a line a length or a w and h, not both"),

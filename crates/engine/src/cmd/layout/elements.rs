@@ -165,6 +165,11 @@ pub(in crate::cmd::layout) fn place(p: &Value, l: &Layout, (dx, dy, dw, dh): (f6
     Ok((x, y, w, h))
 }
 
+/// The shortest and the longest `length` (mm) `layout.addElement` gives a line. The shortest is the
+/// least that keeps a diagonal's box above [`MIN_ELEMENT_MM`] a side (0.0972), so no side is raised
+/// and the line is as long as asked.
+const LINE_LENGTH_MM: (f64, f64) = (0.1, 5000.0);
+
 /// A diagonal line's default box is this much as high as it is wide.
 const DIAGONAL_ASPECT: f64 = 0.6;
 
@@ -872,10 +877,11 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             let dash = element_dash(p)?.flatten();
             let len = (pw.min(ph) * 0.4).max(10.0);
             let name = if head == LineHead::None { "Line" } else { "Arrow" };
-            // Held to the same range with or without an angle: line_at_angle would clamp past it.
+            // Held to the same range with or without an angle: line_at_angle would change a length
+            // outside it.
             let given_length = given_num(p, "length", "a number of mm")?;
-            if given_length.is_some_and(|n| n <= 0.0 || n > 5000.0) {
-                return Err("length is more than 0 mm and up to 5000 mm".into());
+            if given_length.is_some_and(|n| n < LINE_LENGTH_MM.0 || n > LINE_LENGTH_MM.1) {
+                return Err("length is 0.1 mm or more and up to 5000 mm".into());
             }
             // At an angle, centred on the page unless x or y moves it; else the box is the
             // direction's, with room either side of a level or upright line to pick it up by.
