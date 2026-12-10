@@ -2736,7 +2736,7 @@ coordinate system (a length measured in a projected plane differs by the project
 Heights are those of the cell under each vertex, read as metres and interpolated along the line
 between vertices; the model is not resampled. The basin's centroid is taken in longitude and
 latitude, which is close for a basin well under a few degrees wide, and the nearest point on the
-flowpath is found with longitude scaled by the cosine of the centroid's latitude.
+flowpath is found on the ellipsoid, along each segment's geodesic.
 
 What can't be measured is left out and counted: a feature that isn't one line of two or more
 points, one wider than 180° of longitude, with no length, with fewer than two points on the model,

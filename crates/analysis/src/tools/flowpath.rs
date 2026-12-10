@@ -8,7 +8,8 @@
 //! cell under each vertex, interpolated along the line between vertices.
 //!
 //! The work is per flowpath, on the shared threads, with a look at Cancel between flowpaths; one
-//! flowpath is measured without a look, a single pass over its vertices.
+//! flowpath is measured without a look: a pass over its vertices, a search of the segments that
+//! can be nearest its basin's centroid, and one scan of the basin extents.
 use super::*;
 use geo::Centroid;
 use rustgis_data::loss::{LossCode, LossMessage};
@@ -132,34 +133,52 @@ impl Profile {
     /// The segment from `a` to `b` metres from the outlet.
     fn segment(&self, kind: &'static str, a: f64, b: f64) -> Option<Row> {
         let (dn, up) = (self.height(a)?, self.height(b)?);
-        let mut line = vec![self.at(a)?];
-        line.extend(self.pts.iter().zip(&self.dist).filter(|(_, d)| **d > a && **d < b).map(|(c, _)| *c));
+        // The vertices strictly between `a` and `b`, found in the sorted distances, so the line is
+        // allocated once at its size.
+        let (from, to) = (self.dist.partition_point(|d| *d <= a), self.dist.partition_point(|d| *d < b));
+        let inside = self.pts.get(from..to.max(from)).unwrap_or(&[]);
+        let mut line = Vec::with_capacity(inside.len() + 2);
+        line.push(self.at(a)?);
+        line.extend_from_slice(inside);
         line.push(self.at(b)?);
         Some(Row { kind, line, length: b - a, up, dn })
     }
 
-    /// How far from the outlet the line comes nearest `c`. The segment is the one nearest in a
-    /// plane with longitude scaled by the cosine of `c`'s latitude; the place on it is then found
-    /// on the segment's own geodesic, where `at` cuts, by a bounded search for the least distance
-    /// to `c`, so the cut lands on the point nearest `c`.
+    /// How far from the outlet the line comes nearest `c`, on the geodesics `at` cuts along.
+    /// Each segment's least distance to `c` is at least half of (its ends' distances to `c` less
+    /// its length), so the segments are searched from the lowest such bound up, until the bound
+    /// passes the nearest place found: the answer is the nearest over every segment, not one
+    /// chosen in a plane, where a long segment's bow away from its parallel would mislead.
     fn nearest(&self, c: Coord) -> Option<f64> {
-        let k = c.y.to_radians().cos().max(0.01);
-        let mut best: Option<(f64, usize)> = None;
-        for (j, w) in self.pts.windows(2).enumerate() {
-            let [a, b] = w else { continue };
-            let (vx, vy, wx, wy) = ((b.x - a.x) * k, b.y - a.y, (c.x - a.x) * k, c.y - a.y);
-            let len2 = vx * vx + vy * vy;
-            let t = if len2 > 0.0 { ((wx * vx + wy * vy) / len2).clamp(0.0, 1.0) } else { 0.0 };
-            let off = (wx - t * vx).hypot(wy - t * vy);
-            if best.is_none_or(|(o, _)| off < o) {
-                best = Some((off, j));
+        let to_c: Vec<f64> = self.pts.iter().map(|p| rustgis_geom::wgs84_distance_m(c, *p)).collect();
+        // The nearest vertex is the first answer to beat.
+        let mut best =
+            to_c.iter().zip(&self.dist).filter(|(f, _)| f.is_finite()).map(|(f, d)| (*f, *d)).min_by(|p, q| p.0.total_cmp(&q.0))?;
+        let mut bounds: Vec<(f64, usize)> = (0..self.pts.len().saturating_sub(1))
+            .filter_map(|j| {
+                let len = self.dist.get(j + 1)? - self.dist.get(j)?;
+                let bound = ((to_c.get(j)? + to_c.get(j + 1)? - len) / 2.0).max(0.0);
+                bound.is_finite().then_some((bound, j))
+            })
+            .collect();
+        bounds.sort_by(|p, q| p.0.total_cmp(&q.0));
+        for (bound, j) in bounds {
+            if bound >= best.0 {
+                break;
+            }
+            if let Some((f, x)) = self.nearest_on(j, c).filter(|(f, _)| *f < best.0) {
+                best = (f, self.dist.get(j)? + x);
             }
         }
-        let (_, j) = best?;
+        Some(best.1)
+    }
+
+    /// The least distance to `c` along segment `j`'s geodesic and how far along it that is, by a
+    /// bounded golden-section search (the distance has one least along a segment) and its ends.
+    fn nearest_on(&self, j: usize, c: Coord) -> Option<(f64, f64)> {
         let (a, b) = (*self.pts.get(j)?, *self.pts.get(j + 1)?);
         let (len, azimuth, _) = rustgis_geom::wgs84_inverse(a, b);
         let from = |x: f64| rustgis_geom::wgs84_distance_m(c, rustgis_geom::wgs84_direct(a, azimuth, x).0);
-        // Golden-section search on [0, len]: the distance to `c` has one least along a segment.
         // 80 rounds shrink the span by 1e-17, far past the metre.
         let (mut lo, mut hi) = (0.0, len);
         let g = (5f64.sqrt() - 1.0) / 2.0;
@@ -179,13 +198,7 @@ impl Profile {
             }
         }
         // An end of the segment can be nearer than the least inside it.
-        let x = [(lo + hi) / 2.0, 0.0, len]
-            .into_iter()
-            .map(|x| (from(x), x))
-            .filter(|(f, _)| f.is_finite())
-            .min_by(|p, q| p.0.total_cmp(&q.0))?
-            .1;
-        Some(self.dist.get(j)? + x)
+        [(lo + hi) / 2.0, 0.0, len].into_iter().map(|x| (from(x), x)).filter(|(f, _)| f.is_finite()).min_by(|p, q| p.0.total_cmp(&q.0))
     }
 
     /// The segments of this flowpath, with the basin that holds its midpoint when there are any.
@@ -291,6 +304,9 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     r.require_coordinates()?;
     let bands = zonal_bands(p.get("band").unwrap_or(&Json::Null), r.band_count())?;
     let [band] = bands.as_slice() else { return Err("choose one band of elevations".into()) };
+    if p.get("basins").is_some_and(|v| !v.is_string() && !v.is_null()) {
+        return Err("basins must be the name of a polygon layer".into());
+    }
     let basins = if s(p, "basins").trim().is_empty() {
         None
     } else {
@@ -318,8 +334,10 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             _ => 0,
         })
         .fold(0usize, usize::saturating_add);
+    // The basin index (row, extent and centroid of each basin) is held for the run too.
+    let index = basins.as_ref().map_or(0, |b| b.list.len()).saturating_mul(std::mem::size_of::<Basin>()) as u64;
     within_budget(
-        retained_bytes(target.len(), vertices, 2 + usize::from(basins.is_some())),
+        retained_bytes(target.len(), vertices, 2 + usize::from(basins.is_some())).saturating_add(index),
         rustgis_data::memory::planned(256 << 20, usize::MAX, 1),
     )?;
     crate::control::begin(target.len());
@@ -553,6 +571,41 @@ mod tests {
         assert_eq!(texts(&r).len(), 1, "{:?}", texts(&r));
         let Output::Layer(out) = &r.output else { panic!("a layer") };
         assert_eq!(out.features.len(), 3);
+    }
+
+    /// A flowpath whose nearer leg to the centroid isn't the nearest in a lon/lat plane: the long
+    /// first leg bows north toward the centroid, the last leg runs nearer it on the map. The
+    /// centroidal row ends on the first leg, at the centroid, not ~5.5 km away on the last one.
+    #[test]
+    fn the_centroidal_cut_takes_the_leg_nearest_on_the_ellipsoid() {
+        let transform = GeoTransform { origin_x: -1.0, origin_y: 61.0, pixel_width: 0.01, pixel_height: -0.01 };
+        let cells = (0..200u32).flat_map(|row| (0..1200u32).map(move |col| col as f32 + 10.0 * (200.0 - row as f32))).collect();
+        let dem = Raster::new("dem", 1200, 200, vec![cells], transform, Crs::Epsg(4326), Some(-9999.), ColorHint::Gray, "Float32").unwrap();
+        let line = [(0.0, 60.0), (10.0, 60.0), (10.0, 60.05), (0.0, 60.05)].map(|(x, y)| Coord::new(x, y));
+        let mut fp = Dataset::new("fp", GeometryType::Polyline, vec![]);
+        fp.push_next(Some(Geometry::Line(vec![line.to_vec()])), vec![]);
+        let centroid = Coord::new(5.0, 60.094657);
+        let (y0, y1) = (centroid.y - 0.5, centroid.y + 0.5);
+        let ring = [(-1.0, y0), (11.0, y0), (11.0, y1), (-1.0, y1), (-1.0, y0)].map(|(x, y)| Coord::new(x, y));
+        let mut b = Dataset::new("b", GeometryType::Polygon, vec![]);
+        b.push_next(Some(Geometry::Polygon(vec![vec![ring.to_vec()]])), vec![]);
+        let r = run(&World(fp, b, dem), &serde_json::json!({"flowpath": "fp", "input": "dem", "basins": "b"})).unwrap();
+        let Output::Layer(out) = &r.output else { panic!("a layer") };
+        let rows: Vec<&Geometry> = out.features.iter().filter_map(|f| f.geometry.as_ref()).collect();
+        let Some(Geometry::Line(parts)) = rows.get(2) else { panic!("the centroidal row: {:?}", texts(&r)) };
+        let Some(line) = parts.first() else { panic!("a line") };
+        let Some(end) = line.last() else { panic!("a point") };
+        let off = rustgis_geom::wgs84_distance_m(*end, centroid);
+        assert!(off < 100.0, "the cut is {off} m from the centroid: {end:?}");
+        assert_eq!(line.len(), 2, "the outlet and the cut on the first leg: {line:?}");
+    }
+
+    /// A `basins` value that isn't a layer name is refused, not read as no basins.
+    #[test]
+    fn basins_that_are_not_a_name_are_refused() {
+        let l = Layers(flowpaths(vec![]), dem(|c| 100.0 - c as f32));
+        let e = run(&l, &serde_json::json!({"flowpath": "fp", "input": "dem", "basins": 3})).unwrap_err();
+        assert!(e.contains("basins must be the name"), "{e}");
     }
 
     /// A basin with no geometry is left out and counted; the others are still used.
