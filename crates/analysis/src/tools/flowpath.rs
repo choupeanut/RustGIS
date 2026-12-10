@@ -19,6 +19,10 @@ use rustgis_data::raster::Raster;
 /// measures below, which cut and compare in longitude and latitude, would go the long way round.
 const MAX_SPAN_DEG: f64 = 180.0;
 
+/// Bytes a flowpath holds per vertex while it is measured: its point, height, distance, distance
+/// to the centroid and the bound of the segment it starts (16 + 16 + 8 + 8 + 16), rounded up.
+const SCRATCH_PER_VERTEX: usize = 80;
+
 /// One written segment of a flowpath, from the outlet up.
 struct Row {
     kind: &'static str,
@@ -327,13 +331,13 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
 
     let target = rows(inp, p, "flowpath", ds);
     // The rows' lines are kept until they are written: plan them before measuring, refuse past it.
-    let vertices = target
+    let (vertices, longest) = target
         .iter()
         .map(|&i| match ds.features.row(i).and_then(|f| f.geometry()) {
-            Some(Geometry::Line(parts)) => parts.iter().map(Vec::len).sum(),
+            Some(Geometry::Line(parts)) => parts.iter().map(Vec::len).fold(0usize, usize::saturating_add),
             _ => 0,
         })
-        .fold(0usize, usize::saturating_add);
+        .fold((0usize, 0usize), |(sum, most), n| (sum.saturating_add(n), most.max(n)));
     // The basin index (row, extent and centroid of each basin) is held for the run too.
     let index = basins.as_ref().map_or(0, |b| b.list.len()).saturating_mul(std::mem::size_of::<Basin>()) as u64;
     within_budget(
@@ -341,9 +345,12 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         rustgis_data::memory::planned(256 << 20, usize::MAX, 1),
     )?;
     crate::control::begin(target.len());
-    let measured = crate::parallel::try_map(
+    // A flowpath being measured holds its vertices, heights, distances and the centroid search's
+    // bounds on its thread: as many threads as the scratch budget holds for the longest one.
+    let threads = crate::parallel::threads_for_scratch(target.len(), 256, longest.saturating_mul(SCRATCH_PER_VERTEX));
+    let measured = crate::parallel::try_map_on(
         &target,
-        256,
+        threads,
         || (),
         |_, _, &i| {
             let mut tally = Tally::default();
