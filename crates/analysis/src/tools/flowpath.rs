@@ -30,6 +30,8 @@ struct Row {
     length: f64,
     up: f64,
     dn: f64,
+    /// An end's height was interpolated across vertices with no height.
+    bridged: bool,
 }
 
 /// What one flowpath didn't give, counted.
@@ -39,6 +41,7 @@ struct Tally {
     no_height: usize,
     no_centroidal: usize,
     rising: usize,
+    bridged: usize,
 }
 
 /// A basin by its row in the basin layer, with its extent and its centroid, `None` where it can't
@@ -114,11 +117,14 @@ impl Profile {
 
     /// The height `x` metres from the outlet: linear between the nearest vertices with a height on
     /// either side; `None` where there is no such vertex.
-    fn height(&self, x: f64) -> Option<f64> {
-        let known = || self.dist.iter().zip(&self.z).filter_map(|(d, z)| z.map(|z| (*d, z)));
-        let (d0, z0) = known().rfind(|(d, _)| *d <= x)?;
-        let (d1, z1) = known().find(|(d, _)| *d >= x)?;
-        Some(if d1 > d0 { z0 + (z1 - z0) * (x - d0) / (d1 - d0) } else { z0 })
+    /// The second value is whether a vertex with no height lies between those two, so the height
+    /// was bridged across a no-data gap.
+    fn height(&self, x: f64) -> Option<(f64, bool)> {
+        let known = || self.dist.iter().zip(&self.z).enumerate().filter_map(|(i, (d, z))| z.map(|z| (i, *d, z)));
+        let (i0, d0, z0) = known().rfind(|(_, d, _)| *d <= x)?;
+        let (i1, d1, z1) = known().find(|(_, d, _)| *d >= x)?;
+        let z = if d1 > d0 { z0 + (z1 - z0) * (x - d0) / (d1 - d0) } else { z0 };
+        Some((z, i1.saturating_sub(i0) > 1))
     }
 
     /// The place `x` metres from the outlet, on the geodesic between the vertices that hold it.
@@ -136,7 +142,7 @@ impl Profile {
 
     /// The segment from `a` to `b` metres from the outlet.
     fn segment(&self, kind: &'static str, a: f64, b: f64) -> Option<Row> {
-        let (dn, up) = (self.height(a)?, self.height(b)?);
+        let ((dn, dn_bridged), (up, up_bridged)) = (self.height(a)?, self.height(b)?);
         // The vertices strictly between `a` and `b`, found in the sorted distances, so the line is
         // allocated once at its size.
         let (from, to) = (self.dist.partition_point(|d| *d <= a), self.dist.partition_point(|d| *d < b));
@@ -145,7 +151,7 @@ impl Profile {
         line.push(self.at(a)?);
         line.extend_from_slice(inside);
         line.push(self.at(b)?);
-        Some(Row { kind, line, length: b - a, up, dn })
+        Some(Row { kind, line, length: b - a, up, dn, bridged: dn_bridged || up_bridged })
     }
 
     /// How far from the outlet the line comes nearest `c`, on the geodesics `at` cuts along.
@@ -212,6 +218,7 @@ impl Profile {
         let mut take = |row: Option<Row>, tally: &mut Tally| match row {
             Some(row) => {
                 tally.rising += usize::from(row.up <= row.dn);
+                tally.bridged += usize::from(row.bridged);
                 rows.push(row);
             }
             None => tally.no_height += 1,
@@ -384,6 +391,7 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         total.no_height += t.no_height;
         total.no_centroidal += t.no_centroidal;
         total.rising += t.rising;
+        total.bridged += t.bridged;
         flowpaths += usize::from(!rows.is_empty());
         for row in rows {
             written += 1;
@@ -436,6 +444,15 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     )];
     if total.rising > 0 {
         messages.push(format!("{} flowpath segment(s) don't fall from their upstream to their downstream end (AVG_SLOPE is 0 or negative): fill the elevation model's depressions first", total.rising));
+    }
+    if total.bridged > 0 {
+        losses.push(LossMessage {
+            code: LossCode::ApproximatedNoDataGap,
+            text: format!(
+                "{} segment(s) have an end whose height was interpolated across no-data cells of '{raster}', from the nearest vertices with a height on either side",
+                total.bridged
+            ),
+        });
     }
     if let Some((fw, fh)) = r.overview {
         losses.push(LossMessage {
@@ -760,10 +777,16 @@ mod tests {
     fn a_height_off_the_model_drops_its_segment_and_a_level_stretch_is_said() {
         // No-data at 10% of the way (the vertex of column 9 from the outlet, column 1 from the head).
         let r = run_on_layers(&Layers(flowpaths(vec![]), dem(|c| if c == 9 { -9999.0 } else { 100.0 - c as f32 }))).unwrap();
-        assert!(r.losses.is_empty(), "{:?}", texts(&r));
-        // The no-data vertex is bridged by its neighbours, so the heights there are still read.
+        // The no-data vertex is bridged by its neighbours, so the heights there are still read,
+        // and the 10-85 row, whose downstream end is there, is said as approximated.
+        assert_eq!(r.losses.len(), 1, "{:?}", texts(&r));
+        assert_eq!(r.losses[0].code, LossCode::ApproximatedNoDataGap);
+        assert!(r.losses[0].text.starts_with("1 segment(s) have an end whose height was interpolated"), "{:?}", texts(&r));
         let Output::Layer(out) = &r.output else { panic!("a layer") };
         assert_eq!(out.features.len(), 2);
+        // A no-data vertex inside a row, away from its ends, approximates neither end.
+        let r = run_on_layers(&Layers(flowpaths(vec![]), dem(|c| if c == 5 { -9999.0 } else { 100.0 - c as f32 }))).unwrap();
+        assert!(r.losses.is_empty(), "{:?}", texts(&r));
         // No-data at the outlet end: the segments that start there can't be measured.
         let r = run_on_layers(&Layers(flowpaths(vec![]), dem(|c| if c == 10 { -9999.0 } else { 100.0 - c as f32 }))).unwrap();
         assert_eq!(texts(&r), ["1 segment(s) were left out because a height they need is off the elevation model or no-data"]);
