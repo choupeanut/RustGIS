@@ -1,6 +1,7 @@
 //! Adding and duplicating elements, and the style shapes share.
 
 use super::*;
+use rustgis_map::layout::LINE_BOX_MM;
 
 /// Copies an element, offset a little so the copy shows, on top of the others.
 pub(in crate::cmd::layout) fn duplicate_element(s: &mut Session, p: &Value) -> CmdResult {
@@ -164,15 +165,19 @@ pub(in crate::cmd::layout) fn place(p: &Value, l: &Layout, (dx, dy, dw, dh): (f6
     Ok((x, y, w, h))
 }
 
+/// A diagonal line's default box is this much as high as it is wide.
+const DIAGONAL_ASPECT: f64 = 0.6;
+
 /// The box (width, height in mm) of a line `length` mm long along `dir`: a level or upright line's is
-/// [`LINE_BOX_MM`] across, a diagonal's keeps the default shape (height 0.6 of its width).
+/// [`LINE_BOX_MM`] across, a diagonal's keeps the default shape ([`DIAGONAL_ASPECT`]).
 fn line_box(dir: LineDir, length: f64) -> (f64, f64) {
     let (w, h) = match dir {
-        LineDir::Horizontal => (length, rustgis_map::layout::LINE_BOX_MM),
-        LineDir::Vertical => (rustgis_map::layout::LINE_BOX_MM, length),
+        LineDir::Horizontal => (length, LINE_BOX_MM),
+        LineDir::Vertical => (LINE_BOX_MM, length),
         LineDir::Falling | LineDir::Rising => {
-            let w = length / 1.36_f64.sqrt();
-            (w, w * 0.6)
+            // The diagonal is the hypotenuse of a box of width w and height w * DIAGONAL_ASPECT.
+            let w = length / DIAGONAL_ASPECT.hypot(1.0);
+            (w, w * DIAGONAL_ASPECT)
         }
     };
     (w.max(MIN_ELEMENT_MM), h.max(MIN_ELEMENT_MM))
@@ -867,6 +872,11 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             let dash = element_dash(p)?.flatten();
             let len = (pw.min(ph) * 0.4).max(10.0);
             let name = if head == LineHead::None { "Line" } else { "Arrow" };
+            // Held to the same range with or without an angle: line_at_angle would clamp past it.
+            let given_length = given_num(p, "length", "a number of mm")?;
+            if given_length.is_some_and(|n| n <= 0.0 || n > 5000.0) {
+                return Err("length is more than 0 mm and up to 5000 mm".into());
+            }
             // At an angle, centred on the page unless x or y moves it; else the box is the
             // direction's, with room either side of a level or upright line to pick it up by.
             let (rect, dir, head) = match given_num(p, "angle", "a number of degrees")? {
@@ -875,12 +885,8 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
                     if p.get("dir").is_some_and(|v| !v.is_null()) {
                         return Err("give a line a dir or an angle, not both".into());
                     }
-                    let length = given_num(p, "length", "a number of mm")?.unwrap_or(len);
-                    if length <= 0.0 {
-                        return Err("length is more than 0 mm".into());
-                    }
                     // The box is exact for the angle and length: place() would resize it.
-                    let ((x, y, w, h), dir, head) = line_at_angle((pw / 2.0, ph / 2.0), length, angle, head);
+                    let ((x, y, w, h), dir, head) = line_at_angle((pw / 2.0, ph / 2.0), given_length.unwrap_or(len), angle, head);
                     let (x, y) = (f(p, "x").unwrap_or(x), f(p, "y").unwrap_or(y));
                     if x.abs() > 5000.0 || y.abs() > 5000.0 {
                         return Err("element positions are up to 5000 mm".into());
@@ -889,11 +895,8 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
                 }
                 None => {
                     let dir = line_dir(p, LineDir::Horizontal)?;
-                    if let Some(length) = given_num(p, "length", "a number of mm")? {
+                    if let Some(length) = given_length {
                         // A length sizes the line itself, so a w or h as well would be overruled.
-                        if length <= 0.0 || length > 5000.0 {
-                            return Err("length is more than 0 mm and up to 5000 mm".into());
-                        }
                         if ["w", "h"].iter().any(|k| p.get(k).is_some_and(|v| !v.is_null())) {
                             return Err("give a line a length or a w and h, not both".into());
                         }
@@ -906,9 +909,9 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
                         ((x, y, w, h), dir, head)
                     } else {
                         let (w, h) = match dir {
-                            LineDir::Horizontal => (len, 6.0),
-                            LineDir::Vertical => (6.0, len),
-                            LineDir::Falling | LineDir::Rising => (len, len * 0.6),
+                            LineDir::Horizontal => (len, LINE_BOX_MM),
+                            LineDir::Vertical => (LINE_BOX_MM, len),
+                            LineDir::Falling | LineDir::Rising => (len, len * DIAGONAL_ASPECT),
                         };
                         (place(p, l, ((pw - w) / 2.0, (ph - h) / 2.0, w, h))?, dir, head)
                     }

@@ -71,6 +71,8 @@ fn a_length_that_cannot_be_used_is_refused_and_changes_nothing() {
         (json!({"length": -5}), "length is more than 0 mm and up to 5000 mm"),
         (json!({"length": 5001}), "length is more than 0 mm and up to 5000 mm"),
         (json!({"length": 1e300}), "length is more than 0 mm and up to 5000 mm"),
+        (json!({"angle": 30, "length": 5001}), "length is more than 0 mm and up to 5000 mm"),
+        (json!({"angle": 30, "length": 0}), "length is more than 0 mm and up to 5000 mm"),
         (json!({"length": "abc"}), "length is a number of mm"),
         (json!({"length": 50, "w": 30}), "give a line a length or a w and h, not both"),
         (json!({"length": 50, "h": 30}), "give a line a length or a w and h, not both"),
