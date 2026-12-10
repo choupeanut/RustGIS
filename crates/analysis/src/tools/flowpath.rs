@@ -36,10 +36,31 @@ struct Tally {
     rising: usize,
 }
 
-/// A basin's shape and centroid, `None` where it can't be placed.
+/// A basin by its row in the basin layer, with its extent and its centroid, `None` where it can't
+/// be placed. Its rings stay in the layer: a basin is turned into a shape only when its extent
+/// holds a flowpath's midpoint, so no second copy of the layer is kept.
 struct Basin {
-    shape: geo::MultiPolygon<f64>,
+    row: usize,
+    extent: Extent,
     centroid: Option<Coord>,
+}
+
+/// The basins of a layer, and the layer that holds their rings.
+struct Basins<'a> {
+    ds: &'a Dataset,
+    list: Vec<Basin>,
+}
+
+impl Basins<'_> {
+    /// The centroid of the first basin that holds `m`, `None` when none does or it can't be placed.
+    fn centroid_holding(&self, m: Coord) -> Option<Coord> {
+        let point = geo::Point::new(m.x, m.y);
+        self.list
+            .iter()
+            .filter(|b| b.extent.contains(m))
+            .find(|b| self.ds.features.row(b.row).and_then(|f| f.geometry()).and_then(shape).is_some_and(|s| s.contains(&point)))
+            .and_then(|b| b.centroid)
+    }
 }
 
 /// A flowpath from its outlet: its vertices, the distance to each along the line (metres) and the
@@ -168,7 +189,7 @@ impl Profile {
     }
 
     /// The segments of this flowpath, with the basin that holds its midpoint when there are any.
-    fn rows(&self, basins: Option<&[Basin]>, tally: &mut Tally) -> Vec<Row> {
+    fn rows(&self, basins: Option<&Basins>, tally: &mut Tally) -> Vec<Row> {
         let length = self.length();
         let mut rows = Vec::new();
         let mut take = |row: Option<Row>, tally: &mut Tally| match row {
@@ -181,8 +202,7 @@ impl Profile {
         take(self.segment("longest", 0.0, length), tally);
         take(self.segment("10-85", 0.10 * length, 0.85 * length), tally);
         if let Some(basins) = basins {
-            let mid = self.at(length / 2.0).map(|m| geo::Point::new(m.x, m.y));
-            let centroid = mid.and_then(|m| basins.iter().find(|b| b.shape.contains(&m))).and_then(|b| b.centroid);
+            let centroid = self.at(length / 2.0).and_then(|m| basins.centroid_holding(m));
             match centroid.and_then(|c| self.nearest(c)).filter(|at| *at > 0.0) {
                 Some(at) => take(self.segment("centroidal", 0.0, at.min(length)), tally),
                 None => tally.no_centroidal += 1,
@@ -208,18 +228,25 @@ fn shape(g: &Geometry) -> Option<geo::MultiPolygon<f64>> {
     ))
 }
 
-/// The basins of a polygon layer's selected rows, with a look at Cancel between them.
-fn basins_of(inp: &dyn Inputs, p: &Json, ds: &Dataset) -> Result<Vec<Basin>, String> {
-    let mut basins = Vec::new();
-    for f in selected_features(inp.selection(s(p, "basins")), ds) {
+/// The basins of a polygon layer's selected rows, with a look at Cancel between them, and how many
+/// were left out for having no geometry or a coordinate that isn't a number.
+fn basins_of<'a>(inp: &dyn Inputs, p: &Json, ds: &'a Dataset) -> Result<(Basins<'a>, usize), String> {
+    let (mut list, mut skipped) = (Vec::new(), 0usize);
+    for row in selected_rows(inp.selection(s(p, "basins")), ds.features.len()) {
         crate::control::check()?;
-        let Some(g) = f.geometry() else { continue };
-        let Some(shape) = shape(g).filter(|_| !polygon_not_finite(g)) else { continue };
-        let e = g.extent();
-        let centroid = shape.centroid().map(|c| Coord::new(c.x(), c.y())).filter(|_| e.max_x - e.min_x <= MAX_SPAN_DEG);
-        basins.push(Basin { shape, centroid });
+        let Some(g) = ds.features.row(row).and_then(|f| f.geometry()) else {
+            skipped += 1;
+            continue;
+        };
+        let Some(shape) = shape(g).filter(|_| !polygon_not_finite(g)) else {
+            skipped += 1;
+            continue;
+        };
+        let extent = g.extent();
+        let centroid = shape.centroid().map(|c| Coord::new(c.x(), c.y())).filter(|_| extent.max_x - extent.min_x <= MAX_SPAN_DEG);
+        list.push(Basin { row, extent, centroid });
     }
-    Ok(basins)
+    Ok((Basins { ds, list }, skipped))
 }
 
 /// Bytes the written rows keep, at most: for a flowpath of `vertices` points, its three rows' lines
@@ -277,6 +304,10 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         }
         Some(basins_of(inp, p, b)?)
     };
+    let (basins, skipped_basins) = match basins {
+        Some((b, skipped)) => (Some(b), skipped),
+        None => (None, 0),
+    };
 
     let target = rows(inp, p, "flowpath", ds);
     // The rows' lines are kept until they are written: plan them before measuring, refuse past it.
@@ -300,7 +331,7 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             let mut tally = Tally::default();
             let profile = ds.features.row(i).and_then(|f| f.geometry()).and_then(|g| Profile::new(g, r, *band));
             let rows = match profile {
-                Some(profile) => profile.rows(basins.as_deref(), &mut tally),
+                Some(profile) => profile.rows(basins.as_ref(), &mut tally),
                 None => {
                     tally.unusable += 1;
                     Vec::new()
@@ -368,6 +399,7 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             total.no_centroidal
         ),
     );
+    lost(skipped_basins, format!("{skipped_basins} basin(s) were left out: no geometry, or a coordinate that isn't a number"));
     if written == 0 {
         let why: Vec<&str> = losses.iter().map(|l| l.text.as_str()).collect();
         return Err(format!("no flowpath of '{}' could be measured: {}", ds.name, why.join("; ")));
@@ -381,10 +413,13 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         messages.push(format!("{} flowpath segment(s) don't fall from their upstream to their downstream end (AVG_SLOPE is 0 or negative): fill the elevation model's depressions first", total.rising));
     }
     if let Some((fw, fh)) = r.overview {
-        messages.push(format!(
-            "'{raster}' is held as an overview of its file ({} × {} of its {fw} × {fh} cells): a vertex's height is read from a coarser cell than at full resolution",
-            r.width, r.height
-        ));
+        losses.push(LossMessage {
+            code: LossCode::ApproximatedOverview,
+            text: format!(
+                "'{raster}' is held as an overview of its file ({} × {} of its {fw} × {fh} cells): a vertex's height is read from a coarser cell than at full resolution",
+                r.width, r.height
+            ),
+        });
     }
     Ok(ToolResult { output: Output::Layer(out), messages, losses })
 }
@@ -404,7 +439,7 @@ mod tests {
             &[]
         }
         fn raster(&self, name: &str) -> Option<crate::RasterInput<'_>> {
-            (name == "dem").then_some(crate::RasterInput { raster: &self.1, path: None, embedded: None })
+            (name == "dem").then_some(crate::RasterInput { raster: &self.1, path: None, embedded: None, header_only: false })
         }
     }
 
@@ -471,7 +506,7 @@ mod tests {
             &[]
         }
         fn raster(&self, name: &str) -> Option<crate::RasterInput<'_>> {
-            (name == "dem").then_some(crate::RasterInput { raster: &self.2, path: None, embedded: None })
+            (name == "dem").then_some(crate::RasterInput { raster: &self.2, path: None, embedded: None, header_only: false })
         }
     }
 
@@ -518,6 +553,30 @@ mod tests {
         assert_eq!(texts(&r).len(), 1, "{:?}", texts(&r));
         let Output::Layer(out) = &r.output else { panic!("a layer") };
         assert_eq!(out.features.len(), 3);
+    }
+
+    /// A basin with no geometry is left out and counted; the others are still used.
+    #[test]
+    fn a_basin_without_geometry_is_counted() {
+        let mut w = world((-3.0, 8.0));
+        w.1.push_next(None, vec![]);
+        let r = run(&w, &serde_json::json!({"flowpath": "fp", "input": "dem", "basins": "b"})).unwrap();
+        let said: Vec<_> = r.losses.iter().filter(|l| l.text.starts_with("1 basin(s) were left out")).collect();
+        assert_eq!(said.len(), 1, "{:?}", texts(&r));
+        assert_eq!(said[0].code, LossCode::DroppedFeature);
+        let Output::Layer(out) = &r.output else { panic!("a layer") };
+        assert_eq!(out.features.len(), 3, "the other basin still gives the centroidal row");
+    }
+
+    /// Heights read from an overview are said as a loss; at full resolution nothing is said.
+    #[test]
+    fn heights_from_an_overview_are_a_loss() {
+        let mut coarse = dem(|c| 100.0 - c as f32);
+        coarse.overview = Some((22, 2));
+        let r = run_on_layers(&Layers(flowpaths(vec![]), coarse)).unwrap();
+        assert!(r.losses.iter().any(|l| l.code == LossCode::ApproximatedOverview), "{:?}", texts(&r));
+        let clean = run_on_layers(&Layers(flowpaths(vec![]), dem(|c| 100.0 - c as f32))).unwrap();
+        assert!(clean.losses.is_empty(), "{:?}", texts(&clean));
     }
 
     /// A sparse flowpath far from the equator: the geodesic distance to a point on it and the place

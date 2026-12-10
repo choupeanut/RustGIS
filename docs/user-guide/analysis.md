@@ -2741,7 +2741,7 @@ flowpath is found with longitude scaled by the cosine of the centroid's latitude
 What can't be measured is left out and counted: a feature that isn't one line of two or more
 points, one wider than 180° of longitude, with no length, with fewer than two points on the model,
 or as high at both ends; a segment whose height is off the model or no-data; a flowpath in no
-basin, in a basin wider than 180° of longitude, or whose nearest point to the centroid is the outlet. The tool says when a segment doesn't
+basin, in a basin wider than 180° of longitude, or whose nearest point to the centroid is the outlet. A basin with no geometry, or with a coordinate that isn't a number, is left out and counted; heights read from an overview of the model are said as an approximation. The tool says when a segment doesn't
 fall toward its outlet (a model whose depressions aren't filled), and refuses when nothing could be
 measured. Only the selected features are measured when some are selected. On the desktop it runs in
 the background with progress and Cancel.

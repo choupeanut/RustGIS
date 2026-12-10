@@ -20,7 +20,7 @@ impl Inputs for Layers {
         &[]
     }
     fn raster(&self, name: &str) -> Option<RasterInput<'_>> {
-        (name == "dem").then_some(RasterInput { raster: &self.dem, path: None, embedded: None })
+        (name == "dem").then_some(RasterInput { raster: &self.dem, path: None, embedded: None, header_only: false })
     }
 }
 

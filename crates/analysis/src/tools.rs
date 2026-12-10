@@ -12883,6 +12883,7 @@ mod tests {
             // Check DEM and Texture Shading read only a raster, which `inputs()` doesn't hold, so
             // they stop before they make anything: they are still run, to write nothing, but
             // aren't counted among those expected to run (with them, fewer than half would).
+            // Flowpath Characteristics also needs an elevation raster, so it stops there too.
             tested += usize::from(!matches!(spec.id, "checkDem" | "flowpathCharacteristics" | "textureShading"));
             let mut p = serde_json::Map::new();
             for param in spec.params {
