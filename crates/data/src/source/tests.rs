@@ -3483,8 +3483,8 @@ fn geojson_crs_is_read_only_from_the_feature_collection() {
 fn geojson_features_that_cant_be_converted_are_kept_and_said() {
     // A coordinate the declared system can't convert (UTM 1e9 m east), or converts to beyond
     // longitude/latitude (Web Mercator 1e9 m east is longitude 8983°): the feature is kept as the
-    // file holds it, said, and doesn't draw; nothing was lost, so a projection can still be
-    // defined (#2032 C2f-4b).
+    // file holds it, said, and doesn't draw; the data is unchanged, so a projection can still be
+    // defined, and it is reported as `dropped.geometry` (#2032 C2f-4b, #4200).
     for (crs, good, bad) in [("EPSG:32617", "[500000,4649776]", "[1e9,0,30]"), ("EPSG:3857", "[1000000,6000000]", "[1e9,0,30]")] {
         let text = format!(
             r#"{{"type":"FeatureCollection","crs":{},"features":[
@@ -3504,7 +3504,7 @@ fn geojson_features_that_cant_be_converted_are_kept_and_said() {
         };
         assert!(messages.iter().any(|m| m.contains(&expected)), "{crs}: {messages:?}");
         assert_eq!(info_crs, crs);
-        assert!(!ds.crs_incomplete, "{crs}: nothing was lost");
+        assert!(!ds.crs_incomplete, "{crs}: the coordinate system is kept");
         let Some(Geometry::Point(c)) = ds.features.first().and_then(|f| f.geometry.clone()) else { panic!("a point") };
         assert!(c.x.abs() < 180.0 && c.y.abs() < 90.0, "{crs}: {c:?}");
         if crs == "EPSG:32617" {
@@ -3639,7 +3639,7 @@ fn geojson_a_kept_unplaced_feature_does_not_use_up_a_sample() {
 #[test]
 fn geojson_unreadable_feature_alone_does_not_make_the_layer_incomplete() {
     // A declared system, one feature with geometry that can't be read, and all the others
-    // placed: nothing was lost to the system, so Define Projection stays available, both ways.
+    // placed: the system's data is unchanged, so Define Projection stays available, both ways.
     let bad = r#"{"type":"Feature","properties":{},"geometry":{"type":"Nope"}}"#;
     let (ds, messages, _) = geojson_paths("unreadable.geojson", &merc_collection(&[MERC_OK, bad]));
     assert_eq!(ds.features.len(), 1);

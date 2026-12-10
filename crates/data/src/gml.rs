@@ -1201,7 +1201,7 @@ mod tests {
 
     /// A place a file's system can't give in longitude/latitude is kept as the file holds it, and
     /// said: its feature doesn't draw, and a step in longitude/latitude leaves it out (#2032
-    /// C2f-4b).
+    /// C2f-4b). The data is unchanged but doesn't draw, so it is reported as `dropped.geometry`.
     #[test]
     fn a_place_with_no_longitude_latitude_is_kept_as_the_file_holds_it() {
         let gml = r#"<ogr:FeatureCollection xmlns:ogr="http://ogr.maptools.org/" xmlns:gml="http://www.opengis.net/gml">

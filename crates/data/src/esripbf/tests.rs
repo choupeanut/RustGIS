@@ -269,8 +269,8 @@ fn coordinates_past_longitude_latitude_are_kept_and_the_layer_says_so() {
     let (ds, report) = read(&bytes, "t").unwrap();
     assert!(ds.features[0].geometry.is_some());
     // Kept as the answer gives it (#2032 C2f-4b), and said: it converts beyond
-    // longitude/latitude, so it draws out of place. Nothing was lost, so a projection can still be
-    // defined.
+    // longitude/latitude, so it draws out of place. The data is unchanged, so a projection can still
+    // be defined; this note is plain, unlike one for a place that doesn't draw (`dropped.geometry`).
     assert_eq!(ds.features[1].geometry, Some(Geometry::Point(c(1e9, 0.0))));
     assert!(!ds.crs_incomplete);
     assert_eq!(
