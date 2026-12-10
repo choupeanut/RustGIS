@@ -173,7 +173,7 @@ const LINE_LENGTH_MM: (f64, f64) = (0.1, 5000.0);
 /// How much shorter or longer than asked (mm) a line drawn at an angle may come out: half the least
 /// an element can show. `line_at_angle` draws a line whose ends are less than 0.25 mm apart across
 /// as level or upright, so a short one at another angle comes out much shorter than asked; a long
-/// one that near-level snap moves by less than this keeps its length for all purposes (a line
+/// one that near-level snap shortens by less than this keeps its length for all purposes (a line
 /// 1.3 mm or longer is always within it, a diagonal one is exact).
 const LINE_LENGTH_SLACK_MM: f64 = MIN_ELEMENT_MM / 2.0;
 

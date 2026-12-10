@@ -137,7 +137,7 @@ fn an_angle_that_can_draw_the_length_still_does() {
     let (_, e) = added("landscape", "line", json!({"angle": 0, "length": 0.1})).unwrap();
     near(e.w, 0.1);
     // An ordinary diagonal, and a long line snapped level by a tenth of a degree (the snap moves its end by
-    // 0.17 mm across and shortens it by 0.0002 mm: both less than the 0.05 mm an element can't show).
+    // 0.17 mm across but shortens it by only 0.0002 mm, well within the 0.025 mm slack).
     let (_, e) = added("landscape", "line", json!({"angle": 30, "length": 60})).unwrap();
     near(e.w.hypot(e.h), 60.0);
     let (_, e) = added("landscape", "line", json!({"angle": 0.1, "length": 100})).unwrap();
