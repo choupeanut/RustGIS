@@ -114,3 +114,34 @@ fn a_line_given_a_length_says_nothing_and_update_agrees() {
     near(u.w, e.w);
     near(u.h, e.h);
 }
+
+#[test]
+fn an_angle_that_cannot_draw_a_short_length_is_refused_and_changes_nothing() {
+    let mut s = world();
+    s.run("layout.new", &json!({"name": "t", "page": "a4", "template": "blank"})).unwrap();
+    let (before, depth) = (s.project.layouts[0].clone(), s.undo_depth());
+    // A line under 0.25 mm across is drawn level or upright whatever its angle (its box is the
+    // snapped one), so 0.1 mm at 90 degrees would be a 0.05 mm level line, and 0.3 mm at 45 a 0.21 mm one.
+    for (angle, length) in [(90, "0.1"), (45, "0.3"), (60, "0.1"), (20, "0.5")] {
+        let p = json!({"kind": "line", "angle": angle, "length": length.parse::<f64>().unwrap()});
+        let err = s.run("layout.addElement", &p).unwrap_err();
+        assert_eq!(err, format!("length {length} mm at {angle}° is too short to draw at that angle"), "{p}");
+        assert_eq!(s.project.layouts[0], before, "{p} mutated the layout");
+        assert_eq!(s.undo_depth(), depth, "{p} pushed an undo step");
+    }
+}
+
+#[test]
+fn an_angle_that_can_draw_the_length_still_does() {
+    // Level, as long as asked.
+    let (_, e) = added("landscape", "line", json!({"angle": 0, "length": 0.1})).unwrap();
+    near(e.w, 0.1);
+    // An ordinary diagonal, and a long line snapped level by a tenth of a degree (the snap moves its end by
+    // 0.17 mm across and shortens it by 0.0002 mm: both less than the 0.05 mm an element can't show).
+    let (_, e) = added("landscape", "line", json!({"angle": 30, "length": 60})).unwrap();
+    near(e.w.hypot(e.h), 60.0);
+    let (_, e) = added("landscape", "line", json!({"angle": 0.1, "length": 100})).unwrap();
+    assert!((e.w - 100.0).abs() < 0.05, "{}", e.w);
+    let (_, e) = added("landscape", "line", json!({"angle": 270, "length": 20})).unwrap();
+    near(e.h, 20.0);
+}
