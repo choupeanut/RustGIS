@@ -861,7 +861,7 @@ pub(crate) fn read_with_members(file_name: &str, bytes: &[u8], application_membe
             ));
         }
         if let Some((c, _)) = file_srs {
-            rep.messages.extend(crate::io::kept_unplaced_note("features", unplaced, placed == 0, c).map(|n| format!("{}: {n}", ds.name)));
+            rep.messages.extend(crate::io::kept_unplaced_note("features", unplaced, placed == 0, c).map(|n| n.prefixed(&ds.name)));
         }
         if let Some((c, _)) = file_srs {
             rep.messages.extend(crate::io::beyond_lonlat_note("features", beyond, c).map(|n| format!("{}: {n}", ds.name)));

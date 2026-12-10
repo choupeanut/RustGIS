@@ -2586,10 +2586,11 @@ pub(crate) fn places_lonlat_extent(g: &Geometry, t: &crate::raster::Transformer)
 /// offline area holding it, a Field Package's list of changes) or a contract says so (the plugin
 /// host's layers) (#2032 C2f-4b). `all` when none of the file's has a place there: then its system
 /// doesn't seem to match its coordinates, and Define Projection can set the one that does, as
-/// nothing was lost. `None` for none.
-pub fn kept_unplaced_note(what: &str, n: usize, all: bool, crs: Crs) -> Option<String> {
+/// nothing was lost. A `dropped.geometry` loss, so a strict run, Python and MCP see it. `None`
+/// for none.
+pub fn kept_unplaced_note(what: &str, n: usize, all: bool, crs: Crs) -> Option<crate::loss::Note> {
     (n > 0).then(|| {
-        if all {
+        let text = if all {
             format!(
                 "none of the {what} has a place in longitude/latitude from {}: it doesn't seem to be their coordinate system. They are kept as the file holds them, but don't draw; Define Projection can set the right one",
                 crs.label()
@@ -2601,7 +2602,8 @@ pub fn kept_unplaced_note(what: &str, n: usize, all: bool, crs: Crs) -> Option<S
             } else {
                 format!("{n} {what} have a place in {system} that can't be given in longitude/latitude: they are kept as the file holds them, but don't draw")
             }
-        }
+        };
+        crate::loss::Note::loss(crate::loss::LossCode::DroppedGeometry, text)
     })
 }
 

@@ -476,7 +476,9 @@ fn read_points<R: Read + Seek + Send + Sync>(mut r: R, name: &str, crs: Option<C
         // A sample counts the points it shows, which the notice above says are a sample.
         let what = if stride > 1 { "points shown" } else { "points" };
         let notes = crate::io::kept_unplaced_note(what, unplaced, unplaced == kept, c).into_iter();
-        report.messages.extend(notes.chain(crate::io::beyond_lonlat_note(what, beyond, c)).map(|m| format!("{name}: {m}")));
+        report
+            .messages
+            .extend(notes.chain(crate::io::beyond_lonlat_note(what, beyond, c).map(crate::loss::Note::from)).map(|m| m.prefixed(name)));
     }
     Ok(Cloud { ds, report, count: total, places })
 }

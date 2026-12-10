@@ -576,7 +576,7 @@ fn read_table_sharing(name: &str, t: &[u8], x: &[u8], wkid: Option<u32>) -> Resu
         report.messages.extend(crate::io::beyond_lonlat_note("features", beyond, c).map(|n| format!("{name}: {n}")));
     }
     if let Some(c) = crs.filter(|_| to_lonlat.is_some()) {
-        report.messages.extend(crate::io::kept_unplaced_note("features", unprojected, placed == 0, c).map(|n| format!("{name}: {n}")));
+        report.messages.extend(crate::io::kept_unplaced_note("features", unprojected, placed == 0, c).map(|n| n.prefixed(name)));
     }
     if zm {
         // The table declares them for every shape.
