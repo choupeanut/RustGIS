@@ -164,6 +164,20 @@ pub(in crate::cmd::layout) fn place(p: &Value, l: &Layout, (dx, dy, dw, dh): (f6
     Ok((x, y, w, h))
 }
 
+/// The box (width, height in mm) of a line `length` mm long along `dir`: a level or upright line's is
+/// [`LINE_BOX_MM`] across, a diagonal's keeps the default shape (height 0.6 of its width).
+fn line_box(dir: LineDir, length: f64) -> (f64, f64) {
+    let (w, h) = match dir {
+        LineDir::Horizontal => (length, rustgis_map::layout::LINE_BOX_MM),
+        LineDir::Vertical => (rustgis_map::layout::LINE_BOX_MM, length),
+        LineDir::Falling | LineDir::Rising => {
+            let w = length / 1.36_f64.sqrt();
+            (w, w * 0.6)
+        }
+    };
+    (w.max(MIN_ELEMENT_MM), h.max(MIN_ELEMENT_MM))
+}
+
 /// Said when a map frame is given a background: it draws its map and its paper itself.
 pub(in crate::cmd::layout) const NO_FRAME_BACKGROUND: &str = "a map frame takes no background: it draws its map and the paper behind it";
 /// Said when a grid, an extent indicator or a section is added with a background: they go on a map
@@ -875,12 +889,29 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
                 }
                 None => {
                     let dir = line_dir(p, LineDir::Horizontal)?;
-                    let (w, h) = match dir {
-                        LineDir::Horizontal => (len, 6.0),
-                        LineDir::Vertical => (6.0, len),
-                        LineDir::Falling | LineDir::Rising => (len, len * 0.6),
-                    };
-                    (place(p, l, ((pw - w) / 2.0, (ph - h) / 2.0, w, h))?, dir, head)
+                    if let Some(length) = given_num(p, "length", "a number of mm")? {
+                        // A length sizes the line itself, so a w or h as well would be overruled.
+                        if length <= 0.0 || length > 5000.0 {
+                            return Err("length is more than 0 mm and up to 5000 mm".into());
+                        }
+                        if ["w", "h"].iter().any(|k| p.get(k).is_some_and(|v| !v.is_null())) {
+                            return Err("give a line a length or a w and h, not both".into());
+                        }
+                        // The box is exact for the length: place() would hold it inside the page.
+                        let (w, h) = line_box(dir, length);
+                        let (x, y) = (f(p, "x").unwrap_or((pw - w) / 2.0), f(p, "y").unwrap_or((ph - h) / 2.0));
+                        if x.abs() > 5000.0 || y.abs() > 5000.0 {
+                            return Err("element positions are up to 5000 mm".into());
+                        }
+                        ((x, y, w, h), dir, head)
+                    } else {
+                        let (w, h) = match dir {
+                            LineDir::Horizontal => (len, 6.0),
+                            LineDir::Vertical => (6.0, len),
+                            LineDir::Falling | LineDir::Rising => (len, len * 0.6),
+                        };
+                        (place(p, l, ((pw - w) / 2.0, (ph - h) / 2.0, w, h))?, dir, head)
+                    }
                 }
             };
             (name, rect, ElementKind::Line { color, width, dir, head, dash })
