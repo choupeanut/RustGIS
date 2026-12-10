@@ -281,6 +281,28 @@ fn coordinates_past_longitude_latitude_are_kept_and_the_layer_says_so() {
     );
 }
 
+/// A place its coordinate system can't give in longitude/latitude (UTM a trillion metres east) is
+/// kept as the answer gives it and said as a `dropped.geometry` loss; an answer whose places all
+/// convert says nothing of it (#4200).
+#[test]
+fn places_the_system_cant_give_are_kept_and_a_coded_loss() {
+    let answer_of = |x: i64| {
+        answer(&[
+            message(8, &number(1, 32631)),
+            transform(false, 1.0, 0.0, 0.0),
+            feature(&[geometry(&[], &[500_000, 4_649_776])]),
+            feature(&[geometry(&[], &[x, 0])]),
+        ])
+    };
+    let (ds, report) = read(&answer_of(1_000_000_000_000), "t").unwrap();
+    assert_eq!(ds.features[1].geometry, Some(Geometry::Point(c(1e12, 0.0))), "kept as the answer gives it");
+    let coded: Vec<_> = report.messages.iter().filter(|m| m.loss == Some(crate::loss::LossCode::DroppedGeometry)).collect();
+    assert_eq!(coded.len(), 1, "{:?}", report.messages);
+    assert!(coded[0].contains("1 features have a place that can't be given in longitude/latitude"), "{:?}", coded[0]);
+    let (_, report) = read(&answer_of(500_100), "t").unwrap();
+    assert!(report.messages.iter().all(|m| m.loss != Some(crate::loss::LossCode::DroppedGeometry)), "{:?}", report.messages);
+}
+
 #[test]
 fn text_that_isnt_utf8_is_read_with_replacements_and_said() {
     let bytes = answer(&[

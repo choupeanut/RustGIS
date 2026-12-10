@@ -15,7 +15,7 @@ fn geojson(at: &[&str]) -> String {
     )
 }
 
-/// The `dropped.geometry` notices of adding `text` as a file, as `(count, text)`.
+/// The `dropped.geometry` notices of adding `text` as a file, as their texts.
 fn losses_of_adding(name: &str, text: &str) -> Vec<String> {
     let dir = Dir::new("unplaced-read-coded");
     let path = dir.0.join(name);
