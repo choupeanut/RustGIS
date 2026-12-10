@@ -604,6 +604,18 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             _ => None,
         }
     };
+    // And the classes it leaves out (#3735), each layer's list in place of its own.
+    let new_hidden_classes = {
+        let l = s.project.layouts.get(li).ok_or("no layout")?;
+        match l.element(id).map(|e| &e.kind) {
+            Some(ElementKind::Legend { frame, hidden_classes, .. }) => match legend_hidden_classes(s, (l, *frame), hidden_classes, p)? {
+                Some(given) => Some(with_hidden_classes(hidden_classes, given)?),
+                None => None,
+            },
+            _ if p.get("hiddenClasses").is_some_and(|v| !v.is_null()) => return Err(ONLY_LEGEND_HIDDEN_CLASSES.into()),
+            _ => None,
+        }
+    };
     // Its background (#2257): the keys given over those it has, or none with null.
     let new_background = {
         let e = s.project.layouts.get(li).and_then(|l| l.element(id)).ok_or_else(|| format!("no element {id}"))?;
@@ -866,6 +878,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             fit,
             show_layer_names,
             class_labels,
+            hidden_classes,
             show_counts,
             subtitle,
             sizes,
@@ -909,6 +922,9 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             }
             if let Some(given) = new_class_labels {
                 *class_labels = given;
+            }
+            if let Some(given) = new_hidden_classes {
+                *hidden_classes = given;
             }
             if let Some(names) = new_exclude {
                 *exclude = names;
@@ -1232,23 +1248,20 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         }
         l.fit_profiles();
     }
-    if shown {
-        say_off_page(s, li, id);
-    } else {
-        say_off_page_changed(s, li, id, off_before.as_ref());
+    // The element keeps its own notice, which says how far past which edge; its frame's profiles
+    // and the elements anchored to it are said in one (#4013).
+    if let Some(own) = if shown { off_page(s, li, id) } else { off_page_changed(s, li, id, off_before.as_ref()) } {
+        s.warn(rustgis_render::layout::element_off_page_notice(&own));
     }
+    let mut off = Vec::new();
     for pid in frame_profiles(s, li, id) {
         let before = profiles_before.iter().find(|(p, _)| *p == pid).and_then(|(_, o)| o.as_ref());
-        say_off_page_changed(s, li, pid, before);
+        off.extend(off_page_changed(s, li, pid, before));
     }
     for ((_, before), (_, now)) in anchored_before.iter().zip(anchored_off_pages(s, li, &anchored_ids)) {
-        let same = |o: &rustgis_render::layout::OffPage, b: &rustgis_render::layout::OffPage| {
-            (o.past, o.whole, o.frame) == (b.past, b.whole, b.frame)
-        };
-        if let Some(off) = now.filter(|o| !before.as_ref().is_some_and(|b| same(o, b))) {
-            s.warn(rustgis_render::layout::element_off_page_notice(&off));
-        }
+        off.extend(now.filter(|o| !before.as_ref().is_some_and(|b| same_off_page(o, b))));
     }
+    say_off_pages(s, &off);
     say_text_fits(s, li, &anchored_ids, false);
     say_held(s, "Element Properties", held);
     if let Some(w) = font_told {

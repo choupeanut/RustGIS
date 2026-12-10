@@ -97,6 +97,7 @@ fn harness(system: bool) -> (Harness<'static, RustGisApp>, u32) {
                 return;
             }
             let ctx = ui.ctx().clone();
+            crate::graphicformat::follow_focus(app, &ctx);
             crate::inuse::follow(app, &ctx);
             crate::chrome::shortcuts(app, &ctx);
             crate::mapview::show(app, ui);
@@ -253,6 +254,38 @@ fn the_touch_interface_offers_no_layout_window() {
     // Out from the settings, the layout still shows in the touch interface's view.
     h.state_mut().layout.window.out = true;
     assert!(!super::detached(h.state()));
+}
+
+/// The layout in view has Detach at the right end of the view's tab strip, which opens its window;
+/// a layout tab's menu has Detach too, which opens that layout there (#4113).
+#[test]
+fn detach_at_the_tab_strips_end_and_in_a_layout_tabs_menu() {
+    let (mut h, _) = harness(true);
+    let (at, tab) = (h.get_by_label("Detach").rect(), h.get_by_label("Sheet").rect());
+    assert!(at.max.x > 1000.0 - 40.0 && (at.center().y - tab.center().y).abs() < 4.0, "at the strip's right end: {at:?} {tab:?}");
+    h.get_by_label("Detach").click();
+    steps(&mut h);
+    assert!(super::detached(h.state()));
+    assert!(page_in_window() && !page_in_main(&h));
+    // With the layout out, the map is in view: no Detach on the strip.
+    assert!(h.query_by_label("Detach").is_none());
+    // Back, then another layout's tab: its menu sends that one to the window.
+    run(&mut h, "ui.layout.window", json!({"detached": false}));
+    run(&mut h, "layout.new", json!({"name": "Poster"}));
+    run(&mut h, "layout.activate", json!({"name": "Sheet"}));
+    h.get_by_label("Poster").click_secondary();
+    steps(&mut h);
+    assert_eq!(h.query_all_by_label("Detach").count(), 2, "the strip's and the menu's");
+    crate::detach::menu_detach(&h).click();
+    steps(&mut h);
+    let app = h.state();
+    let open = app.session.active_layout.and_then(|i| app.session.project.layouts.get(i)).map(|l| l.name.clone());
+    assert_eq!(open.as_deref(), Some("Poster"));
+    assert!(super::detached(app) && page_in_window() && !page_in_main(&h));
+    // Already in the window, its menu's Detach is off.
+    h.get_by_label("Poster").click_secondary();
+    steps(&mut h);
+    assert!(egui_kittest::kittest::NodeT::accesskit_node(&crate::detach::menu_detach(&h)).is_disabled());
 }
 
 #[test]
@@ -973,6 +1006,34 @@ fn nothing_is_sent_while_the_system_window_has_the_keys() {
     // No command runs for the draft while the window is in front: the text isn't the element's.
     assert_eq!(text_of(&h, text), "Title");
     assert_eq!(undo(&h), before);
+}
+
+/// The main window behind the layout's system window, where text is being typed: that text is
+/// the window's, and stays being typed there (#4061).
+#[test]
+fn the_main_window_behind_leaves_the_text_typed_in_the_layouts_window() {
+    let (mut h, text) = harness(true);
+    typed_in_the_system_window(&mut h, text);
+    let undo = |h: &Harness<'static, RustGisApp>| h.state().session.undo_labels().count();
+    let before = undo(&h);
+    h.input_mut().focused = false;
+    steps(&mut h);
+    assert_eq!(text_of(&h, text), "Title");
+    assert_eq!(undo(&h), before);
+}
+
+/// Inside the app (the browser), the layout's window is in the page: the page behind another
+/// saves the text typed there, as the main window's own (#4061).
+#[test]
+fn inside_the_app_text_typed_in_the_windows_format_pane_is_saved_as_the_app_goes_behind() {
+    let (mut h, text) = harness(false);
+    typed_in_the_window(&mut h);
+    let undo = |h: &Harness<'static, RustGisApp>| h.state().session.undo_labels().count();
+    let before = undo(&h);
+    h.input_mut().focused = false;
+    steps(&mut h);
+    assert_eq!(text_of(&h, text), "Title page");
+    assert_eq!(undo(&h), before + 1);
 }
 
 #[test]

@@ -216,6 +216,24 @@ pub struct LayerRead {
     pub dataset: Dataset,
     pub report: ReadReport,
     pub styles: Vec<(String, crate::kml::Style)>,
+    /// A city model's layers carry the model's path (in a zip, the member's), which tells two models
+    /// of one file name apart: Add Data puts each model's layers in a group (#4135).
+    pub group: Option<String>,
+}
+
+/// The name of the group a city model's layers go in: its file's, without `.city.json` or its
+/// extension, and without the folders of a zip member.
+pub fn city_model_group_name(file_name: &str) -> String {
+    // The host's own path grammar: a backslash is a separator on Windows only; a zip member's separator is `/`.
+    let leaf = Path::new(file_name).file_name().and_then(|n| n.to_str()).unwrap_or(file_name);
+    let stem = if crate::cityjson::is_cityjson_name(leaf) {
+        leaf.get(..leaf.len() - ".city.json".len())
+    } else {
+        // `Delft.city.gml` is Delft's model, as `Delft.city.json` is.
+        leaf.rsplit_once('.').map(|(s, _)| s.strip_suffix(".city").filter(|c| !c.is_empty()).unwrap_or(s))
+    };
+    // A file named only by its extension keeps it as the name.
+    stem.filter(|s| !s.is_empty()).unwrap_or(leaf).to_string()
 }
 
 /// Whether a file holds several layers ([`read_layers`] reads them all): a zip, KML, KMZ, GPX or
@@ -314,6 +332,7 @@ pub fn sniff_extension(bytes: &[u8]) -> Option<&'static str> {
         _ if start.starts_with('<') && crate::citygml::looks_like_citygml(bytes) => "gml",
         _ if start.starts_with('<') && text.contains("<kml") => "kml",
         _ if start.starts_with('<') && text.contains("<gpx") => "gpx",
+        _ if crate::raster::ascii::looks_like(start) => "asc",
         // Text whose first two lines a separator splits alike, and no control characters.
         _ if !start.starts_with('<') && split_alike && !head.iter().any(|&b| b < 9 || (b > 13 && b < 32)) => "csv",
         _ => return None,
@@ -352,8 +371,10 @@ fn check_size(path: &Path) -> Result<()> {
     check_size_with(path, file_size_error)
 }
 
-/// Refuses an oversized file with advice supplied by its reader.
+/// Refuses an oversized file with advice supplied by its reader, and one the run's guard forbids
+/// before its size is looked at ([`crate::open_guard::check`]).
 fn check_size_with(path: &Path, message: impl FnOnce(&str, u64) -> String) -> Result<()> {
+    crate::open_guard::check(path)?;
     let len = std::fs::metadata(path)?.len();
     let max = max_bytes();
     if len > max {
@@ -1286,6 +1307,9 @@ fn write_path_as(
     leaving_out: bool,
     compare: bool,
 ) -> Result<(PathWritten, Option<rustgis_geom::Extent>)> {
+    // Every format's writer, a Shapefile's parts and a GeoPackage's database too, writes beside
+    // or at `path`: checked once here as well as by the atomic writes (#4005).
+    crate::open_guard::check(path)?;
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     if crs != Crs::LonLat && PROJECTED_FORMATS.contains(&ext.as_str()) {
         check_projected(&ext, crs)?;
@@ -1312,10 +1336,22 @@ fn write_path_as(
         notes
     };
     let writer = write_spec(&ext).map_or(PathWriter::Atomic, |write| write.path);
-    let mut written = match writer {
-        PathWriter::Special(write) => write(PathInput { ds, path, crs, gpkg, leaving_out, compare })?,
+    // A text file goes to its staged file as it is made (CSV, GeoJSON, KML, GPX), never held
+    // whole: only a KMZ's document is zipped once made.
+    let streamed = write_spec(&ext).and_then(|write| match write.bytes {
+        ByteWriter::Text(text) if !text.zip_document => Some(text),
+        _ => None,
+    });
+    let mut written = match (writer, streamed) {
+        (PathWriter::Special(write), _) => write(PathInput { ds, path, crs, gpkg, leaving_out, compare })?,
         _ if crs != Crs::LonLat && !holds_a_system(&ext) => {
             return Err(DataError::Unsupported(format!(".{ext} in {} (it holds longitude/latitude only)", crs.label())));
+        }
+        (_, Some(text)) => {
+            crate::progress::begin(ds.features.len());
+            let input = TextInput { ds, walk: Walk::held(ds), tally: &Cell::default(), name_field: name_field(ds), crs };
+            let left_out = write_atomic_with(path, |file| text.write(input, file))?;
+            PathWritten { left_out, table: None, notes: Vec::new(), declaration_changes: DeclarationChanges::Unchanged }
         }
         _ => {
             let (bytes, left_out) = projected_bytes(ds, &ext, crs)?;
@@ -1874,6 +1910,8 @@ pub fn write_atomic_with<T, E: From<std::io::Error>>(
     path: &Path,
     write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::result::Result<T, E>,
 ) -> std::result::Result<T, E> {
+    // A destination a run's admission let through is checked again as it is written (#4005).
+    crate::open_guard::check(path)?;
     let path = link_target(path)?;
     atomic_write_at(path, write)
 }
@@ -1977,6 +2015,7 @@ pub fn replace_atomic_with<T, E: From<std::io::Error>>(
 /// [`StagedWrite::commit`] installs them. Dropping the result discards the staged file.
 pub fn stage_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<StagedWrite> {
     use std::io::Write;
+    crate::open_guard::check(path)?;
     stage_at(link_target(path)?, 8 << 10, |w| w.write_all(bytes)).map(|(staged, ())| staged)
 }
 
@@ -1986,6 +2025,7 @@ pub fn stage_streamed<T, E: From<std::io::Error>>(
     path: &Path,
     write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::result::Result<T, E>,
 ) -> std::result::Result<(StagedWrite, T), E> {
+    crate::open_guard::check(path)?;
     // A streamed write (a raster's tiles) goes through a buffer of a megabyte.
     stage_at(link_target(path)?, 1 << 20, write)
 }
@@ -2000,6 +2040,7 @@ pub fn stage_streamed_new<T, E: From<std::io::Error>>(
     folder: Option<&Path>,
     write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::result::Result<T, E>,
 ) -> std::result::Result<(StagedWrite, T), E> {
+    crate::open_guard::check(path)?;
     std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
     let mut held = Reserved { path: Some(path.to_path_buf()), folder: folder.map(Path::to_path_buf) };
     let (mut staged, value) = stage_at(path.to_path_buf(), 1 << 20, write)?;
@@ -2038,7 +2079,10 @@ fn atomic_write_at<T, E: From<std::io::Error>>(
     path: std::path::PathBuf,
     write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::result::Result<T, E>,
 ) -> std::result::Result<T, E> {
-    let (staged, value) = stage_at(path, 8 << 10, write)?;
+    // Owner-only while written: [`StagedWrite::commit`] gives it the destination's mode.
+    let (staged, mut out) = open_staged_with(path, 8 << 10, true)?;
+    let value = write(&mut out)?;
+    sync_staged(out)?;
     staged.commit()?;
     Ok(value)
 }
@@ -2057,11 +2101,33 @@ fn stage_at<T, E: From<std::io::Error>>(
 }
 
 fn open_staged(path: std::path::PathBuf, buffer: usize) -> std::io::Result<(StagedWrite, std::io::BufWriter<std::fs::File>)> {
+    open_staged_with(path, buffer, false)
+}
+
+/// [`open_staged`]; `private` (for a write installed only by [`StagedWrite::commit`]) makes a
+/// file replacing another owner-only (0600) while it is written, as a long write leaves time for
+/// the destination's mode to be narrowed meanwhile, and `commit` gives it the mode it has then.
+fn open_staged_with(
+    path: std::path::PathBuf,
+    buffer: usize,
+    private: bool,
+) -> std::io::Result<(StagedWrite, std::io::BufWriter<std::fs::File>)> {
     #[cfg(unix)]
     let destination_permissions = destination_permissions(&path)?;
     let tmp = temp_beside(&path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(not(unix))]
+    let _ = private;
+    #[cfg(unix)]
+    let private = private && destination_permissions.is_some();
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
     // Opened before the guard, so a name already taken is never removed.
-    let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let file = options.open(&tmp)?;
     let staged = StagedWrite {
         path,
         tmp: Some(tmp),
@@ -2074,7 +2140,8 @@ fn open_staged(path: std::path::PathBuf, buffer: usize) -> std::io::Result<(Stag
     // (0600) never becomes readable by others. On Windows a new file inherits its folder's access
     // rules, and copying a read-only flag would only make the rename fail.
     #[cfg(unix)]
-    if let Some(permissions) = &staged.destination_permissions
+    if !private
+        && let Some(permissions) = &staged.destination_permissions
         && file.metadata()?.permissions() != *permissions
     {
         // Mounts that cannot chmod need no syscall when the mode already matches.
@@ -2120,6 +2187,13 @@ impl StagedWrite {
         &self.path
     }
 
+    /// The synced output after its writer closed. On Windows this is when its last-write
+    /// time is available. The destination has not been replaced yet.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_output(&self) -> std::io::Result<std::fs::File> {
+        std::fs::File::open(self.tmp.as_ref().ok_or(std::io::ErrorKind::NotFound)?)
+    }
+
     /// Installs the staged file, checking Cancel just before the rename. The previous file
     /// remains in place if installation fails.
     pub fn commit(mut self) -> std::io::Result<()> {
@@ -2127,6 +2201,15 @@ impl StagedWrite {
             return Err(std::io::Error::other(DataError::Cancelled));
         }
         if let Some(tmp) = &self.tmp {
+            // A file written as it goes takes a while: a mode the destination was given meanwhile
+            // is the one installed, not the one copied at staging. Mounts that can't chmod need no
+            // call when the staged file already has it.
+            #[cfg(unix)]
+            if let Some(mode) = destination_permissions(&self.path)?.or_else(|| self.destination_permissions.clone())
+                && std::fs::metadata(tmp)?.permissions() != mode
+            {
+                std::fs::set_permissions(tmp, mode)?;
+            }
             std::fs::rename(tmp, &self.path)?;
             self.tmp = None;
             (self.reserved, self.folder) = (None, None);
@@ -2303,11 +2386,12 @@ fn read_geojson_budget(text: &str, name: &str, budget: Option<usize>) -> Result<
     let limit = usize::try_from(planned).unwrap_or(usize::MAX).min(budget.unwrap_or(usize::MAX));
     let mut scan = CollectionScan { start: text.as_ptr() as usize, limit, paste_budget: budget, ..CollectionScan::default() };
     match stream_features(text, &mut scan) {
-        Ok(rest) => match rest.get("type").and_then(Json::as_str) {
+        Ok((rest, members)) => match rest.get("type").and_then(Json::as_str) {
             Some("FeatureCollection") => {
                 if let Some(error) = scan.refused.take() {
                     return Err(error);
                 }
+                scan.summary.members = members;
                 // Only the returned root members remain live. The sink's running
                 // total also included the deserializer's now-released key scratch.
                 scan.direct.make_room(limit, geojson_object_bytes(&rest).saturating_add(allocation_block(name.len())));
@@ -2317,7 +2401,7 @@ fn read_geojson_budget(text: &str, name: &str, budget: Option<usize>) -> Result<
                     scan.direct = DirectGeoJson::Off;
                 }
                 if let DirectGeoJson::Building(columns) = scan.direct {
-                    let skipped = scan.summary.skipped;
+                    let mut report = geojson_report(scan.summary.skipped, &scan.summary.members);
                     drop(scan.summary);
                     drop(scan.ranges);
                     let mut ds = Dataset::new(
@@ -2326,7 +2410,6 @@ fn read_geojson_budget(text: &str, name: &str, budget: Option<usize>) -> Result<
                         columns.fields,
                     );
                     ds.features = columns.builder.finish();
-                    let mut report = geojson_report(skipped);
                     let declared = declared_crs(&rest, &mut report.messages)?;
                     return settle_geojson(ds, report, declared, columns.zm);
                 }
@@ -2345,18 +2428,8 @@ fn read_geojson_budget(text: &str, name: &str, budget: Option<usize>) -> Result<
             None => Err(DataError::Format("GeoJSON: missing \"type\"".into())),
         },
         Err(GeoJsonStreamError::Read(error)) => Err(error),
-        // The streaming parser already found a syntax error. Keep its diagnostic without
-        // planning a whole second decode of the malformed text.
-        Err(GeoJsonStreamError::Syntax(error)) if error.is_syntax() || error.is_eof() => {
-            Err(DataError::Format(format!("GeoJSON: {error}")))
-        }
-        // Not an object, or "features" not an array: read whole, as before.
-        Err(GeoJsonStreamError::Syntax(error)) => {
-            drop(error);
-            drop(scan);
-            check_geojson_limit(limit, json_decode_workspace(text.as_bytes()), budget)?;
-            read_geojson_value_budget(serde_json::from_str(text).map_err(|e| DataError::Format(format!("GeoJSON: {e}")))?, name, budget)
-        }
+        // A whole-value retry would collapse repeated members before we could count them.
+        Err(GeoJsonStreamError::Syntax(error)) => Err(DataError::Format(format!("GeoJSON: {error}"))),
     }
 }
 
@@ -2498,7 +2571,8 @@ pub(crate) fn is_epsg_or_crs84_name(name: &str) -> bool {
 pub(crate) fn places_lonlat_extent(g: &Geometry, t: &crate::raster::Transformer) -> Option<rustgis_geom::Extent> {
     let mut ok = true;
     let mut e = rustgis_geom::Extent::EMPTY;
-    g.for_each_coord(|c: Coord| match t.to_lonlat(c).filter(|l| l.is_finite()) {
+    // A check, none kept: not a missing grid's loss ([`crate::raster::Transformer::to_lonlat_unnoted`]).
+    g.for_each_coord(|c: Coord| match t.to_lonlat_unnoted(c).filter(|l| l.is_finite()) {
         Some(l) => e.expand(l),
         None => ok = false,
     });
@@ -2511,11 +2585,12 @@ pub(crate) fn places_lonlat_extent(g: &Geometry, t: &crate::raster::Transformer)
 /// so, or refuses naming one where leaving it out would lose it (a write-back, a sync of an
 /// offline area holding it, a Field Package's list of changes) or a contract says so (the plugin
 /// host's layers) (#2032 C2f-4b). `all` when none of the file's has a place there: then its system
-/// doesn't seem to match its coordinates, and Define Projection can set the one that does, as
-/// nothing was lost. `None` for none.
-pub fn kept_unplaced_note(what: &str, n: usize, all: bool, crs: Crs) -> Option<String> {
+/// doesn't seem to match its coordinates, and Define Projection can set the one that does, as the
+/// file's numbers are unchanged. The data is kept as it is, but it doesn't draw, so the note is
+/// reported as a `dropped.geometry` loss, which a strict run, Python and MCP see. `None` for none.
+pub fn kept_unplaced_note(what: &str, n: usize, all: bool, crs: Crs) -> Option<crate::loss::Note> {
     (n > 0).then(|| {
-        if all {
+        let text = if all {
             format!(
                 "none of the {what} has a place in longitude/latitude from {}: it doesn't seem to be their coordinate system. They are kept as the file holds them, but don't draw; Define Projection can set the right one",
                 crs.label()
@@ -2527,7 +2602,8 @@ pub fn kept_unplaced_note(what: &str, n: usize, all: bool, crs: Crs) -> Option<S
             } else {
                 format!("{n} {what} have a place in {system} that can't be given in longitude/latitude: they are kept as the file holds them, but don't draw")
             }
-        }
+        };
+        crate::loss::Note::loss(crate::loss::LossCode::DroppedGeometry, text)
     })
 }
 
@@ -2569,15 +2645,52 @@ pub(crate) trait FeatureSink {
     }
 }
 
+/// Counts array entries even if the sink couldn't decode or retain them.
+#[derive(Default)]
+pub(crate) struct FeatureMembers {
+    last: u64,
+    dropped: u64,
+}
+
+impl FeatureMembers {
+    pub(crate) fn record(&mut self, count: u64) {
+        self.dropped = self.dropped.saturating_add(std::mem::replace(&mut self.last, count));
+    }
+
+    pub(crate) fn report(&self, skipped: usize, notes: &mut crate::loss::Notes) {
+        use std::fmt::Write as _;
+
+        use crate::loss::{LossCode, Note};
+
+        let dropped = self.dropped;
+        if dropped == 0 {
+            if skipped > 0 {
+                notes.push(Note::loss(LossCode::DroppedFeature, format!("{skipped} features had unreadable geometry")));
+            }
+            return;
+        }
+        let suffix = if dropped == 1 { "" } else { "s" };
+        let mut message = format!("Repeated GeoJSON \"features\" member: dropped {dropped} earlier feature{suffix}");
+        if skipped > 0 {
+            let suffix = if skipped == 1 { "" } else { "s" };
+            let _ = write!(message, ". {skipped} feature{suffix} had unreadable geometry");
+        }
+        notes.push(Note::loss(LossCode::DroppedFeature, message));
+    }
+}
+
 pub(crate) enum GeoJsonStreamError {
     Syntax(serde_json::Error),
     Read(DataError),
 }
 
 /// Reads a GeoJSON document's top level, handing each element of `"features"` to `sink` as it is
-/// read; returns the other members. Fails for a document that isn't an object, or whose
-/// `"features"` isn't an array.
-pub(crate) fn stream_features(text: &str, sink: &mut dyn FeatureSink) -> std::result::Result<Map<String, Json>, GeoJsonStreamError> {
+/// read. Returns the other members and the counts for any overwritten array. Linked reads
+/// require an array. The eager reader also accepts a non-array member as an empty collection.
+pub(crate) fn stream_features(
+    text: &str,
+    sink: &mut dyn FeatureSink,
+) -> std::result::Result<(Map<String, Json>, FeatureMembers), GeoJsonStreamError> {
     use serde::de::DeserializeSeed;
     let mut de = serde_json::Deserializer::from_str(text);
     let mut failure = None;
@@ -2785,7 +2898,7 @@ fn json_root_key_workspace(mut raw: &[u8], mut capacity: usize, closed: bool) ->
 }
 
 impl<'de> serde::de::DeserializeSeed<'de> for Streamed<'_> {
-    type Value = Map<String, Json>;
+    type Value = (Map<String, Json>, FeatureMembers);
 
     fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> std::result::Result<Self::Value, D::Error> {
         d.deserialize_map(self)
@@ -2793,7 +2906,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for Streamed<'_> {
 }
 
 impl<'de> serde::de::Visitor<'de> for Streamed<'_> {
-    type Value = Map<String, Json>;
+    type Value = (Map<String, Json>, FeatureMembers);
 
     fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str("a GeoJSON object")
@@ -2801,8 +2914,11 @@ impl<'de> serde::de::Visitor<'de> for Streamed<'_> {
 
     fn visit_map<A: serde::de::MapAccess<'de>>(mut self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
         let mut rest = Map::new();
+        let mut members = FeatureMembers::default();
         let mut root_bytes = 0usize;
         let mut key_scratch = 0usize;
+        // Both eager modes budget root allocations. The linked text scan instead requires
+        // each features member to be an array, as does the buffered linked reader.
         let budgeted = self.sink.budgets_root();
         loop {
             let raw_key = budgeted.then(|| self.root.next_key()).flatten();
@@ -2826,20 +2942,24 @@ impl<'de> serde::de::Visitor<'de> for Streamed<'_> {
                 map.next_value::<()>()?;
                 return Err(serde::de::Error::custom("GeoJSON root member"));
             }
-            if key == "features" {
+            let features = key == "features";
+            if features {
+                self.sink.restart();
+            }
+            if features && (!budgeted || self.root.text.as_bytes().get(self.root.next) == Some(&b'[')) {
                 // Release the owned name before scanning the feature array.
                 drop(key);
                 if budgeted && let Err(error) = self.sink.root_workspace(root_bytes.saturating_add(allocation_block(key_scratch))) {
                     *self.failure = Some(error);
                     return Err(serde::de::Error::custom("GeoJSON root memory"));
                 }
-                self.sink.restart();
                 let start = self.root.next;
-                let longest = map.next_value_seed(Features {
+                let (longest, count) = map.next_value_seed(Features {
                     sink: &mut *self.sink,
                     failure: &mut *self.failure,
                     root: budgeted.then_some(&mut self.root),
                 })?;
+                members.record(count);
                 if budgeted {
                     let suffix = self.root.text.get(self.root.next..).unwrap_or_default().trim_start_matches([' ', '\t', '\r', '\n']);
                     if suffix.starts_with(',') {
@@ -2866,6 +2986,9 @@ impl<'de> serde::de::Visitor<'de> for Streamed<'_> {
                     }
                 }
             } else if budgeted {
+                if features {
+                    members.record(0);
+                }
                 let depth = self.root.raw_depth().map_err(|error| {
                     *self.failure = Some(error);
                     serde::de::Error::custom("GeoJSON root nesting")
@@ -2911,7 +3034,7 @@ impl<'de> serde::de::Visitor<'de> for Streamed<'_> {
                 rest.insert(key, map.next_value()?);
             }
         }
-        Ok(rest)
+        Ok((rest, members))
     }
 }
 
@@ -2923,24 +3046,25 @@ struct Features<'a, 'input> {
 }
 
 impl<'de> serde::de::DeserializeSeed<'de> for Features<'_, '_> {
-    type Value = usize;
+    type Value = (usize, u64);
 
-    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> std::result::Result<usize, D::Error> {
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> std::result::Result<Self::Value, D::Error> {
         d.deserialize_seq(self)
     }
 }
 
 impl<'de> serde::de::Visitor<'de> for Features<'_, '_> {
-    type Value = usize;
+    type Value = (usize, u64);
 
     fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str("an array of features")
     }
 
     /// Hands each element to the sink as its text, ending with an error once the sink is stopped.
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<usize, A::Error> {
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error> {
         let mut last = None;
         let mut longest = 0;
+        let mut count = 0;
         loop {
             // In-place sinks already check Cancel as their scan advances.
             if self.root.is_some()
@@ -2950,6 +3074,7 @@ impl<'de> serde::de::Visitor<'de> for Features<'_, '_> {
                 return Err(serde::de::Error::custom("cancelled"));
             }
             let Some(raw) = seq.next_element::<&'de serde_json::value::RawValue>()? else { break };
+            count += 1;
             last = Some(raw.get());
             if self.root.is_some() {
                 longest = longest.max(raw.get().len());
@@ -2966,7 +3091,7 @@ impl<'de> serde::de::Visitor<'de> for Features<'_, '_> {
         if let Some(root) = self.root {
             root.after_features(last);
         }
-        Ok(longest)
+        Ok((longest, count))
     }
 }
 
@@ -3561,6 +3686,7 @@ struct CollectionSummary {
     schema: Schema,
     kept: usize,
     skipped: usize,
+    members: FeatureMembers,
 }
 
 impl CollectionSummary {
@@ -3729,8 +3855,8 @@ fn finish_geojson<'a>(
     initial_rows: usize,
     rows: impl Iterator<Item = Result<(GeoJsonRow<'a>, usize)>>,
 ) -> Result<(Dataset, ReadReport)> {
-    let CollectionSummary { schema, kept, skipped } = summary;
-    let mut report = geojson_report(skipped);
+    let CollectionSummary { schema, kept, skipped, members } = summary;
+    let mut report = geojson_report(skipped, &members);
     let width = schema.order.len();
     // Every feature gets a cell for every field, those it lacks too: many features with
     // properties spread over many fields would take far more than the file. Refused when the
@@ -3824,13 +3950,9 @@ fn finish_geojson<'a>(
     settle_geojson(ds, report, declared, zm)
 }
 
-fn geojson_report(skipped: usize) -> ReadReport {
+fn geojson_report(skipped: usize, members: &FeatureMembers) -> ReadReport {
     let mut report = ReadReport { skipped, ..ReadReport::default() };
-    if skipped > 0 {
-        report
-            .messages
-            .push(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, format!("{skipped} features had unreadable geometry")));
-    }
+    members.report(skipped, &mut report.messages);
     report
 }
 
@@ -4622,6 +4744,24 @@ pub fn delimited_text<'a>(file_name: &str, bytes: &'a [u8]) -> Result<(std::borr
     // would become "ï»¿" at the start of the first header.
     let (text, _) = encoding_rs::WINDOWS_1252.decode_without_bom_handling(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes));
     Ok((text, Some(format!("{file_name} isn't UTF-8 text: it was read as Windows-1252 (Latin-1)"))))
+}
+
+/// UTF-16 text from its bytes (big-endian when `big_endian`, without a byte-order mark), and how
+/// many characters couldn't be read: a lone surrogate, each the replacement character (U+FFFD),
+/// and an odd last byte, left out.
+pub(crate) fn utf16_text(bytes: &[u8], big_endian: bool) -> (String, usize) {
+    let (pairs, odd) = bytes.as_chunks::<2>();
+    let units = pairs.iter().map(|&p| if big_endian { u16::from_be_bytes(p) } else { u16::from_le_bytes(p) });
+    let mut bad = odd.len();
+    let text: String = char::decode_utf16(units)
+        .map(|c| {
+            c.unwrap_or_else(|_| {
+                bad += 1;
+                char::REPLACEMENT_CHARACTER
+            })
+        })
+        .collect();
+    (text, bad)
 }
 
 /// Whether a name is gzip-compressed delimited text, rather than an arbitrary gzip archive.
@@ -6517,7 +6657,7 @@ fn read_zip_layers_budget(
                 report.messages.extend(advisory.prefixed(&name));
                 dataset.source = Some(format!("{file_name}/{n}"));
                 read_shp_stems.insert(base);
-                out.push(LayerRead { dataset, report, styles: Vec::new() });
+                out.push(LayerRead { dataset, report, styles: Vec::new(), group: None });
             }
             Err(DataError::Cancelled) => return Err(DataError::Cancelled),
             Err(e) => skipped.push(format!("{n} ({e})")),
@@ -6539,7 +6679,7 @@ fn read_zip_layers_budget(
         match crate::mapinfo::read_bytes(&mif, mid.as_deref(), &name) {
             Ok((mut dataset, report)) => {
                 dataset.source = Some(format!("{file_name}/{n}"));
-                out.push(LayerRead { dataset, report, styles: Vec::new() });
+                out.push(LayerRead { dataset, report, styles: Vec::new(), group: None });
             }
             Err(DataError::Cancelled) => return Err(DataError::Cancelled),
             Err(e) => skipped.push(format!("{n} ({e})")),
@@ -6590,7 +6730,7 @@ fn read_zip_layers_budget(
         }
         let leaf = n.rsplit('/').next().unwrap_or(&n);
         let plain = |reads: Vec<(Dataset, ReadReport)>| {
-            reads.into_iter().map(|(dataset, report)| LayerRead { dataset, report, styles: Vec::new() }).collect::<Vec<_>>()
+            reads.into_iter().map(|(dataset, report)| LayerRead { dataset, report, styles: Vec::new(), group: None }).collect::<Vec<_>>()
         };
         let mut table = false;
         // The ground overlays of a KML member, said once the member is read.
@@ -6613,7 +6753,12 @@ fn read_zip_layers_budget(
                 plain(vec![(ds, report)])
             })
         } else if is_city_model(leaf, &b) {
-            read_city_member(leaf, &b, crs).map(plain)
+            let group = n.clone();
+            read_city_member(leaf, &b, crs).map(|reads| {
+                let mut reads = plain(reads);
+                reads.iter_mut().for_each(|r| r.group = Some(group.clone()));
+                reads
+            })
         } else if is_delimited_name(leaf) {
             table = true;
             read_delimited_bytes_budget(leaf, &b, &member, budget).map(|r| plain(vec![r]))
@@ -7998,6 +8143,29 @@ fn dbf_number(v: &Value, ty: FieldType, d: usize, width: usize) -> Option<f64> {
     Some(if ty == FieldType::Integer { x.round() } else { x })
 }
 
+/// The exponent-notation text, as ArcGIS writes float columns (`2.50000000000e+08` in `F(19,11)`,
+/// #4163), that an `F` column `width` wide with `d` decimals holds `v` in when its fixed-point text
+/// can't hold it exactly; `v` is a value of a field of type `ty`, a decimal or a whole number.
+/// `None` when the fixed-point text holds it, when the exponent text doesn't fit or doesn't read
+/// back as `v`, or when `v` is a whole number (`Value::Int`) past 2^53, which it would hold only
+/// rounded.
+fn dbf_float_exponent(v: &Value, ty: FieldType, d: usize, width: usize) -> Option<String> {
+    if matches!(v, Value::Int(i) if i.unsigned_abs() > 1 << 53) {
+        return None;
+    }
+    let x = v.as_f64().filter(|x| matches!(ty, FieldType::Double | FieldType::Integer) && x.is_finite())?;
+    let fixed = format!("{x:.d$}");
+    if fixed.len() <= width && fixed.parse::<f64>().ok() == Some(x) {
+        return None;
+    }
+    // Rust writes `2.5e8`; a `.dbf` number's exponent has its sign and at least two digits.
+    let text = format!("{x:.d$e}");
+    let (mantissa, exponent) = text.split_once('e')?;
+    let exponent: i32 = exponent.parse().ok()?;
+    let text = format!("{mantissa}e{}{:02}", if exponent < 0 { '-' } else { '+' }, exponent.unsigned_abs());
+    (text.len() <= width && text.parse::<f64>().ok() == Some(x)).then_some(text)
+}
+
 /// The day a `.dbf` date field holds for `v`: a date, a date-time at midnight without a zone, or
 /// text that is one. Anything else is left empty.
 fn dbf_date(v: &Value) -> Option<crate::date::Date> {
@@ -8613,7 +8781,8 @@ pub fn export_losses_notes_in(ds: &Dataset, ext: &str, name_field: Option<usize>
             // they are held; for a projected one the degree count isn't read
             // (`coordinates_note_in`).
             let losses = if crs == Crs::LonLat {
-                let to = ds.lonlat_conversion().map_err(DataError::of_conversion)?;
+                // Counts of what is written, not the writing: not a missing grid's loss.
+                let to = ds.lonlat_conversion().map(crate::raster::Reprojection::unnoted).map_err(DataError::of_conversion)?;
                 match csv_losses_in_lonlat(ds, &to)? {
                     (losses, 0) => losses,
                     // A place that can't be given there (written without its geometry, and said
@@ -8675,7 +8844,8 @@ pub fn export_losses_notes_in_lonlat(ds: &Dataset, ext: &str, name_field: Option
     if export_loss_kind(ext) != Losses::Csv {
         return export_losses_notes(ds, ext, name_field, target);
     }
-    let to = ds.lonlat_conversion().map_err(DataError::of_conversion)?;
+    // Counts of what is written, not the writing: not a missing grid's loss.
+    let to = ds.lonlat_conversion().map(crate::raster::Reprojection::unnoted).map_err(DataError::of_conversion)?;
     let (losses, _) = csv_losses_in_lonlat(ds, &to)?;
     let mut notes = csv_notes(&losses, &ds.fields, target, Crs::LonLat);
     notes.extend(text_losses_written(ds, ext, name_field)?.notes(&ds.fields, target));
@@ -8687,8 +8857,9 @@ pub fn export_losses_notes_in_lonlat(ds: &Dataset, ext: &str, name_field: Option
 /// puts them: a run of features' geometry converted at a time (no copy of the layer), one with a place
 /// that can't be given there without its geometry, as it is written.
 fn text_losses_written(ds: &Dataset, ext: &str, name_field: Option<usize>) -> Result<TextLosses> {
+    // Counts of what is written, not the writing: not a missing grid's loss.
     let to = if matches!(export_loss_kind(ext), Losses::Kml | Losses::Gpx) {
-        Some(ds.lonlat_conversion().map_err(DataError::of_conversion)?)
+        Some(ds.lonlat_conversion().map(crate::raster::Reprojection::unnoted).map_err(DataError::of_conversion)?)
     } else {
         None
     };
@@ -8854,7 +9025,8 @@ impl XmlLosses {
 /// system whose place can't be given there.
 /// One pass over the features, looking at Cancel between them.
 fn written_with_geometry(ds: &Dataset) -> Result<Vec<bool>> {
-    let to = ds.lonlat_conversion().map_err(DataError::of_conversion)?;
+    // A check of each, none kept: not a missing grid's loss.
+    let to = ds.lonlat_conversion().map(crate::raster::Reprojection::unnoted).map_err(DataError::of_conversion)?;
     let to = (!to.is_identity()).then_some(to);
     ds.features
         .rows()
@@ -9127,7 +9299,7 @@ fn kept_column(ds: &Dataset, k: usize, name: &str, style: &DbfStyle, new: Spec) 
             dbf_number(v, field.ty, d, usize::from(was.len)).is_some_and(|x| {
                 let text = format!("{x:.d$}");
                 text.len() <= usize::from(was.len) && text.parse::<f64>().ok() == v.as_f64()
-            })
+            }) || ty == b'F' && dbf_float_exponent(v, field.ty, d, usize::from(was.len)).is_some()
         }),
         (FieldType::Boolean, b'L') | (FieldType::Date, b'D') => true,
         (FieldType::Text | FieldType::DateTime, b'C') => values().all(|v| encoded_len(v) <= usize::from(was.len)),
@@ -9235,6 +9407,37 @@ fn shapefile_parts_within(
                 && let Some(b) = dbf.get_mut(32 + k * 32 + 11)
             {
                 *b = b'F';
+            }
+        }
+    }
+    if specs.iter().any(|spec| spec.ty == b'F') {
+        // A number a kept float column holds only in exponent notation, which `dbase` doesn't
+        // write, goes into its cell now, right-aligned as numbers are: after the header, its
+        // record's deletion flag and the columns before it. The records are the features
+        // `write_shape` kept, counted again rather than held, so nothing is kept per cell.
+        let le16 = |at: usize| dbf.get(at..at + 2).and_then(|b| <[u8; 2]>::try_from(b).ok()).map(|b| usize::from(u16::from_le_bytes(b)));
+        let (Some(header), Some(stride)) = (le16(8), le16(10)) else {
+            return Err(shapefile_error("the written table has no header"));
+        };
+        let starts: Vec<usize> = specs
+            .iter()
+            .scan(1usize, |at, spec| {
+                let start = *at;
+                *at += usize::from(spec.len);
+                Some(start)
+            })
+            .collect();
+        let kept = ds.features.rows().filter(|f| shapefile_keeps(f.geometry(), ds.geometry_type));
+        for (record, f) in kept.enumerate() {
+            crate::progress::check()?;
+            for (k, (field, spec)) in ds.fields.iter().zip(&specs).enumerate().filter(|(_, (_, spec))| spec.ty == b'F') {
+                let (d, width) = (usize::from(spec.decimals), usize::from(spec.len));
+                let Some(text) = dbf_float_exponent(f.value(k), field.ty, d, width) else { continue };
+                // `dbase` left this cell empty: one missed would publish a blank number.
+                let start = starts.get(k).copied().ok_or_else(|| shapefile_error("a number's column is missing from the written table"))?;
+                let at = header + record * stride + start;
+                let cell = dbf.get_mut(at..at + width).ok_or_else(|| shapefile_error("a number's cell is past the written table"))?;
+                cell.copy_from_slice(format!("{text:>width$}").as_bytes());
             }
         }
     }
@@ -9467,6 +9670,46 @@ mod tests {
         std::fs::write(&path, b"").unwrap();
         assert!(open_lock_file(&path, false, 0o600).is_ok());
         assert!(open_lock_file(&path, true, 0o600).is_ok());
+    }
+
+    /// A mode the destination is given while a file is written to replace it is kept.
+    #[cfg(unix)]
+    #[test]
+    fn a_mode_changed_during_a_write_is_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_atomic_with(&path, |out| {
+            let staged = std::fs::read_dir(dir.path())?.flatten().find(|e| e.file_name() != "out.csv").map(|e| e.path());
+            let staged = staged.ok_or_else(|| std::io::Error::other("no staged file"))?;
+            assert_eq!(std::fs::metadata(staged)?.permissions().mode() & 0o777, 0o600, "owner-only while written");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+            out.write_all(b"new")
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    /// A text file written to a path is made as it goes, byte for byte the file the buffered
+    /// writer gives a download, with the same features left out.
+    #[test]
+    fn a_text_file_written_to_a_path_is_the_buffered_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let fields = vec![Field::new("name", FieldType::Text), Field::new("n", FieldType::Double)];
+        let mut ds = Dataset::new("places", GeometryType::Point, fields);
+        ds.push(Some(Geometry::Point(Coord::new(-93.27, 44.98))), vec![Value::Text("a, \"quoted\" one".into()), Value::Float(1.5)]);
+        ds.push(None, vec![Value::Text("no place".into()), Value::Null]);
+        ds.push(Some(Geometry::Point(Coord::new(2.35, 48.86))), vec![Value::Text("ü".into()), Value::Float(-0.0)]);
+        for ext in ["csv", "geojson", "kml", "gpx"] {
+            let path = dir.path().join(format!("places.{ext}"));
+            let left_out = write_path(&ds, &path).unwrap();
+            let (bytes, buffered_left_out) = projected_bytes(&ds, ext, Crs::LonLat).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "{ext}");
+            assert_eq!(left_out, buffered_left_out, "{ext}");
+        }
     }
 
     /// CSV and WKT CSV share header protection, including collisions with an existing guarded name.
@@ -9846,6 +10089,42 @@ mod tests {
         let (spec, changed) = kept_column(&ds, 0, "NOTE", &style, new_column(&ds, 0, 0));
         assert_eq!(spec.len, 254);
         assert_eq!(changed.as_deref(), Some("'NOTE' C(255) to C(254)"));
+    }
+
+    /// A number a kept float column holds only in exponent notation goes into its own feature's
+    /// record when features before it are left out (no geometry, or none that can be drawn), and
+    /// a number its fixed-point text holds stays in that text (#4163). A whole number does too, in
+    /// a float column without decimals (`1e+08` in `F(5,0)`, which is read as an integer field).
+    #[test]
+    fn exponent_text_goes_to_its_record_past_features_left_out() {
+        let fields =
+            vec![Field::new("NAME", FieldType::Text), Field::new("AREA", FieldType::Double), Field::new("COUNT", FieldType::Integer)];
+        let mut ds = Dataset::new("zones", GeometryType::Point, fields);
+        let point = |x: f64| Some(Geometry::Point(Coord::new(x, 1.0)));
+        let row = |name: &str, area: f64, count: i64| vec![Value::Text(name.into()), Value::Float(area), Value::Int(count)];
+        ds.push(None, row("none", 9.0e8, 900_000_000));
+        ds.push(point(f64::NAN), row("nan", 7.0e8, 700_000_000));
+        ds.push(point(0.0), row("a", 2.5e8, 100_000_000));
+        ds.push(None, row("none", 8.0e8, 800_000_000));
+        ds.push(point(1.0), row("b", 1.5, 5));
+        ds.push(point(2.0), row("c", 3.5e8, 12_345));
+        let style = DbfStyle {
+            encoding: crate::dbf::DbfEncoding::Utf8,
+            ldid: 0,
+            columns: vec![
+                crate::dbf::Column { name: b"NAME".to_vec(), ty: b'C', len: 10, decimals: 0 },
+                crate::dbf::Column { name: b"AREA".to_vec(), ty: b'F', len: 19, decimals: 11 },
+                crate::dbf::Column { name: b"COUNT".to_vec(), ty: b'F', len: 5, decimals: 0 },
+            ],
+        };
+        let (parts, left_out, widened) = shapefile_parts_styled(&ds, Crs::LonLat, Some(&style)).unwrap();
+        assert_eq!((left_out, widened.len()), (3, 0), "{widened:?}");
+        let dbf = &parts.iter().find(|(ext, _)| *ext == "dbf").unwrap().1;
+        let raw = crate::dbf::raw_table(dbf).unwrap();
+        let text = |b: &[u8]| String::from_utf8_lossy(b).to_string();
+        let cells: Vec<[String; 3]> = raw.records.iter().map(|r| [text(r[0]).trim().to_string(), text(r[1]), text(r[2])]).collect();
+        let row = |name: &str, area: &str, count: &str| [name.to_string(), format!("{area:>19}"), format!("{count:>5}")];
+        assert_eq!(cells, [row("a", "2.50000000000e+08", "1e+08"), row("b", "1.50000000000", "5"), row("c", "3.50000000000e+08", "12345")]);
     }
 
     /// A Shapefile export of a polygon layer holding a point and a feature without geometry writes
@@ -10434,6 +10713,31 @@ mod tests {
     }
 
     #[test]
+    fn ascii_grid_formats_by_contents() {
+        for grid in [
+            "ncols 2\nnrows 2\nxllcorner 500000\nyllcorner 4500000\ncellsize 10\n1 2\n3 4\n",
+            "NCOLS\t2\nNROWS 2\nXLLCENTER 5\nYLLCENTER 5\nDX 10\nDY 20\nNODATA_VALUE -9999\n1 2\n3 4\n",
+            "ncols 2\nnrows 2\nxleftcorner 0\nyllcorner 0\ncellsize 10\n1 2\n3 4\n",
+            "ncols 2\nnrows 2\nbyteorder 1\nxllcorner 0\nyllcorner 0\ncellsize 10\n1 2\n3 4\n",
+        ] {
+            assert_eq!(sniff_extension(grid.as_bytes()), Some("asc"));
+        }
+    }
+
+    #[test]
+    fn ascii_grid_sniff_does_not_take_unrelated_or_incomplete_text() {
+        for text in [
+            "ncols,nrows,cellsize\n2,2,10\n",
+            "ncols 2\nnrows 2\n",
+            "ncols 2\nnrows 2\nxllcorner 0\nyllcorner 0\ndx 10\n",
+            "ncols two\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 10\n",
+            "<html>ncols 2 nrows 2 xllcorner 0 yllcorner 0 cellsize 10</html>",
+        ] {
+            assert_ne!(sniff_extension(text.as_bytes()), Some("asc"), "{text}");
+        }
+    }
+
+    #[test]
     fn formats_by_contents() {
         let cases: [(&[u8], Option<&str>); 11] = [
             (b"PAR1\0\0", Some("parquet")),
@@ -10563,9 +10867,113 @@ mod tests {
     #[test]
     fn geojson_fallback_uses_the_last_features_member() {
         let text = r#"{"type":"FeatureCollection","features":[{"properties":{"discard":1},"geometry":null}],"features":null,"features":[{"properties":{"keep":2},"geometry":null}],"foreign":[1,2,3]}"#;
-        let (layer, _) = read_geojson_with_limit(text, "fallback", 16 << 10).unwrap();
+        let (layer, report) = read_geojson_with_limit(text, "fallback", 16 << 10).unwrap();
+        assert!(
+            report.messages.iter().any(
+                |note| note.loss == Some(crate::loss::LossCode::DroppedFeature) && note.as_str().ends_with("dropped 1 earlier feature")
+            )
+        );
         assert_eq!(layer.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["keep"]);
         assert_eq!(layer.features.value(0, 0), &Value::Int(2));
+    }
+
+    #[test]
+    fn geojson_repeated_features_member_shapes() {
+        use crate::source::{FeatureSource, Request, geojson::GeoJsonSource};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("points.geojson");
+        let first_array = r#"[{"geometry":null,"properties":{"id":1}},{"geometry":null,"properties":{"id":2}}]"#;
+        let last_array = r#"[{"geometry":null,"properties":{"id":3}}]"#;
+        let non_arrays = ["null", r#"{"geometry":null}"#, "true", "42", r#""text""#];
+        for (first, dropped) in [(first_array, 2)].into_iter().chain(non_arrays.map(|member| (member, 0))) {
+            for (last, kept) in [(last_array, 1)].into_iter().chain(non_arrays.map(|member| (member, 0))) {
+                let text = format!(r#"{{"type":"FeatureCollection","features":{first},"features":{last}}}"#);
+                let check_notes = |notes: &crate::loss::Notes| {
+                    let expected = (dropped > 0).then(|| {
+                        crate::loss::Note::loss(
+                            crate::loss::LossCode::DroppedFeature,
+                            format!("Repeated GeoJSON \"features\" member: dropped {dropped} earlier features"),
+                        )
+                    });
+                    assert_eq!(notes.iter().cloned().collect::<Vec<_>>(), expected.into_iter().collect::<Vec<_>>(), "{text}");
+                };
+
+                for (ds, report) in [read_geojson(&text, "points").unwrap(), read_geojson_with_limit(&text, "points", 16 << 10).unwrap()] {
+                    assert_eq!(ds.features.len(), kept, "{text}");
+                    if kept != 0 {
+                        assert_eq!(ds.features.value(0, 0), &Value::Int(3), "{text}");
+                    }
+                    check_notes(&report.messages);
+                }
+
+                std::fs::write(&path, &text).unwrap();
+                for limit in [0, u64::MAX] {
+                    let opened = GeoJsonSource::open_with(&path, "points", limit);
+                    if first == first_array && last == last_array {
+                        let source = opened.unwrap();
+                        let batch = source.read(&Request::all()).unwrap();
+                        assert_eq!(batch.features.len(), kept, "{text} with linked limit {limit}");
+                        assert_eq!(batch.features[0].attrs, [Value::Int(3)], "{text} with linked limit {limit}");
+                        check_notes(&source.info().notes);
+                    } else {
+                        assert!(
+                            matches!(opened, Err(DataError::Format(message)) if message.contains("array of features")),
+                            "{text} with linked limit {limit}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn geojson_reports_overwritten_and_unreadable_features_together() {
+        use crate::source::{FeatureSource, geojson::GeoJsonSource};
+
+        let text = r#"{"type":"FeatureCollection","features":[{},{}],"features":[{"geometry":{"type":"Invalid"}},{"geometry":null}]}"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("points.geojson");
+        std::fs::write(&path, text).unwrap();
+
+        let (_, eager) = read_path(&path).unwrap();
+        let (_, paste) = read_geojson_with_limit(text, "points", 16 << 10).unwrap();
+        let buffered = GeoJsonSource::open_with(&path, "points", 0).unwrap();
+        let in_memory = GeoJsonSource::open_with(&path, "points", u64::MAX).unwrap();
+        for notes in [&eager.messages, &paste.messages, &buffered.info().notes, &in_memory.info().notes] {
+            let losses = notes.iter().filter(|note| note.loss == Some(crate::loss::LossCode::DroppedFeature));
+            assert_eq!(
+                losses.map(|note| note.as_str()).collect::<Vec<_>>(),
+                ["Repeated GeoJSON \"features\" member: dropped 2 earlier features. 1 feature had unreadable geometry"]
+            );
+        }
+    }
+
+    #[test]
+    fn geojson_reports_overwritten_features() {
+        let clean = r#"{"type":"FeatureCollection","features":[{"geometry":null,"properties":{"id":3}}]}"#;
+        let empty_then_populated = r#"{"type":"FeatureCollection","features":[],"features":[{"geometry":null,"properties":{"id":3}}]}"#;
+        let duplicate =
+            r#"{"type":"FeatureCollection","features":[{},{}],"features":[{}],"featur\u0065s":[{"geometry":null,"properties":{"id":3}}]}"#;
+        for (text, lost) in [(clean, None), (empty_then_populated, None), (duplicate, Some(3))] {
+            let (_, eager) = read_geojson(text, "points").unwrap();
+            let (_, paste) = read_geojson_with_limit(text, "points", 16 << 10).unwrap();
+            let bytes = text.as_bytes();
+            let (from_bytes, browser) = read_bytes("points.geojson", bytes).unwrap();
+            let zip = crate::zip::write(&[("points.geojson".into(), bytes.to_vec())]).unwrap();
+            let (_, archive) = read_bytes("points.zip", &zip).unwrap();
+            assert_eq!(from_bytes.features.len(), 1);
+            assert_eq!(from_bytes.value(0, 0), &Value::Int(3));
+
+            for report in [eager, paste, browser, archive] {
+                if lost.is_none() {
+                    assert!(report.messages.is_empty(), "{:?}", report.messages);
+                }
+                let expected = lost.map(|count| format!("Repeated GeoJSON \"features\" member: dropped {count} earlier features"));
+                let notes = report.messages.iter().filter(|note| note.loss == Some(crate::loss::LossCode::DroppedFeature));
+                assert_eq!(notes.map(|note| note.as_str()).collect::<Vec<_>>(), expected.as_deref().into_iter().collect::<Vec<_>>());
+            }
+        }
     }
 
     #[test]
@@ -10611,8 +11019,11 @@ mod tests {
     fn geojson_review_boundary_charges_only_the_kept_features_array() {
         let features = vec![r#"{"geometry":null}"#; 600].join(",");
         let replaced = format!(r#"{{"type":"FeatureCollection","features":[{features}],"features":[]}}"#);
-        let (ds, _) = read_geojson_with_limit(&replaced, "last array", 16 << 10).unwrap();
+        let (ds, report) = read_geojson_with_limit(&replaced, "last array", 16 << 10).unwrap();
         assert!(ds.features.is_empty());
+        assert!(report.messages.iter().any(
+            |note| note.loss == Some(crate::loss::LossCode::DroppedFeature) && note.as_str().ends_with("dropped 600 earlier features")
+        ));
         let kept = format!(r#"{{"type":"FeatureCollection","features":[{features}]}}"#);
         assert!(read_geojson_with_limit(&kept, "last array", 16 << 10).unwrap_err().to_string().contains("memory budget"));
     }

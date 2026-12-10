@@ -87,7 +87,6 @@ const DIALOGS: &[&str] = &[
     "calculateGeometry",
     "renameLayer",
     "renameMap",
-    "coordinateSystem",
     "projectProperties",
     "defineProjection",
     "addShapefile",
@@ -168,6 +167,14 @@ fn surfaces() -> Vec<Surface> {
     all.push(Surface::new("pane Script, long script", vec![("ui.pane.script", Value::Null)], |a, _| a.ui.right == Some(RightPane::Script)));
     all.push(Surface::new("Script window", vec![("ui.script.window", json!({"detached": true}))], |a, _| a.workflow.script_window.out));
     all.push(Surface::new("table window", vec![table.clone(), ("ui.table.window", json!({"detached": true}))], |a, _| a.table.window.out));
+    // A right pane in a window of its own: the Symbology pane, one of the fullest.
+    let symbology_out = ("ui.pane.window", json!({"pane": "Symbology", "detached": true}));
+    all.push(Surface::new("Symbology window", vec![cities.clone(), symbology.clone(), symbology_out], |a, _| {
+        a.ui.pane_out(RightPane::Symbology)
+    }));
+    // The side-by-side view's second map in a window of its own: the map and its Attach.
+    let second_map = vec![("map.new", json!({"name": "Other"})), ("ui.splitView", json!({"window": true}))];
+    all.push(Surface::new("second map window", second_map, |a, _| a.ws.split_window.out && crate::splitwindow::other(a).is_some()));
     all.push(Surface::new("layout window", vec![layout.clone(), ("ui.layout.window", json!({"detached": true}))], |a, _| {
         a.layout.window.out && a.session.active_layout.is_some()
     }));
@@ -191,14 +198,18 @@ fn surfaces() -> Vec<Surface> {
     all.push(Surface::new("assistant connect", vec![("ui.pane.assistant", json!({"connect": true}))], |a, _| {
         a.ui.right == Some(RightPane::Assistant) && a.connect.view
     }));
-    // The coordinate systems window has no command: the globe beside a box opens it, which the
-    // fixture does as that box would.
+    // A box's coordinate systems window has no command: the globe beside the box opens it, which the
+    // fixture does as that box would. The map's own is opened by `coordinateSystem` below.
     all.push(
         Surface::new("coordinate systems window", vec![cities.clone(), ("ui.dialog", json!({"name": "projectProperties"}))], |_, ctx| {
             crate::crsexplorer::is_open(ctx)
         })
         .then(|_, ctx| crate::crsexplorer::open_for(ctx, "projectProperties", crate::crspicker::Offer::All, "EPSG:2056")),
     );
+    // Home › Coordinate System opens the same window, for the map's own system.
+    all.push(Surface::new("coordinate systems window for the map", vec![("ui.dialog", json!({"name": "coordinateSystem"}))], |_, ctx| {
+        crate::crsexplorer::is_open(ctx)
+    }));
     all.push(
         Surface::new("connected agent approval", vec![], |_, ctx| {
             ctx.memory(|m| m.area_rect(Id::unique("connected_agent_approval")).is_some())
@@ -219,6 +230,13 @@ fn surfaces() -> Vec<Surface> {
             }
         }),
     );
+    all.push(
+        Surface::new("recovery progress", vec![], |app, _| crate::autosave::replay_in_progress(app))
+            .then(|app, _| crate::autosave::show_replay_progress_for_layout_test(app)),
+    );
+    all.push(Surface::new("recovery result", vec![], |app, _| app.autosave.replay_summary.is_some()).then(|app, _| {
+        app.autosave.replay_summary = Some("Changes before “Add Feature” are back. Do that step and any after it again.".into());
+    }));
     all.push(Surface::new("assistant offer", vec![("ui.pane.assistant", Value::Null)], |a, _| {
         a.ui.right == Some(RightPane::Assistant) && a.connect.detected.as_ref().is_some_and(|names| !names.is_empty())
     }));

@@ -167,6 +167,32 @@ fn bars(d: &ChartData) -> Vec<(f64, &str)> {
     d.bars.iter().map(|(v, n)| (*v, n.as_str())).collect()
 }
 
+/// A chart outside a layout (#3678) reads the rows it is given, as a layout's grouped chart reads
+/// its layer's: a sum per region, the largest first, the feature with no number counted.
+#[test]
+fn grouped_bars_sum_the_rows_they_are_given_by_group() {
+    let ds = places();
+    let all = grouped_bars(&ds, None, "region", "people", StatKind::Sum, CHART_BARS).unwrap();
+    assert_eq!(bars(&all), [(12.0, "N"), (7.0, "E"), (4.0, "S"), (1.0, CHART_BLANK), (-3.0, "W")]);
+    assert_eq!((all.no_number, all.left_out), (1, 0));
+    // Only the first four rows: a, b, c and d.
+    let kept = [true, true, true, true, false, false, false];
+    let some = grouped_bars(&ds, Some(&kept), "region", "people", StatKind::Sum, CHART_BARS).unwrap();
+    assert_eq!(bars(&some), [(12.0, "N"), (7.0, "E"), (4.0, "S")]);
+    assert_eq!(some.no_number, 0);
+}
+
+/// A count reads no number, so it counts the feature a sum leaves out; past its limit the rest
+/// are gathered in an Other bar, none left out.
+#[test]
+fn grouped_bars_count_every_row_and_gather_those_past_the_limit() {
+    let ds = places();
+    let d = grouped_bars(&ds, None, "region", "region", StatKind::Count, 3).unwrap();
+    assert_eq!(bars(&d), [(2.0, "N"), (2.0, "S"), (3.0, CHART_OTHER)]);
+    assert_eq!((d.no_number, d.left_out), (0, 0));
+    assert!(grouped_bars(&ds, None, "nowhere", "people", StatKind::Sum, 3).is_none());
+}
+
 /// A layer's colours as its map frame draws them (#2487 part 3): each feature by its own
 /// geometry (a line in a point layer by its stroke), one without by the layer's, and a colour
 /// that depends on `@map_scale` at the frame's scale.
@@ -2829,4 +2855,45 @@ fn a_grids_y_step_is_left_out_unless_set() {
     // A file saved before reads as the same step both ways.
     let old: Grid = serde_json::from_value(json!({"step": 5.0, "color": [1, 2, 3, 255]})).unwrap();
     assert_eq!(old.step_y, None);
+}
+
+/// A legend's hidden classes (#3735) save only when set; a hand-edited file's are brought into
+/// range and counted, and never fail the read.
+#[test]
+fn legend_hidden_classes_save_only_when_set_and_load_into_range() {
+    use serde_json::json;
+    let plain = r#"{"Legend":{"frame":1,"title":"L","all_classes":false,"hide_other":false}}"#;
+    let set = r#"{"Legend":{"frame":1,"title":"L","all_classes":false,"hide_other":false,"hidden_classes":{"a":["x"]}}}"#;
+    for (text, hides) in [(plain, false), (set, true)] {
+        let k: ElementKind = serde_json::from_str(text).unwrap();
+        assert_eq!(serde_json::to_string(&k).unwrap(), text);
+        assert_eq!(k.legend_hides_classes(), hides);
+    }
+    let many: Vec<String> = (0..=MAX_LEGEND_LABELS).map(|i| format!("c{i:05}")).collect();
+    // (what the file holds, what is kept, adjusted, cut: a cut element counts as adjusted too)
+    let cases = [
+        (json!(7), json!(null), 1, 0),
+        (json!({"a": ["x", 3], "b": "y"}), json!({"a": ["x"]}), 1, 0),
+        (json!(null), json!(null), 0, 0),
+        // A layer left with no class means every class listed.
+        (json!({"a": []}), json!(null), 1, 0),
+        (json!({"A": ["x"], "a": ["y"]}), json!({"A": ["x"]}), 1, 1),
+        // A long class name is kept whole: cut, it would match no class.
+        (json!({"a": ["x".repeat(500)]}), json!({"a": ["x".repeat(500)]}), 0, 0),
+    ];
+    let load = |given: &serde_json::Value| {
+        let frame = json!({"id": 1, "name": "f", "x": 0, "y": 0, "w": 100, "h": 100,
+            "kind": {"MapFrame": {"map": "M", "center": {"x": 0, "y": 0}, "scale": 1e6}}});
+        let legend = json!({"id": 2, "name": "l", "x": 0, "y": 0, "w": 50, "h": 50,
+            "kind": {"Legend": {"frame": 1, "title": "L", "all_classes": false, "hide_other": false, "hidden_classes": given}}});
+        let mut l: Layout = serde_json::from_value(json!({"name": "x", "width": 297, "height": 210, "elements": [frame, legend]})).unwrap();
+        let repairs = l.clamp();
+        let saved = serde_json::to_value(&l.element(2).unwrap().kind).unwrap()["Legend"]["hidden_classes"].clone();
+        (saved, repairs.elements_adjusted, repairs.elements_cut)
+    };
+    for (given, kept, adjusted, cut) in cases {
+        assert_eq!(load(&given), (kept, adjusted, cut), "{given}");
+    }
+    let (saved, _, cut) = load(&json!({"a": many}));
+    assert_eq!((saved["a"].as_array().unwrap().len(), cut), (MAX_LEGEND_LABELS, 1));
 }
