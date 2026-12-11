@@ -1285,20 +1285,27 @@ impl ElementKind {
         kept: Option<&[bool]>,
         colour: Option<&dyn Fn(usize) -> Option<Rgba>>,
     ) -> Option<ChartData> {
-        self.chart_data_within(ds, kept, colour, tally_limit())
+        self.chart_data_within(ds, kept, colour, None)
     }
 
-    /// [`ElementKind::chart_data_with`] with the tally held to `limit` bytes (#4191). Grouped, past it
-    /// the read stops with no bars and [`ChartData::too_many_values`], rather than hold a tally in
-    /// step with the rows: the group values, the stack values and their pairs are measured as each
-    /// row is read, so it holds at most one row's more than the limit.
+    /// [`ElementKind::chart_data_with`] with the tally held to `tally_cap` bytes (#4191); `None` holds it
+    /// to [`tally_limit`], asked only once the tally passes [`TALLY_FLOOR`], so an ordinary chart,
+    /// drawn on every frame, never asks the system for its free memory. Grouped, past the cap the
+    /// read stops with no bars and [`ChartData::too_many_values`], rather than hold a tally in step
+    /// with the rows: the group values, the stack values and their pairs are measured as each row is
+    /// read, so it holds at most one row's more than the cap.
     pub(super) fn chart_data_within(
         &self,
         ds: &rustgis_data::Dataset,
         kept: Option<&[bool]>,
         colour: Option<&dyn Fn(usize) -> Option<Rgba>>,
-        limit: usize,
+        tally_cap: Option<usize>,
     ) -> Option<ChartData> {
+        let planned = std::cell::OnceCell::new();
+        let too_big = |bytes: usize| match tally_cap {
+            Some(cap) => bytes > cap,
+            None => bytes > TALLY_FLOOR && bytes > *planned.get_or_init(tally_limit),
+        };
         let ElementKind::Chart { field, label, group, statistic, order, bars, other, .. } = self else { return None };
         let fi = ds.field_index(field)?;
         let gi = match group {
@@ -1378,7 +1385,7 @@ impl ElementKind {
                         }
                     }
                     // Past what memory gives the tally, no bars: the chart says so, never a cut tally.
-                    if tally_bytes(&index, &stacks, cells.len()) > limit {
+                    if too_big(tally_bytes(&index, &stacks, cells.len())) {
                         return Some(ChartData { too_many_values: true, ..ChartData::default() });
                     }
                 }

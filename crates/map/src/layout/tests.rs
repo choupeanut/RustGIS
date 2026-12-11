@@ -216,13 +216,13 @@ fn many_values(n: usize) -> rustgis_data::Dataset {
 #[test]
 fn a_grouped_chart_with_more_values_than_its_memory_holds_is_refused_not_cut() {
     let ds = many_values(2000);
-    let small = 100 * chart::PER_GROUP;
+    let small = Some(100 * chart::PER_GROUP);
     let by = |group: &str| chart(serde_json::json!({"field": "people", "group": group, "statistic": "count"}));
     // A text and a number of its own on every row.
     for group in ["id", "num"] {
         let d = by(group).chart_data_within(&ds, None, None, small).unwrap();
         assert!(d.too_many_values && d.bars.is_empty(), "{group}: {d:?}");
-        let d = by(group).chart_data_within(&ds, None, None, 1 << 30).unwrap();
+        let d = by(group).chart_data_within(&ds, None, None, Some(1 << 30)).unwrap();
         assert!(!d.too_many_values, "{group}");
         assert_eq!(d.bars.len(), CHART_BARS, "{group}");
     }
@@ -235,9 +235,9 @@ fn a_grouped_chart_with_more_values_than_its_memory_holds_is_refused_not_cut() {
     // A stack field with a value per row: one group, a pair per row.
     let stacked = chart(serde_json::json!({"field": "people", "group": "few", "statistic": "count", "stack": "id"}));
     assert!(stacked.chart_data_within(&ds, None, None, small).unwrap().too_many_values);
-    assert!(!stacked.chart_data_within(&ds, None, None, 1 << 30).unwrap().too_many_values);
+    assert!(!stacked.chart_data_within(&ds, None, None, Some(1 << 30)).unwrap().too_many_values);
     // The limit is never below its floor, so a layer of ordinary size is never refused.
-    assert!(chart::tally_limit() >= chart::TALLY_FLOOR);
+    assert!(tally_limit() >= TALLY_FLOOR);
     assert_eq!(std::mem::size_of::<stats::Tally>(), 48);
 }
 

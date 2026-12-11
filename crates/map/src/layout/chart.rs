@@ -35,6 +35,10 @@ pub fn tally_limit() -> usize {
     rustgis_data::memory::planned(TALLY_FLOOR, TALLY_CEILING, 1)
 }
 
+/// What a refusal for the tally says after who was refused, with the way out (#4191).
+pub const TOO_MANY_VALUES: &str =
+    "has more distinct values than this computer can tally now: group by a field with fewer values, or filter first";
+
 /// The bytes a grouped chart's tally holds: its distinct group values and stack values with their
 /// names, and `cells` pairs of them (a stacked chart's).
 pub(super) fn tally_bytes(groups: &ValueIndex, stacks: &ValueIndex, cells: usize) -> usize {
@@ -63,10 +67,10 @@ pub fn grouped_bars(
     statistic: StatKind,
     bars: usize,
 ) -> Option<ChartData> {
-    grouped_bars_within(ds, kept, group, field, statistic, bars, tally_limit())
+    grouped_bars_within(ds, kept, group, field, statistic, bars, None)
 }
 
-/// [`grouped_bars`] with the tally held to `limit` bytes instead of [`tally_limit`].
+/// [`grouped_bars`] with the tally held to `tally_cap` bytes instead of [`tally_limit`] (`None`).
 pub fn grouped_bars_within(
     ds: &rustgis_data::Dataset,
     kept: Option<&[bool]>,
@@ -74,7 +78,7 @@ pub fn grouped_bars_within(
     field: &str,
     statistic: StatKind,
     bars: usize,
-    limit: usize,
+    tally_cap: Option<usize>,
 ) -> Option<ChartData> {
     ElementKind::Chart {
         frame: 0,
@@ -102,7 +106,7 @@ pub fn grouped_bars_within(
         form: ChartForm::Bars,
         percent: false,
     }
-    .chart_data_within(ds, kept, None, limit)
+    .chart_data_within(ds, kept, None, tally_cap)
 }
 
 /// How a chart orders its bars.
