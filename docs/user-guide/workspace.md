@@ -903,7 +903,9 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
   **Chart this layer…** on a layer's card makes a bar chart of that layer: a bar per value of a
   field, counting its features or taking the sum, mean, minimum or maximum of a numeric field,
   over the **Whole layer** or only the features **In view**. A chart shows up to ten bars, the
-  largest first; with more values than that, the tenth is one **Other** bar for the rest. A chart
+  largest first; with more values than that, the tenth is one **Other** bar for the rest. A field
+  with more distinct values than this computer can tally is refused: group by a field with fewer
+  values, or filter first. A chart
   belongs to its map: it stays in the pane's Charts section while that map moves, hides while
   another map is shown, and goes when its own close button removes it or another project opens;
   **Edit chart** changes one. They aren't saved with the project (`info.chart` reads one
