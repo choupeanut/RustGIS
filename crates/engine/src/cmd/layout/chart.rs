@@ -788,8 +788,8 @@ mod tests {
         assert!(chart_losses(&kind, &drawn, "Parcels", "area").is_empty());
     }
 
-    /// A refused chart in a box too small for a treemap gets its one notice and no crowded one: it has
-    /// no boxes to be crowded.
+    /// A refused chart in a box too small for a treemap gets its one notice and no crowded one, though
+    /// the data it would have had does crowd the box (the guard).
     #[test]
     fn a_refused_chart_in_a_small_box_gets_no_crowded_notice() {
         let element: rustgis_map::layout::Element = serde_json::from_value(json!({
@@ -797,7 +797,10 @@ mod tests {
             "kind": {"Chart": {"frame": 1, "layer": "Parcels", "field": "area", "group": "id", "form": "treemap"}}
         }))
         .unwrap();
-        let refused = ChartData { too_many_values: true, ..ChartData::default() };
+        let crowded = ChartData { bars: vec![(1.0, "a".into())], title: "Count by id".into(), ..ChartData::default() };
+        let look = element.kind.chart_look().unwrap_or_default();
+        assert!(rustgis_render::layout::chart_crowded(&crowded, &look, element.w, element.h).is_some(), "the box must crowd the data");
+        let refused = ChartData { too_many_values: true, ..crowded };
         let said = chart_notices(&element, &refused, false);
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(said[0].0.starts_with("the chart is not drawn: "), "{said:?}");
