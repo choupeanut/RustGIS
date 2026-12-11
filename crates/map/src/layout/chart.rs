@@ -24,6 +24,10 @@ const TALLY_CEILING: usize = 1 << 30;
 pub(super) const PER_GROUP: usize = 192;
 /// What a distinct value of the stack field holds besides its text.
 pub(super) const PER_STACK_VALUE: usize = 96;
+/// What a key of a number or a yes/no holds in `by_value` (its key, its index and the table's control
+/// bytes): charged for each key, since values written alike (1 and 1.0000001) are one group but
+/// each is a key of its own.
+pub(super) const PER_KEY: usize = 48;
 /// What a pair of a group value and a stack value holds: a sum, a colour and two indexes in a B-tree.
 pub(super) const PER_CELL: usize = 64;
 
@@ -40,14 +44,16 @@ pub const TOO_MANY_VALUES: &str =
     "has more distinct values than this computer can tally now: group by a field with fewer values, or filter first";
 
 /// The bytes a grouped chart's tally holds: its distinct group values and stack values with their
-/// names, and `cells` pairs of them (a stacked chart's).
+/// names and number keys, and `cells` pairs of them (a stacked chart's).
 pub(super) fn tally_bytes(groups: &ValueIndex, stacks: &ValueIndex, cells: usize) -> usize {
     groups
         .len
         .saturating_mul(PER_GROUP)
         .saturating_add(groups.text)
+        .saturating_add(groups.by_value.len().saturating_mul(PER_KEY))
         .saturating_add(stacks.len.saturating_mul(PER_STACK_VALUE))
         .saturating_add(stacks.text)
+        .saturating_add(stacks.by_value.len().saturating_mul(PER_KEY))
         .saturating_add(cells.saturating_mul(PER_CELL))
 }
 

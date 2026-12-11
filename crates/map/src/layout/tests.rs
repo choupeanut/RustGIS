@@ -241,6 +241,32 @@ fn a_grouped_chart_with_more_values_than_its_memory_holds_is_refused_not_cut() {
     assert_eq!(std::mem::size_of::<stats::Tally>(), 48);
 }
 
+/// Numbers that are written alike but differ in their bits are one group, as ever, and each one
+/// is still a key the tally holds (#4191): 2,000 of them past a small cap are refused, grouped or
+/// stacked, though the groups and the names stay at one.
+#[test]
+fn a_chart_charges_the_keys_of_values_that_read_alike() {
+    use rustgis_data::{Dataset, Field, FieldType, Value};
+    let mut ds =
+        Dataset::new("t", rustgis_data::GeometryType::None, vec![Field::new("d", FieldType::Double), Field::new("s", FieldType::Text)]);
+    for i in 0..2000 {
+        ds.push(None, vec![Value::Float(1.0 + i as f64 * (-44.0_f64).exp2()), Value::Text("x".into())]);
+    }
+    let first = ds.value(0, 0).to_string();
+    assert!((1..2000).all(|i| ds.value(i, 0).to_string() == first), "the values must read alike");
+    let small = Some(100 * chart::PER_GROUP);
+    let grouped = chart(serde_json::json!({"field": "d", "group": "d", "statistic": "count"}));
+    // As many bits as keys: the one group they make is unchanged under a roomy cap.
+    let d = grouped.chart_data_within(&ds, None, None, Some(1 << 30)).unwrap();
+    assert_eq!((d.too_many_values, d.bars.len(), d.bars.first().map(|b| b.0)), (false, 1, Some(2000.0)));
+    assert!(grouped.chart_data_within(&ds, None, None, small).unwrap().too_many_values);
+    // The same as a stack field.
+    let stacked = chart(serde_json::json!({"field": "d", "group": "s", "statistic": "count", "stack": "d"}));
+    let d = stacked.chart_data_within(&ds, None, None, Some(1 << 30)).unwrap();
+    assert_eq!((d.too_many_values, d.bars.len()), (false, 1));
+    assert!(stacked.chart_data_within(&ds, None, None, small).unwrap().too_many_values);
+}
+
 /// A layer's colours as its map frame draws them (#2487 part 3): each feature by its own
 /// geometry (a line in a point layer by its stroke), one without by the layer's, and a colour
 /// that depends on `@map_scale` at the frame's scale.
