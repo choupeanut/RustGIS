@@ -8633,8 +8633,8 @@ impl TextLosses {
             let what = match (n, markers) {
                 (1, false) => "1 blank text value reads".to_string(),
                 (n, false) => format!("{n} blank text values read"),
-                (1, true) => "1 text value, blank or Null, reads".to_string(),
-                (n, true) => format!("{n} text values, blank or Null, read"),
+                (1, true) => "1 text value, blank or Null in angle brackets, reads".to_string(),
+                (n, true) => format!("{n} text values, blank or Null in angle brackets, read"),
             };
             notes.push(crate::loss::Note::loss(
                 crate::loss::LossCode::DroppedValue,
@@ -12469,7 +12469,7 @@ mod tests {
             rows.retain(|f| f.geometry.is_some());
         });
         for ext in ["csv", "zip"] {
-            let said = "t: 3 text values, blank or Null, read back as empty (null), in 'note'";
+            let said = "t: 3 text values, blank or Null in angle brackets, read back as empty (null), in 'note'";
             assert_eq!(text_notes(&ds, ext), [said], "{ext}");
             // The redactor reads `<Null>` as a body's start, so the notice names the marker without brackets (#4220).
             assert_eq!(crate::diagnostics::redact(said), said);

@@ -1103,7 +1103,7 @@ pub fn validate_class_name(name: &str) -> Result<(), &'static str> {
         return Err("Class names may contain at most 256 characters.");
     }
     if rustgis_data::Value::is_null_marker(name) {
-        return Err("Null is reserved for missing values. Choose another class name.");
+        return Err("The bracketed form of Null is reserved for missing values. Choose another class name.");
     }
     Ok(())
 }
@@ -4276,8 +4276,10 @@ mod tests {
     #[test]
     fn the_null_class_name_refusal_is_said_whole() {
         let said = validate_class_name("<Null>").unwrap_err();
-        assert_eq!(said, "Null is reserved for missing values. Choose another class name.");
+        assert_eq!(said, "The bracketed form of Null is reserved for missing values. Choose another class name.");
         assert_eq!(rustgis_data::diagnostics::redact(said), said);
+        // Plain Null is an ordinary name; only the bracketed marker is reserved.
+        assert_eq!(validate_class_name("Null"), Ok(()));
         assert_eq!(validate_class_name("Forest"), Ok(()));
     }
 
