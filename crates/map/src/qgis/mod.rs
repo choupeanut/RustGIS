@@ -1050,7 +1050,7 @@ pub fn read_project(text: &str, dir: &str, images: &mut ReadImage, report: &mut 
     let doc = parse(text, "a QGIS project")?;
     let root = doc.root_element();
     if !root.has_tag_name("qgis") {
-        return Err("not a QGIS project (.qgs): its root element isn't <qgis>".into());
+        return Err("not a QGIS project (.qgs): its root element isn't qgis".into());
     }
     symbol::read_images(root, dir, images, report);
     // The main map canvas: its view, and (before QGIS 3) the project's coordinate system.
@@ -1443,7 +1443,7 @@ pub fn read_style(text: &str, layer: &str, dir: &str, images: &mut ReadImage, re
     let doc = parse(text, "a QGIS layer style")?;
     let root = doc.root_element();
     if !root.has_tag_name("qgis") {
-        return Err("not a QGIS layer style (.qml): its root element isn't <qgis>".into());
+        return Err("not a QGIS layer style (.qml): its root element isn't qgis".into());
     }
     symbol::read_images(root, dir, images, report);
     Ok(read_style_node(root, layer, report))
