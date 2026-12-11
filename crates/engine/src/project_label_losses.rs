@@ -66,6 +66,10 @@ impl<'de> Deserialize<'de> for MoveCount {
     }
 }
 
+/// The expressions a label class sets by feature (text, size, color, angle): a positional list
+/// holds this many, and one longer doesn't read as a class at all.
+const LABEL_BY_LEN: usize = 4;
+
 /// Counts what the reader drops from a label class's `by` expressions without keeping their
 /// text: the project's own bytes already hold it once, and a second tree is not needed.
 #[derive(Default)]
@@ -95,7 +99,7 @@ impl<'de> Visitor<'de> for ExpressionMap {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         // The reader takes `by` through `serde_json::Value`, which keeps the last value for a
         // repeated key: keep the latest result too, so a duplicated expression is counted once.
-        let mut latest = [false; 4];
+        let mut latest = [false; LABEL_BY_LEN];
         while let Some(key) = map.next_key::<String>()? {
             let slot = match key.as_str() {
                 "text" => Some(0),
@@ -142,7 +146,7 @@ impl<'de> Visitor<'de> for ExpressionMap {
         // four elements don't read as a class at all, and the reader drops every expression in
         // it: each over-long one is counted here as `long`, each other expression in a list that
         // long as `listed`, and the rest are consumed so the project still parses.
-        let mut latest = [false; 4];
+        let mut latest = [false; LABEL_BY_LEN];
         let mut n = 0usize;
         let mut extra = 0usize;
         let mut usable = 0usize;
@@ -159,7 +163,7 @@ impl<'de> Visitor<'de> for ExpressionMap {
         }
         Ok(LongExpressions {
             long: latest.into_iter().filter(|over| *over).count().saturating_add(extra),
-            listed: if n > latest.len() { usable } else { 0 },
+            listed: if n > LABEL_BY_LEN { usable } else { 0 },
         })
     }
 }
@@ -611,7 +615,7 @@ fn count<'a>(
                     [
                         ("name", name.clone().into()),
                         ("n", classes.listed.to_string().into()),
-                        ("max", "4".to_string().into()),
+                        ("max", LABEL_BY_LEN.to_string().into()),
                         ("what", NoticeText::term(what)),
                     ],
                 ),
