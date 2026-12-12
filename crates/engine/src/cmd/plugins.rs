@@ -861,7 +861,17 @@ impl Session {
         if !rustgis_plugins::is_current(pin.plugin()) {
             return Err("the plugin was disabled, updated or removed".into());
         }
-        let params = params.clone();
+        // A folder or a file to write that its dialog declares reaches the program as a full path
+        // (it runs in the plugin's own folder), whether it comes from the dialog, a script or the
+        // command line, and a file to write is none the session reads (#3382).
+        let params = rustgis_plugins::tools::command_paths(&cmd.decl.form, params)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use rustgis_plugins::manifest::FileMode;
+            let saves = cmd.decl.form.iter().filter(|p| p.kind == "file" && p.mode == FileMode::Save);
+            let saves = saves.filter_map(|p| params.get(&p.name).and_then(Value::as_str)).map(std::path::Path::new);
+            super::gp::refuse_bad_saves(self, saves, &[])?;
+        }
         let params = &params;
         let id = rustgis_plugins::command_id(&cmd.plugin.manifest.id, &cmd.decl.id);
         let id = id.as_str();

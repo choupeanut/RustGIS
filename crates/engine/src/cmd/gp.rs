@@ -1611,6 +1611,33 @@ fn staged_by_suite<'a>(spec: &rustgis_analysis::ToolSpec, params: &'a Value) -> 
     }
 }
 
+/// Refuses what a plugin's files to write (`saves`) must not be: a file the session reads
+/// ([`refuse_own_source`]), one named twice (the second would replace the first), or one of `reads`,
+/// the files the same run reads. The plugin writes its own file, so what RustGIS's writers refuse
+/// is refused before it gets the path.
+#[cfg(not(target_arch = "wasm32"))]
+pub(in crate::cmd) fn refuse_bad_saves<'p>(
+    s: &Session,
+    saves: impl Iterator<Item = &'p std::path::Path>,
+    reads: &[&std::path::Path],
+) -> Result<(), String> {
+    let mut written = Vec::new();
+    for path in saves {
+        refuse_own_source(s, path)?;
+        if let Ok(path) = resolved(path) {
+            if written.contains(&path) {
+                return Err("two parameters name the same file to write; choose a different output file".into());
+            }
+            written.push(path);
+        }
+        let same = |read: &&std::path::Path| resolved(read).is_ok_and(|read| resolved(path).is_ok_and(|path| path == read));
+        if reads.iter().any(same) {
+            return Err("destination is a file the run reads; choose a different output file".into());
+        }
+    }
+    Ok(())
+}
+
 /// [`inputs_of`] from the session as it is; `tiled` as there.
 fn map_inputs<'a>(
     s: &'a Session,
@@ -1631,20 +1658,7 @@ fn map_inputs<'a>(
                 .filter_map(|p| params.get(p.name).and_then(Value::as_str))
                 .map(std::path::Path::new)
         };
-        let mut written = Vec::new();
-        for path in named(FileMode::Save) {
-            refuse_own_source(s, path)?;
-            if let Ok(path) = resolved(path) {
-                if written.contains(&path) {
-                    return Err("two parameters name the same file to write; choose a different output file".into());
-                }
-                written.push(path);
-            }
-            let same = |read: &std::path::Path| resolved(read).is_ok_and(|read| resolved(path).is_ok_and(|path| path == read));
-            if named(FileMode::Path).any(same) {
-                return Err("destination is a file the run reads; choose a different output file".into());
-            }
-        }
+        refuse_bad_saves(s, named(FileMode::Save), &named(FileMode::Path).collect::<Vec<_>>())?;
     }
     inputs_of(Snapshot::of(s), spec, params, tiled).map(|inputs| MapInputs { waits: s.in_place_wait, ..inputs })
 }
