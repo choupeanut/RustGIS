@@ -19,6 +19,8 @@ mod layout_removed_layer;
 mod drop_shadow;
 #[path = "tests/parquet_columns.rs"]
 mod parquet_columns;
+#[path = "tests/symbology_copy.rs"]
+mod symbology_copy;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/ascii_grid_urls.rs"]

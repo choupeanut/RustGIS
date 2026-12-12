@@ -1,0 +1,258 @@
+//! Layers › Copy Symbology and Paste Symbology (#4060): how one layer is drawn, onto one layer or
+//! several.
+//!
+//! A feature layer's symbology is its renderer, labels, transparency, blend, drop shadow and glow,
+//! its stacked strokes and fills (No Fill as the layer has it), symbol levels, marker rotation,
+//! chart, symbol-by expressions, size field and reference scale; a raster's is its style, its
+//! transparency and blend. Everything else stays on the layer it is pasted on: name, visibility,
+//! scale range, definition query, display filters, mask, time, aggregation, extrusion and data.
+//! The clipboard holds the symbology only (never rows or pixels) and is the session's, as the
+//! layer clipboard is: it isn't saved with the project.
+
+use rustgis_data::GeometryType;
+use rustgis_data::raster::ColorHint;
+use rustgis_map::effects::{Blend, DropShadow, OuterGlow};
+use rustgis_map::fills::FillLayer;
+use rustgis_map::symbol_by::{SizeBy, SymbolBy};
+use rustgis_map::symbology::{Labeling, LineStroke, MarkerRotation};
+use rustgis_map::{DiagramSettings, HiddenFills, Layer, NoFill, RasterRenderer, RasterStyle, Renderer, Stretch};
+use serde_json::{Value, json};
+
+use super::need_layer;
+use crate::{CmdResult, CommandSpec as C, Session};
+
+/// One layer's symbology, as it was when copied.
+#[derive(Clone, Debug)]
+pub struct SymbologyClip {
+    /// The layer it was copied from, by the name it had then.
+    pub source: String,
+    look: Look,
+}
+
+#[derive(Clone, Debug)]
+enum Look {
+    Features(Box<FeatureLook>),
+    Raster(Box<RasterLook>),
+}
+
+/// A feature layer's symbology: the fields of [`Layer`] that say how it is drawn.
+#[derive(Clone, Debug)]
+struct FeatureLook {
+    geometry: GeometryType,
+    renderer: Renderer,
+    labels: Labeling,
+    transparency: f32,
+    blend: Blend,
+    shadow: Option<DropShadow>,
+    glow: Option<OuterGlow>,
+    line_strokes: Vec<LineStroke>,
+    fill_layers: Vec<FillLayer>,
+    no_fill: Option<NoFill>,
+    hidden_fills: Option<HiddenFills>,
+    stroke_levels: bool,
+    fill_outline_level: Option<u8>,
+    marker_rotation: Option<MarkerRotation>,
+    diagram: Option<DiagramSettings>,
+    symbol_by: SymbolBy,
+    size_by: Option<SizeBy>,
+    reference_scale: Option<f64>,
+}
+
+/// A raster's symbology.
+#[derive(Clone, Debug)]
+struct RasterLook {
+    style: RasterStyle,
+    transparency: f32,
+    blend: Blend,
+}
+
+impl Look {
+    fn of(l: &Layer) -> Look {
+        match &l.raster {
+            Some(r) => Look::Raster(Box::new(RasterLook { style: r.style.clone(), transparency: l.transparency, blend: l.blend })),
+            None => Look::Features(Box::new(FeatureLook {
+                geometry: l.geometry_type(),
+                renderer: l.renderer.clone(),
+                labels: l.labels.clone(),
+                transparency: l.transparency,
+                blend: l.blend,
+                shadow: l.shadow,
+                glow: l.glow,
+                line_strokes: l.line_strokes.clone(),
+                fill_layers: l.fill_layers.clone(),
+                no_fill: l.no_fill,
+                hidden_fills: l.hidden_fills.clone(),
+                stroke_levels: l.stroke_levels,
+                fill_outline_level: l.fill_outline_level,
+                marker_rotation: l.marker_rotation.clone(),
+                diagram: l.diagram.clone(),
+                symbol_by: l.symbol_by.clone(),
+                size_by: l.size_by.clone(),
+                reference_scale: l.reference_scale,
+            })),
+        }
+    }
+}
+
+pub fn commands() -> Vec<C> {
+    vec![
+        C::new("layer.copySymbology", "Copy Symbology", "Layers", copy).roles(&[]).effects(crate::policy::Effects::NONE).view().when(need_layer).params(
+            r#"{"layer"?: name|id (default: the active layer; one layer, a feature layer or a raster)}"#,
+        ),
+        C::new("layer.pasteSymbology", "Paste Symbology", "Layers", paste).roles(&[]).effects(crate::policy::Effects::NONE).when(need_copied).params(
+            r#"{"layer"?: name|id | [name|id, …] (default: the layer selection; feature layers of the copied layer's geometry, or rasters if a raster was copied: a layer that can't draw it, as one without a field it classes by or with too few bands, is left as it is and named)}"#,
+        ),
+    ]
+}
+
+fn need_copied(s: &Session) -> Option<&'static str> {
+    if s.symbology_clipboard.is_some() { None } else { Some("copy a layer's symbology first (Layers › Copy Symbology)") }
+}
+
+fn copy(s: &mut Session, p: &Value) -> CmdResult {
+    if p.get("layer").is_some_and(Value::is_array) {
+        return Err("copy the symbology of one layer at a time".into());
+    }
+    let id = s.layer_id(p)?;
+    let l = s.map().layer(id).ok_or("no such layer")?;
+    if l.graphics {
+        return Err(format!("{} is a graphics layer: each graphic has its own style, so it has no symbology to copy", l.name));
+    }
+    let (source, look) = (l.name.clone(), Look::of(l));
+    let kind = if matches!(look, Look::Raster(_)) { "raster" } else { "features" };
+    s.symbology_clipboard = Some(SymbologyClip { source: source.clone(), look });
+    s.notify(format!("Copied the symbology of {source}"), false);
+    Ok(json!({"copied": source, "kind": kind}))
+}
+
+/// Why `l` can't be drawn with `clip`'s symbology, if it can't.
+fn refusal(l: &Layer, clip: &SymbologyClip) -> Option<String> {
+    let source = &clip.source;
+    let name = &l.name;
+    match &clip.look {
+        Look::Features(look) => {
+            if l.is_raster() {
+                return Some(format!("{name} is a raster; the symbology copied from {source} is for feature layers"));
+            }
+            if l.graphics {
+                return Some(format!(
+                    "{name} is a graphics layer: each graphic has its own style, so it can't take the symbology copied from {source}"
+                ));
+            }
+            if l.geometry_type() != look.geometry {
+                return Some(format!(
+                    "{name} is a {} layer; the symbology copied from {source} is for {} layers",
+                    l.geometry_type().label(),
+                    look.geometry.label()
+                ));
+            }
+            let diagram = look.diagram.iter().flat_map(|d| d.categories.iter().map(|c| c.field.as_str()));
+            let fields = look.renderer.field().into_iter().chain(look.size_by.iter().map(|z| z.field.as_str())).chain(diagram);
+            fields
+                .filter(|f| !f.is_empty() && l.dataset.field_index(f).is_none())
+                .map(|f| format!("{name} has no field '{f}', which the symbology copied from {source} draws by"))
+                .next()
+        }
+        Look::Raster(look) => {
+            let Some(rl) = &l.raster else {
+                return Some(format!("{name} is a feature layer; the symbology copied from {source} is for rasters"));
+            };
+            let Some(data) = &rl.data else { return Some(format!("{name}'s pixels aren't read yet")) };
+            let n = data.band_count();
+            if let Some(top) = look.style.renderer.bands().into_iter().max().filter(|b| *b >= n) {
+                return Some(format!("{name} has {n} band(s); the symbology copied from {source} draws band {}", top.saturating_add(1)));
+            }
+            if matches!(look.style.renderer, RasterRenderer::Colormap { .. }) && !matches!(data.color, ColorHint::Palette(_)) {
+                return Some(format!("{name} has no colour table, which the symbology copied from {source} draws with"));
+            }
+            None
+        }
+    }
+}
+
+fn paste(s: &mut Session, p: &Value) -> CmdResult {
+    let clip = s.symbology_clipboard.clone().ok_or("no symbology has been copied")?;
+    let ids = super::layer::layer_ids(s, p)?;
+    // Every layer is checked before one is changed: a paste that is refused changes nothing.
+    let (mut pasting, mut refused) = (Vec::new(), Vec::new());
+    for id in ids {
+        let Some(l) = s.map().layer(id) else { continue };
+        match refusal(l, &clip) {
+            None => pasting.push(id),
+            Some(why) => refused.push(why),
+        }
+    }
+    if pasting.is_empty() {
+        return Err(if refused.is_empty() { "no layer to paste the symbology on".into() } else { refused.join("; ") });
+    }
+    let what = format!("the symbology copied from {}", clip.source);
+    let (mut names, mut custom) = (Vec::new(), Vec::new());
+    for id in &pasting {
+        let Some(l) = s.map_mut().layer_mut(*id) else { continue };
+        names.push(l.name.clone());
+        match &clip.look {
+            Look::Features(look) => {
+                let put = put_features(l, look);
+                let area = super::design::display_area_message(l);
+                put.say(s, &what, "the layer it was copied from");
+                if let Some(notice) = area {
+                    s.notify(notice, false);
+                }
+            }
+            Look::Raster(look) => {
+                if let Some(rl) = &mut l.raster {
+                    // A stretch set to values keeps them: they are in the copied layer's units.
+                    if matches!(look.style.stretch, Stretch::Custom { .. }) && l.name != clip.source {
+                        custom.push(l.name.clone());
+                    }
+                    rl.style = look.style.clone();
+                }
+                l.transparency = look.transparency;
+                l.blend = look.blend;
+            }
+        }
+    }
+    s.notify(
+        match names.as_slice() {
+            [one] => format!("Pasted the symbology of {} onto {one}", clip.source),
+            many => format!("Pasted the symbology of {} onto {} layers", clip.source, many.len()),
+        },
+        false,
+    );
+    if !refused.is_empty() {
+        s.notify(format!("Paste Symbology: {}", refused.join("; ")), false);
+    }
+    if !custom.is_empty() {
+        s.notify(
+            format!(
+                "Paste Symbology: the copied stretch limits are in the units of {} and are kept as set on {}",
+                clip.source,
+                custom.join(", ")
+            ),
+            false,
+        );
+    }
+    Ok(json!({"layers": pasting, "skipped": refused.len()}))
+}
+
+/// Draws `l` as the copied layer was drawn; what the labels' saved moves and fields need said is
+/// returned.
+fn put_features(l: &mut Layer, look: &FeatureLook) -> super::items::LabelsPut {
+    l.renderer = look.renderer.clone();
+    l.transparency = look.transparency;
+    l.blend = look.blend;
+    l.shadow = look.shadow;
+    l.glow = look.glow;
+    l.line_strokes.clone_from(&look.line_strokes);
+    l.fill_layers.clone_from(&look.fill_layers);
+    l.no_fill = look.no_fill;
+    l.hidden_fills.clone_from(&look.hidden_fills);
+    l.stroke_levels = look.stroke_levels;
+    l.fill_outline_level = look.fill_outline_level;
+    l.marker_rotation.clone_from(&look.marker_rotation);
+    l.diagram.clone_from(&look.diagram);
+    l.symbol_by.clone_from(&look.symbol_by);
+    l.size_by.clone_from(&look.size_by);
+    l.reference_scale = look.reference_scale;
+    super::items::put_labels(l, look.labels.clone())
+}

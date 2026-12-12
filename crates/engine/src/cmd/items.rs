@@ -142,33 +142,14 @@ pub fn commands() -> Vec<C> {
             l.renderer = st.renderer;
             // The style's fills are drawn, as with a new symbology (#1301).
             let no_fill_dropped = super::layer::end_no_fill_for_new_renderer(l);
-            let field = l.labels.default.field.clone();
             // Saved moves name features by id: the style's belong to the layer it was made from,
             // so this layer keeps its own, in the class of the same name (Default in Default).
-            let mut labels = st.labels;
-            let (foreign, lost) = carry_moves(&l.labels, &mut labels);
-            // Compared with the layer as it stands, its moves still in it.
-            let relock = !super::labels::lock_holds(l, &labels);
-            l.labels = labels;
-            // The label field stays if the style's isn't in this layer.
-            if l.dataset.field_index(&l.labels.default.field).is_none() {
-                l.labels.default.field = field;
-            }
-            l.labels.repoint_missing_fields(&l.dataset);
+            let put = put_labels(l, st.labels);
             l.transparency = st.transparency;
             let area_notice = super::design::display_area_message(l);
             if let Some(notice) = no_fill_dropped { s.notify(notice, false); }
             if let Some(notice) = area_notice { s.notify(notice,false); }
-            if relock {
-                s.map_mut().label_lock = None;
-                s.map_mut().label_lock_line_anchors.clear();
-            }
-            if foreign > 0 {
-                s.notify(format!("{foreign} saved label move(s) in style {name} not applied: they name the features of the layer the style was made from"), false);
-            }
-            if lost > 0 {
-                s.notify(format!("{lost} saved label move(s) dropped with label classes style {name} doesn't have"), false);
-            }
+            put.say(s, &format!("style {name}"), "the layer the style was made from");
             Ok(Value::Null)
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .when(need_feature_layer)
@@ -831,6 +812,47 @@ fn import_styles(s: &mut Session, p: &Value) -> CmdResult {
         return Err("no feature layers to take styles from".into());
     }
     Ok(json!({"imported": add_file_styles(s, "Import Styles", items)}))
+}
+
+/// What putting a style's labels on a layer left to say.
+pub(super) struct LabelsPut {
+    foreign: usize,
+    lost: usize,
+    relock: bool,
+}
+
+/// Gives `l` the labels `labels` (a style's, or a copied layer's), keeping its own saved moves, which name
+/// its own features, in the class of the same name (Default in Default). The label field stays if
+/// the new one isn't in the layer.
+pub(super) fn put_labels(l: &mut Layer, mut labels: rustgis_map::symbology::Labeling) -> LabelsPut {
+    let field = l.labels.default.field.clone();
+    let (foreign, lost) = carry_moves(&l.labels, &mut labels);
+    // Compared with the layer as it stands, its moves still in it.
+    let relock = !super::labels::lock_holds(l, &labels);
+    l.labels = labels;
+    if l.dataset.field_index(&l.labels.default.field).is_none() {
+        l.labels.default.field = field;
+    }
+    l.labels.repoint_missing_fields(&l.dataset);
+    LabelsPut { foreign, lost, relock }
+}
+
+impl LabelsPut {
+    /// Says what couldn't be carried over, and frees the label lock if the moves no longer hold
+    /// it; `what` names where the labels came from ("style Roads") and `origin` the layer they
+    /// were made on ("the layer the style was made from").
+    pub(super) fn say(self, s: &mut Session, what: &str, origin: &str) {
+        if self.relock {
+            s.map_mut().label_lock = None;
+            s.map_mut().label_lock_line_anchors.clear();
+        }
+        if self.foreign > 0 {
+            s.notify(format!("{} saved label move(s) in {what} not applied: they name the features of {origin}", self.foreign), false);
+        }
+        if self.lost > 0 {
+            s.notify(format!("{} saved label move(s) dropped with label classes {what} doesn't have", self.lost), false);
+        }
+    }
 }
 
 /// Copies `old`'s saved label moves into the class of the same name in `new` (Default into
