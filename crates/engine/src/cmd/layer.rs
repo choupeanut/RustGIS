@@ -1410,8 +1410,13 @@ pub(crate) fn hidden_fill_count(l: &rustgis_map::Layer) -> usize {
 /// Says what [`dropped_by_no_fill`] found, if anything.
 fn notify_dropped(s: &mut Session, dropped: Option<String>) {
     if let Some(text) = dropped {
-        s.notify(text, false);
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedHiddenFill, text.into());
     }
+}
+
+/// Says the notice [`end_no_fill_for_new_renderer`] gave, a loss, if it gave one.
+pub(crate) fn notify_no_fill_dropped(s: &mut Session, dropped: Option<String>) {
+    notify_dropped(s, dropped);
 }
 
 /// Turns No Fill off for a command that gives the layer a new renderer, whose own fills are drawn:

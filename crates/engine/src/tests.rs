@@ -29912,6 +29912,9 @@ fn a_new_renderer_from_a_style_or_subtypes_ends_no_fill() {
     assert!(l.no_fill.is_none() && l.hidden_fills.is_none());
     let said: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
     assert!(said.iter().any(|t| t.contains("turning No Fill off drops")), "{said:?}");
+    // A loss, coded (#4367).
+    let coded = s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedHiddenFill)).count();
+    assert_eq!(coded, 1, "{said:?}");
     assert!(s.run("layer.restoreFill", &Value::Null).is_err());
 
     let (mut s, id) = no_fill_layer(false);

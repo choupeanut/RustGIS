@@ -147,7 +147,7 @@ pub fn commands() -> Vec<C> {
             let put = put_labels(l, st.labels, false);
             l.transparency = st.transparency;
             let area_notice = super::design::display_area_message(l);
-            if let Some(notice) = no_fill_dropped { s.notify(notice, false); }
+            super::layer::notify_no_fill_dropped(s, no_fill_dropped);
             if let Some(notice) = area_notice { s.notify(notice,false); }
             put.say(s, &format!("style {name}"), "the layer the style was made from");
             Ok(Value::Null)

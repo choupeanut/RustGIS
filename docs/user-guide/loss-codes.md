@@ -387,11 +387,11 @@ the moves belong to.
 
 ### `dropped.hidden-fill` { #dropped.hidden-fill }
 
-Fills that No Fill hid on a layer, which Restore Fill would have put back, were dropped because a pasted symbology took their place.
+Fills that No Fill hid on a layer, which Restore Fill would have put back, were dropped: No Fill was turned off by a change that gives the layer new fills or symbols (a new symbology, a style applied, symbology pasted, or the fills edited), so what it hid no longer matches.
 
-**Where you see it:** pasting a layer's symbology (`layer.pasteSymbology`) on a layer under No Fill.
+**Where you see it:** on a layer under No Fill, pasting a layer's symbology (`layer.pasteSymbology`), applying a style (`style.apply`, or a QGIS style), changing its symbology, colour scheme or subtypes, or editing its fills or strokes.
 
-**What to do:** Undo the paste, then Restore Fill on the layer before pasting the symbology again.
+**What to do:** Undo the change, then Restore Fill on the layer before making it again.
 
 ### `dropped.picture` { #dropped.picture }
 
