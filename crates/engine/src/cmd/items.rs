@@ -839,9 +839,17 @@ pub(super) fn put_labels(l: &mut Layer, mut labels: rustgis_map::symbology::Labe
 }
 
 impl LabelsPut {
-    /// Adds what putting labels on another layer left to say, to be said once for all.
+    /// Put back on the layer they were copied from: the moves left out name its own features,
+    /// which keep theirs, so there is nothing to say of them.
+    pub(super) fn on_its_own_layer(mut self) -> LabelsPut {
+        self.foreign = 0;
+        self
+    }
+
+    /// Adds what putting labels on another layer left to say, to be said once for all. The moves
+    /// left out are the copied labels' own, the same on every layer, so they are counted once.
     pub(super) fn add(&mut self, other: LabelsPut) {
-        self.foreign = self.foreign.saturating_add(other.foreign);
+        self.foreign = self.foreign.max(other.foreign);
         self.lost = self.lost.saturating_add(other.lost);
         self.relock |= other.relock;
     }

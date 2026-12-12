@@ -240,7 +240,7 @@ fn label_moves_the_symbology_cant_carry_are_said_once_with_their_count() {
     let moves: Vec<String> = said(&s, mark).into_iter().filter(|n| n.contains("label move(s)")).collect();
     assert_eq!(
         moves,
-        ["2 saved label move(s) in the symbology copied from Cities not applied: they name the features of the layer it was copied from"]
+        ["1 saved label move(s) in the symbology copied from Cities not applied: they name the features of the layer it was copied from"]
     );
     // Cities' own symbology has no move to leave out: nothing is said.
     let mark = s.notice_mark();
@@ -373,4 +373,42 @@ fn hidden_fills_the_paste_replaces_are_said() {
     let mark = s.notice_mark();
     s.run("layer.pasteSymbology", &json!({"layer": "Countries copy 2"})).unwrap();
     assert!(said(&s, mark).iter().all(|n| !n.contains("hidden by No Fill")));
+}
+
+#[test]
+fn pasted_back_on_its_own_layer_its_moves_go_unsaid() {
+    let mut s = super::world();
+    let id = s.map().layer_by_name("Cities").unwrap().id;
+    let feature = s.map().layer(id).unwrap().dataset.features.iter().next().unwrap().id;
+    s.run("labels.move", &json!({"layer": id, "feature": feature, "to": [1, 1]})).unwrap();
+    s.run("layer.copySymbology", &json!({"layer": "Cities"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("layer.pasteSymbology", &json!({"layer": "Cities"})).unwrap();
+    assert!(said(&s, mark).iter().all(|n| !n.contains("label move(s)")), "{:?}", said(&s, mark));
+}
+
+#[test]
+fn a_text_field_for_a_graduated_renderer_is_refused() {
+    let mut s = with_copies();
+    s.run("layer.symbology", &json!({"layer": "Countries", "type": "graduated", "field": "pop_est"})).unwrap();
+    s.run("edit.deleteField", &json!({"layer": "Countries copy", "field": "pop_est"})).unwrap();
+    s.run("edit.addField", &json!({"layer": "Countries copy", "name": "pop_est", "type": "text"})).unwrap();
+    s.run("layer.copySymbology", &json!({"layer": "Countries"})).unwrap();
+    let before = look(&s, "Countries copy");
+    let err = s.run("layer.pasteSymbology", &json!({"layer": "Countries copy"})).unwrap_err();
+    assert_eq!(err, "Countries copy's field 'pop_est' isn't numeric; the symbology copied from Countries classes by its numbers");
+    assert_eq!(look(&s, "Countries copy"), before);
+}
+
+#[test]
+fn a_layer_the_copied_labels_cant_read_is_refused() {
+    let mut s = with_copies();
+    s.run("layer.symbology", &json!({"layer": "Countries", "type": "single"})).unwrap();
+    s.run("labels.class.add", &json!({"layer": "Countries", "name": "Big", "where": "pop_est > 100000000"})).unwrap();
+    s.run("layer.copySymbology", &json!({"layer": "Countries"})).unwrap();
+    let lakes = look(&s, "Lakes");
+    let err = s.run("layer.pasteSymbology", &json!({"layer": "Lakes"})).unwrap_err();
+    assert!(err.starts_with("Lakes "), "{err}");
+    assert!(err.contains("the labels copied from Countries"), "{err}");
+    assert_eq!(look(&s, "Lakes"), lakes);
 }

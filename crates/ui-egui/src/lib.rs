@@ -10227,7 +10227,6 @@ const MAX_STEP_BYTES: usize = 4 << 20;
 /// an optional `layer` that defaults to the active layer goes here, so a recorded step names it;
 /// `record_tests::every_optional_layer_is_classified` fails until it is placed here or there.
 const DEFAULTS_TO_ACTIVE_LAYER: &[&str] = &[
-    "layer.pasteSymbology",
     "edit.addPoint",
     "select.byAttributes",
     "stac.search",
@@ -10321,6 +10320,9 @@ mod record_tests {
             "layout.frameZoom",
             "report.update",
             "share.replaceWebLayer",
+            // The layer selection, as layer.paste's destination: the Layers pane's menus name the
+            // layers they paste on.
+            "layer.pasteSymbology",
         ];
         let mut app = RustGisApp::with_sample();
         // A raster too, for the commands that need one active (a 2×2 ASCII grid).

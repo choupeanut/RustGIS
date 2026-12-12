@@ -41,6 +41,12 @@ enum Look {
 #[derive(Clone, Debug)]
 struct FeatureLook {
     geometry: GeometryType,
+    /// The renderer's field held numbers on the layer copied from (Graduated Colors and
+    /// Proportional Symbols class by them).
+    numeric: bool,
+    /// The fields and expressions the shown labels read that held on the layer copied from.
+    label_fields: Vec<String>,
+    label_expressions: Vec<String>,
     renderer: Renderer,
     labels: Labeling,
     transparency: f32,
@@ -70,10 +76,14 @@ struct RasterLook {
 
 impl Look {
     fn of(l: &Layer) -> Look {
+        let (label_fields, label_expressions) = label_reads(l);
         match &l.raster {
             Some(r) => Look::Raster(Box::new(RasterLook { style: r.style.clone(), transparency: l.transparency, blend: l.blend })),
             None => Look::Features(Box::new(FeatureLook {
                 geometry: l.geometry_type(),
+                numeric: numeric_field(l, l.renderer.field()),
+                label_fields,
+                label_expressions,
                 renderer: l.renderer.clone(),
                 labels: l.labels.clone(),
                 transparency: l.transparency,
@@ -94,6 +104,30 @@ impl Look {
             })),
         }
     }
+}
+
+/// Whether `field` is a numeric field of `l`.
+fn numeric_field(l: &Layer, field: Option<&str>) -> bool {
+    field.and_then(|f| l.dataset.field_index(f)).and_then(|i| l.dataset.fields.get(i)).is_some_and(|f| f.ty.is_numeric())
+}
+
+/// The fields and expressions `l`'s shown labels read, those that hold on its own data: a layer they
+/// don't hold on would label from another field, or a class would label nothing.
+fn label_reads(l: &Layer) -> (Vec<String>, Vec<String>) {
+    let (mut fields, mut expressions) = (Vec::new(), Vec::new());
+    if !l.labels.enabled {
+        return (fields, expressions);
+    }
+    let reads = |e: &str| rustgis_data::query::parse_fields(e, &l.dataset).is_ok();
+    for c in std::iter::once(&l.labels.default).chain(&l.labels.classes).filter(|c| c.visible) {
+        if c.by.text.is_none() && !c.field.is_empty() && l.dataset.field_index(&c.field).is_some() {
+            fields.push(c.field.clone());
+        }
+        let by = &c.by;
+        let texts = c.where_.iter().chain([&by.text, &by.size, &by.color, &by.angle].into_iter().flatten());
+        expressions.extend(texts.filter(|t| !t.trim().is_empty() && reads(t)).cloned());
+    }
+    (fields, expressions)
 }
 
 pub fn commands() -> Vec<C> {
@@ -154,6 +188,19 @@ fn refusal(l: &Layer, clip: &SymbologyClip) -> Option<String> {
             if let Some(f) = fields.into_iter().find(|f| !f.is_empty() && l.dataset.field_index(f).is_none()) {
                 return Some(format!("{name} has no field '{f}', which the symbology copied from {source} draws by"));
             }
+            let classes_by_number = matches!(look.renderer, Renderer::Graduated { .. } | Renderer::Proportional { .. });
+            if let Some(f) = look.renderer.field().filter(|f| classes_by_number && look.numeric && !numeric_field(l, Some(f))) {
+                return Some(format!("{name}'s field '{f}' isn't numeric; the symbology copied from {source} classes by its numbers"));
+            }
+            if let Some(f) = look.label_fields.iter().find(|f| l.dataset.field_index(f).is_none()) {
+                return Some(format!("{name} has no field '{f}', which the labels copied from {source} show"));
+            }
+            if let Some((e, why)) =
+                look.label_expressions.iter().find_map(|e| rustgis_data::query::parse_fields(e, &l.dataset).err().map(|why| (e, why)))
+            {
+                let e = crate::clip(e, 80);
+                return Some(format!("{name} can't read the expression '{e}' that the labels copied from {source} use: {why}"));
+            }
             // Expressions read their fields as they are drawn: one the target can't read draws as if
             // it weren't set, so the target is refused, as for a field.
             let by = &look.symbol_by;
@@ -213,12 +260,16 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
         names.push(l.name.clone());
         match &clip.look {
             Look::Features(look) => {
+                // Compared by what is hidden, not by layer: the layer copied from may have hidden
+                // other fills since.
                 let n = super::layer::hidden_fill_count(l);
-                if n > 0 && l.instance_id() != clip.source_id {
+                if n > 0 && l.hidden_fills != look.hidden_fills {
                     hidden_fills = hidden_fills.saturating_add(n);
                     hid.push(l.name.clone());
                 }
-                labels.add(put_features(l, look));
+                let itself = l.instance_id() == clip.source_id;
+                let put = put_features(l, look);
+                labels.add(if itself { put.on_its_own_layer() } else { put });
             }
             Look::Raster(look) => {
                 let own = l.instance_id() == clip.source_id;
