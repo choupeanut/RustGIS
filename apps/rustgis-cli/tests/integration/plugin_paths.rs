@@ -124,6 +124,8 @@ fn a_plugin_command_takes_a_folder_and_a_new_file_as_paths() {
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success() && said.contains("source of layer"), "{said}");
     assert!(!plugin.join("request.json").exists());
+    // Nor two names of one file to write: both would write the one file.
+    refused(r#"plugin:conv/c={"models":"models","out":"kept.geojson","report":"hard.geojson"}"#, "same file to write");
     // Nor a link to a file that isn't made yet, which would be that file under another name.
     std::os::unix::fs::symlink("aliased.txt", dir.0.join("alias.txt")).unwrap();
     refused(r#"plugin:conv/c={"models":"models","out":"alias.txt","report":"aliased.txt"}"#, "is a link to a file that isn't there");

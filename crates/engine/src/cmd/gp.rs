@@ -1622,8 +1622,14 @@ pub(in crate::cmd) fn refuse_bad_saves<'p>(
     reads: &[&std::path::Path],
 ) -> Result<(), String> {
     let mut written = Vec::new();
+    let mut named: Vec<&std::path::Path> = Vec::new();
     for path in saves {
         refuse_own_source(s, path)?;
+        // Two names of one file (hard links) resolve apart: compared by the file itself too.
+        if named.iter().any(|earlier| same_file(earlier, path)) {
+            return Err("two parameters name the same file to write; choose a different output file".into());
+        }
+        named.push(path);
         if let Ok(path) = resolved(path) {
             if written.contains(&path) {
                 return Err("two parameters name the same file to write; choose a different output file".into());

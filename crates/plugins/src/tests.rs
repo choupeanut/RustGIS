@@ -1696,10 +1696,10 @@ fn folder_and_save_parameters_hand_process_tools_a_path() {
     let here = std::env::current_dir().unwrap();
     assert_eq!(r["params"]["models"], text(&here.join("src")));
     assert_eq!(r["params"]["out"], text(&here.join("new.gpkg")));
-    // Spaces around a path are dropped, and a path of only spaces names nothing, as a command's.
-    let r = run(json!(format!(" {} ", text(&dir))), json!(" new.gpkg ")).unwrap();
-    assert_eq!(r["params"]["models"], text(&dir));
-    assert_eq!(r["params"]["out"], text(&here.join("new.gpkg")));
+    // A path is taken as given (spaces may start or end a file's name, and the checks on files
+    // to write saw it so), and a path of only spaces names nothing, as a command's.
+    let r = run(Value::Null, json!(" new.gpkg ")).unwrap();
+    assert_eq!(r["params"]["out"], text(&here.join(" new.gpkg ")));
     let r = run(json!(""), json!(" \t ")).unwrap();
     assert!(r["params"].get("models").is_none() && r["params"].get("out").is_none(), "{r}");
     // A folder that isn't one: missing, a file, not text.
@@ -1779,9 +1779,10 @@ fn command_paths_are_full_and_checked() {
     }
     // Empty or only spaces names nothing: taken out, as the dialog sends it.
     assert_eq!(run(json!({"models": "", "out": " \t ", "note": " "})).unwrap(), json!({"note": " "}));
-    // A path from a script is taken without the spaces around it, as the dialog sends it.
-    let r = run(json!({"models": format!(" {} ", text(&dir)), "out": " new.gpkg "})).unwrap();
-    assert_eq!(r, json!({"models": text(&dir), "out": text(&here.join("new.gpkg"))}));
+    // Any other path is taken as given: spaces may start or end a file's name.
+    let r = run(json!({"out": " new.gpkg "})).unwrap();
+    assert_eq!(r, json!({"out": text(&here.join(" new.gpkg "))}));
+    assert!(run(json!({"models": format!("{} ", text(&dir))})).unwrap_err().starts_with("models: "));
     // A link to a file that isn't there would write it under another name: refused.
     #[cfg(unix)]
     {

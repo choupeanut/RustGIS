@@ -298,15 +298,14 @@ pub(crate) fn request(decl: &crate::manifest::ToolDecl, params: &Value, layers: 
     let mut params = params.clone();
     let mut files = Map::new();
     for p in decl.params.iter().filter(|p| matches!(p.kind.as_str(), "file" | "folder")) {
-        // A path empty or only spaces names nothing, and one with spaces around it is taken
-        // without them, as a command's dialog fields are ([`command_paths`]).
+        // A path empty or only spaces names nothing, as a command's dialog fields
+        // ([`command_paths`]). Any other is taken as given: spaces may start or end a file's name,
+        // and the checks on files to write (`map_inputs`) saw it as given.
         if let Some(o) = params.as_object_mut().filter(|o| o.get(&p.name).and_then(Value::as_str).is_some_and(|t| t.trim().is_empty())) {
             o.remove(&p.name);
             continue;
         }
         let Some(v) = params.get(&p.name).filter(|v| !v.is_null()) else { continue };
-        let trimmed = v.as_str().map(|t| Value::String(t.trim().to_string()));
-        let v = trimmed.as_ref().unwrap_or(v);
         let want = match p.mode {
             _ if p.kind == "folder" => Some(Want::Folder),
             crate::manifest::FileMode::Path => Some(Want::File),
@@ -332,9 +331,9 @@ pub(crate) fn request(decl: &crate::manifest::ToolDecl, params: &Value, layers: 
 /// A command's `params` with the full path of each `folder` field and each `file` field in `save`
 /// mode of its dialog (`m.commands[].form`, `form`) that they give, checked as a tool's are: the
 /// folder must be there, and so must the folder of a file to write. Nothing is read or made. A
-/// path is taken without the spaces around it, and one empty or only spaces is taken out, as the
-/// dialog sends them. A field left out or `null` is left as it is; an error names the field by its
-/// label, in the interface language (#3382).
+/// path empty or only spaces is taken out, as the dialog sends none; any other is taken as given,
+/// as spaces may start or end a file's name. A field left out or `null` is left as it is; an error
+/// names the field by its label, in the interface language (#3382).
 pub fn command_paths(m: &crate::manifest::Manifest, form: &[crate::manifest::ParamDecl], params: &Value) -> Result<Value, String> {
     let mut params = params.clone();
     let Some(given) = params.as_object_mut() else { return Ok(params) };
@@ -344,9 +343,8 @@ pub fn command_paths(m: &crate::manifest::Manifest, form: &[crate::manifest::Par
             continue;
         }
         let Some(v) = given.get(&p.name).filter(|v| !v.is_null()) else { continue };
-        let v = v.as_str().map_or_else(|| v.clone(), |t| Value::String(t.trim().to_string()));
         let want = if p.kind == "folder" { Want::Folder } else { Want::NewFile };
-        let full = full_path(&v, want).map_err(|e| format!("{}: {e}", m.translate(&crate::language(), &p.label)))?;
+        let full = full_path(v, want).map_err(|e| format!("{}: {e}", m.translate(&crate::language(), &p.label)))?;
         given.insert(p.name.clone(), Value::String(full));
     }
     Ok(params)

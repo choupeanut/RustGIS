@@ -191,18 +191,12 @@ fn unfilled(f: &ParamDecl, values: &Map<String, Value>) -> bool {
 
 /// The parameters **Run** sends: the values of the form as it is now. The plugin may have been
 /// replaced since they were set, dropping a field or changing its kind.
-/// A folder or file to write is sent without the spaces around it, and not at all when it is
-/// only spaces.
+/// A folder or file to write is sent as it is (spaces may start or end a file's name), and not at
+/// all when it is only spaces.
 fn form_params(form: &[ParamDecl], values: &Map<String, Value>) -> Value {
-    let sent = |f: &ParamDecl, v: &Value| match v.as_str() {
-        Some(path) if is_path(f) => Value::String(path.trim().to_string()),
-        _ => v.clone(),
-    };
     Value::Object(
         form.iter()
-            .filter_map(|f| {
-                values.get(&f.name).filter(|v| fits(f, v) && !(is_path(f) && blank(f, v))).map(|v| (f.name.clone(), sent(f, v)))
-            })
+            .filter_map(|f| values.get(&f.name).filter(|v| fits(f, v) && !(is_path(f) && blank(f, v))).map(|v| (f.name.clone(), v.clone())))
             .collect(),
     )
 }
@@ -1224,14 +1218,15 @@ mod tests {
             h.run();
             assert_eq!(dialog(&h).values.get(name), Some(&json!(path)), "{button}");
         }
-        // A box holding only spaces sends nothing, and a path is sent without the spaces around it.
+        // A box holding only spaces sends nothing, and a path is sent as it is: spaces may start
+        // or end a file's name.
         let values = &mut h.state_mut().ui.plugin_dialog.open.as_mut().unwrap().values;
         values.insert("out".into(), json!("  \t "));
-        values.insert("models".into(), json!(format!(" {folder} ")));
+        values.insert("models".into(), json!(format!("{folder} ")));
         h.run();
         h.get_by_label("Run").click();
         h.step();
-        assert_eq!(dialog(&h).asked, Some(json!({"models": folder})));
+        assert_eq!(dialog(&h).asked, Some(json!({"models": format!("{folder} ")})));
         plugins::unload("pick-form");
     }
 }
