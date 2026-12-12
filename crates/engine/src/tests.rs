@@ -14720,6 +14720,37 @@ fn a_session_programs_last_request_is_its_own_step_before_the_next_command() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A file to write that the session program's last request loads, as between commands, is refused
+/// when the command runs: the check looks at the project once those requests are answered (#3382).
+#[test]
+fn a_command_save_path_is_checked_after_a_session_programs_requests() {
+    let _turn = session_plugins_turn();
+    let mut s = world();
+    let dir = std::env::temp_dir().join(format!("rustgis-test-eng-session-save-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let run = rustgis_plugins::testing::child_run("tests::plugin_process_child");
+    let mut m: Value =
+        serde_json::from_str(&rustgis_plugins::testing::session_manifest("eng-sess-save", &["edit", "files"], &run)).unwrap();
+    // `h` answers hello, and takes a file to write.
+    for c in m["commands"].as_array_mut().unwrap().iter_mut().filter(|c| c["id"] == "h") {
+        c["form"] = json!([{"name": "out", "label": "Out", "kind": "file", "mode": "save"}]);
+    }
+    std::fs::write(dir.join("plugin.json"), m.to_string()).unwrap();
+    rustgis_plugins::load(rustgis_plugins::Package::from_dir(&dir).unwrap(), "test").unwrap();
+    let path = dir.join("late.csv");
+    std::fs::write(&path, "x,y,name\n3,4,Late\n").unwrap();
+    s.run("plugin:eng-sess-save/y", &json!({"op": "layer.addData", "params": {"name": "Late", "path": path, "x": "x", "y": "y"}})).unwrap();
+    wait_for_exit("eng-sess-save");
+    // Not loaded yet: the next command answers the request first, then looks at its file.
+    assert!(s.map().layer_by_name("Late").is_none());
+    let e = s.run("plugin:eng-sess-save/h", &json!({"out": path})).unwrap_err();
+    assert!(e.contains("source of layer 'Late'"), "{e}");
+    // A file nothing reads is still written to.
+    assert_eq!(s.run("plugin:eng-sess-save/h", &json!({"out": dir.join("new.txt")})).unwrap(), json!({"hello": "world"}));
+    rustgis_plugins::unload("eng-sess-save");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// On the command line (no app to leave downloads to), a download a session program asked for
 /// between commands is fetched when the next command answers it: never left `pending`.
 #[test]

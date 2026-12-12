@@ -4608,11 +4608,30 @@ pub(in crate::cmd) fn refuse_own_source(s: &Session, path: &std::path::Path) -> 
     Ok(())
 }
 
+/// Whether `a` and `b` are one file under two paths (a hard link), by the system's file identity.
+/// Only where the standard library gives one (Unix); elsewhere the paths decide.
+#[cfg(unix)]
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.is_file() && b.is_file() && (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        _ => false,
+    }
+}
+
+#[cfg(all(not(unix), not(target_arch = "wasm32")))]
+fn same_file(_: &std::path::Path, _: &std::path::Path) -> bool {
+    false
+}
+
 /// Whether a loaded source reads `destination`: the file itself, a directory's contents, the
 /// archive a ZIP member's path (`archive.zip/member`) lies in, or a Shapefile's companion file.
 #[cfg(not(target_arch = "wasm32"))]
 fn names_file(source: &str, destination: &std::path::Path) -> bool {
     let source = std::path::Path::new(source);
+    if same_file(source, destination) {
+        return true;
+    }
     if source.canonicalize().is_ok_and(|p| destination.starts_with(p))
         || source.ancestors().skip(1).any(|p| p.canonicalize().is_ok_and(|p| p.as_path() == destination))
     {
