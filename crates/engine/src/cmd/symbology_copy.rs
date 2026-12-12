@@ -183,27 +183,26 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
         }
     }
     if pasting.is_empty() {
-        return Err(if refused.is_empty() { "no layer to paste the symbology on".into() } else { refused.join("; ") });
+        return Err(if refused.is_empty() { "no layer to paste the symbology on".into() } else { crate::listed(&refused) });
     }
     let what = format!("the symbology copied from {}", clip.source);
-    let (mut names, mut custom) = (Vec::new(), Vec::new());
+    let (mut names, mut in_units, mut labels) = (Vec::new(), Vec::new(), super::items::LabelsPut::default());
+    let units = match &clip.look {
+        Look::Raster(look) => units_of(&look.style),
+        Look::Features(_) => Vec::new(),
+    };
     for id in &pasting {
         let Some(l) = s.map_mut().layer_mut(*id) else { continue };
         names.push(l.name.clone());
         match &clip.look {
             Look::Features(look) => {
-                let put = put_features(l, look);
-                let area = super::design::display_area_message(l);
-                put.say(s, &what, "the layer it was copied from");
-                if let Some(notice) = area {
-                    s.notify(notice, false);
-                }
+                labels.add(put_features(l, look));
             }
             Look::Raster(look) => {
                 if let Some(rl) = &mut l.raster {
-                    // A stretch set to values keeps them: they are in the copied layer's units.
-                    if matches!(look.style.stretch, Stretch::Custom { .. }) && l.name != clip.source {
-                        custom.push(l.name.clone());
+                    // Values the style names are kept: they are in the copied layer's units.
+                    if !units.is_empty() && l.name != clip.source {
+                        in_units.push(l.name.clone());
                     }
                     rl.style = look.style.clone();
                 }
@@ -211,6 +210,11 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
                 l.blend = look.blend;
             }
         }
+    }
+    // Said once for all the layers, with the counts.
+    labels.say(s, &what, "the layer it was copied from");
+    if let Some(notice) = super::design::display_area_messages(pasting.iter().filter_map(|id| s.map().layer(*id))) {
+        s.notify(notice, false);
     }
     s.notify(
         match names.as_slice() {
@@ -220,19 +224,38 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
         false,
     );
     if !refused.is_empty() {
-        s.notify(format!("Paste Symbology: {}", refused.join("; ")), false);
+        s.notify(format!("Paste Symbology: {}", crate::listed(&refused)), false);
     }
-    if !custom.is_empty() {
+    if !in_units.is_empty() {
         s.notify(
             format!(
-                "Paste Symbology: the copied stretch limits are in the units of {} and are kept as set on {}",
+                "Paste Symbology: the copied {} are in the units of {} and are kept as set on {}",
+                units.join(", "),
                 clip.source,
-                custom.join(", ")
+                super::layer::first_names(&in_units)
             ),
             false,
         );
     }
     Ok(json!({"layers": pasting, "skipped": refused.len()}))
+}
+
+/// What a raster style names in its layer's own units (values, not shares): said when it is pasted on
+/// another layer, whose values may differ.
+fn units_of(style: &RasterStyle) -> Vec<&'static str> {
+    let mut named = Vec::new();
+    if matches!(style.stretch, Stretch::Custom { .. }) {
+        named.push("stretch limits");
+    }
+    match style.renderer {
+        RasterRenderer::Classify { .. } => named.push("class breaks"),
+        RasterRenderer::UniqueValues { .. } => named.push("class values"),
+        _ => {}
+    }
+    if !style.mask.is_empty() {
+        named.push("hidden values");
+    }
+    named
 }
 
 /// Draws `l` as the copied layer was drawn; what the labels' saved moves and fields need said is

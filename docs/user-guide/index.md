@@ -91,10 +91,12 @@ This guide walks through RustGIS by task. Each page covers one part of the app:
   rotation, chart, symbol-by expressions and reference scale; for a raster, its style,
   transparency and blend), and **Paste Symbology** puts it on that layer, or on every layer picked
   in the list at once, as one Undo step. A layer keeps its name, data, visibility, scale range,
-  definition query, display filters and mask. Feature layers take the symbology of a layer with the
+  definition query, display filters and layer mask. Feature layers take the symbology of a layer with the
   same geometry and rasters that of a raster; a layer that can't draw it (another geometry, a field
   the symbology classes by that it lacks, fewer bands than the style draws, no colour table for a
-  Colormap) is left as it is and named in a notice. Scripts use `layer.copySymbology` and
+  Colormap) is left as it is and named in a notice. A raster's custom stretch limits, class breaks,
+  class values and hidden values are kept as set, in the units of the layer they were copied from,
+  and a notice says so. Scripts use `layer.copySymbology` and
   `layer.pasteSymbology`.
   The Style and Data tabs act on the layer selected here. The tabs at the top of the left pane
   switch it between **Layers**, **Browser** and **Data Sources** (also in **View › Windows**).

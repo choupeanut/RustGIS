@@ -814,7 +814,8 @@ fn import_styles(s: &mut Session, p: &Value) -> CmdResult {
     Ok(json!({"imported": add_file_styles(s, "Import Styles", items)}))
 }
 
-/// What putting a style's labels on a layer left to say.
+/// What putting a style's labels on a layer, or on several, left to say.
+#[derive(Default)]
 pub(super) struct LabelsPut {
     foreign: usize,
     lost: usize,
@@ -838,6 +839,13 @@ pub(super) fn put_labels(l: &mut Layer, mut labels: rustgis_map::symbology::Labe
 }
 
 impl LabelsPut {
+    /// Adds what putting labels on another layer left to say, to be said once for all.
+    pub(super) fn add(&mut self, other: LabelsPut) {
+        self.foreign = self.foreign.saturating_add(other.foreign);
+        self.lost = self.lost.saturating_add(other.lost);
+        self.relock |= other.relock;
+    }
+
     /// Says what couldn't be carried over, and frees the label lock if the moves no longer hold
     /// it; `what` names where the labels came from ("style Roads") and `origin` the layer they
     /// were made on ("the layer the style was made from").

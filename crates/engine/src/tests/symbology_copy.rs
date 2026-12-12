@@ -118,8 +118,11 @@ fn paste_symbology_needs_a_copy_and_a_layer_to_copy_it_from() {
     for bad in [json!({"layer": []}), json!({"layer": [{}]}), json!({"layer": [null]}), json!({"layer": ["No such layer"]})] {
         assert!(s.run("layer.pasteSymbology", &bad).is_err(), "{bad}");
     }
-    let many: Vec<Value> = (0..10_001).map(|i| json!(i)).collect();
-    assert!(s.run("layer.pasteSymbology", &json!({"layer": many})).is_err(), "a list this long is refused");
+    // One layer listed past the limit: the planner reads a list that `layer_ids` refuses entry by entry
+    // (and names the first id no layer has), so a list of layers that exist reaches the command.
+    let many: Vec<Value> = (0..10_001).map(|_| json!("Rivers")).collect();
+    let err = s.run("layer.pasteSymbology", &json!({"layer": many})).unwrap_err();
+    assert_eq!(err, "at most 10000 layers at a time");
 }
 
 #[test]
@@ -182,4 +185,94 @@ fn raster_symbology_that_needs_more_bands_or_a_colour_table_is_refused() {
     let err = s.run("layer.pasteSymbology", &json!({"layer": "b"})).unwrap_err();
     assert_eq!(err, "b has no colour table, which the symbology copied from a draws with");
     assert_eq!(raster_look(&s, "b"), before);
+}
+
+#[test]
+fn values_in_the_copied_rasters_units_are_kept_and_said() {
+    let mut s = with_dem(&["a", "b", "c"]);
+    let set = |s: &mut Session, name: &str, f: &dyn Fn(&mut rustgis_map::RasterStyle)| {
+        let id = s.map().layer_by_name(name).unwrap().id;
+        f(&mut s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap().style);
+    };
+    let paste = |s: &mut Session, from: &str, to: Value| {
+        s.run("layer.copySymbology", &json!({"layer": from})).unwrap();
+        let mark = s.notice_mark();
+        s.run("layer.pasteSymbology", &json!({"layer": to})).unwrap();
+        said(s, mark)
+    };
+    let units = |notes: &[String]| notes.iter().filter(|n| n.contains("are in the units of")).cloned().collect::<Vec<_>>();
+    // Nothing set to values: nothing to say.
+    set(&mut s, "a", &|st| st.stretch = rustgis_map::Stretch::MinMax);
+    assert!(units(&paste(&mut s, "a", json!("b"))).is_empty());
+    // A custom stretch is kept as set on the layers it goes to, and said once for them all.
+    set(&mut s, "a", &|st| st.stretch = rustgis_map::Stretch::Custom { min: 210.0, max: 290.0, bands: None });
+    let notes = paste(&mut s, "a", json!(["b", "c"]));
+    assert_eq!(
+        units(&notes),
+        ["Paste Symbology: the copied stretch limits are in the units of a and are kept as set on b, c"],
+        "{notes:?}"
+    );
+    let kept = s.map().layer_by_name("c").unwrap().raster.as_ref().unwrap().style.stretch;
+    assert_eq!(kept, rustgis_map::Stretch::Custom { min: 210.0, max: 290.0, bands: None });
+    // Pasted on the layer it came from: its own units.
+    assert!(units(&paste(&mut s, "a", json!("a"))).is_empty());
+    // Hidden values are in those units too.
+    set(&mut s, "a", &|st| {
+        st.stretch = rustgis_map::Stretch::MinMax;
+        st.mask.values = vec![400.0];
+    });
+    let notes = paste(&mut s, "a", json!("b"));
+    assert_eq!(units(&notes), ["Paste Symbology: the copied hidden values are in the units of a and are kept as set on b"], "{notes:?}");
+}
+
+#[test]
+fn label_moves_the_symbology_cant_carry_are_said_once_with_their_count() {
+    let mut s = super::world();
+    s.run("layer.copy", &json!({"layer": "Cities"})).unwrap();
+    s.run("layer.paste", &Value::Null).unwrap();
+    s.run("layer.paste", &Value::Null).unwrap();
+    let id = s.map().layer_by_name("Cities").unwrap().id;
+    let feature = s.map().layer(id).unwrap().dataset.features.iter().next().unwrap().id;
+    s.run("labels.move", &json!({"layer": id, "feature": feature, "to": [1, 1]})).unwrap();
+    s.run("layer.copySymbology", &json!({"layer": "Cities"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("layer.pasteSymbology", &json!({"layer": ["Cities copy", "Cities copy 2"]})).unwrap();
+    let moves: Vec<String> = said(&s, mark).into_iter().filter(|n| n.contains("label move(s)")).collect();
+    assert_eq!(
+        moves,
+        ["2 saved label move(s) in the symbology copied from Cities not applied: they name the features of the layer it was copied from"]
+    );
+    // Cities' own symbology has no move to leave out: nothing is said.
+    let mark = s.notice_mark();
+    s.run("layer.copySymbology", &json!({"layer": "Cities copy"})).unwrap();
+    s.run("layer.pasteSymbology", &json!({"layer": "Cities copy 2"})).unwrap();
+    assert!(said(&s, mark).iter().all(|n| !n.contains("label move(s)")));
+}
+
+#[test]
+fn many_layers_that_cant_take_the_symbology_are_listed_in_part() {
+    let mut s = with_copies();
+    s.run("layer.copySymbology", &json!({"layer": "Countries"})).unwrap();
+    // A point layer, twelve times: each refusal names its layer, the notice names ten and counts the rest.
+    let mut names = Vec::new();
+    for i in 0..12 {
+        let name = format!("Cities {i}");
+        s.run("layer.copy", &json!({"layer": "Cities"})).unwrap();
+        s.run("layer.paste", &Value::Null).unwrap();
+        let id = s.map().layer_by_name("Cities copy").unwrap().id;
+        s.run("layer.rename", &json!({"layer": id, "name": name})).unwrap();
+        names.push(name);
+    }
+    let mut targets = names.clone();
+    targets.push("Countries copy".into());
+    let mark = s.notice_mark();
+    s.run("layer.pasteSymbology", &json!({"layer": targets})).unwrap();
+    let notes = said(&s, mark);
+    let refusals = notes.iter().find(|n| n.starts_with("Paste Symbology: Cities")).expect("the refusals are said");
+    assert_eq!(refusals.matches("is a Point layer").count(), 10, "{refusals}");
+    assert!(refusals.ends_with("; and 2 more"), "{refusals}");
+    // Refused wholly, the error is as short.
+    let err = s.run("layer.pasteSymbology", &json!({"layer": names})).unwrap_err();
+    assert_eq!(err.matches("is a Point layer").count(), 10, "{err}");
+    assert!(err.ends_with("; and 2 more"), "{err}");
 }
