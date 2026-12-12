@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 
 use rustgis_data::capped::Limit;
 use rustgis_map::Map;
-use rustgis_map::layout::{ElementKind, FontFamily, Layout, LineHead, PT_PER_MM, TextAlign, frame_camera};
+use rustgis_map::layout::{ElementKind, FontFamily, Layout, LineHead, PT_PER_MM, TextAlign, TextFill, frame_camera};
 
 use crate::layout::{MAX_PIXELS, PageInfo, expand, page_geometry, record_element, render_element};
 
@@ -145,6 +145,8 @@ fn elements(
                 line_spacing,
                 case,
                 halo,
+                outline,
+                fill,
             } => {
                 let first = layout.first_frame().and_then(|id| layout.element(id)).and_then(|f| match &f.kind {
                     ElementKind::MapFrame { map, center, scale, bearing, pitch, .. } => {
@@ -228,7 +230,19 @@ fn elements(
                     element(&mut s, &stroked);
                     s.push_str("</g>\n");
                 }
-                element(&mut s, &paint("fill", *color));
+                // Its outline (#3459): the text's own stroke, over its fill or alone, as a PDF writes
+                // it, its width in points as the size is.
+                let mut painted =
+                    if fill.kept() == TextFill::Solid || outline.is_none() { paint("fill", *color) } else { r#" fill="none""#.to_string() };
+                if let Some(o) = outline.map(|o| o.in_range()) {
+                    let _ = write!(
+                        painted,
+                        r#"{} stroke-width="{}" stroke-linejoin="round""#,
+                        paint("stroke", o.color),
+                        num(o.width * 1.33 / PT_PER_MM)
+                    );
+                }
+                element(&mut s, &painted);
             }
             ElementKind::Rectangle { fill, outline, width, radius, dash } => {
                 let rx = radius.clamp(0.0, w.min(h) / 2.0);
@@ -1362,5 +1376,33 @@ mod tests {
         let mut wrong = crate::layout::pin_mismatches("SVG", &svg, &PINNED_PICTURE_SVG);
         wrong.extend(crate::layout::pin_mismatches("PDF", &pdf, &PINNED_PICTURE_PDF));
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Two layouts drawn in one export (a report) say their SVG arrows are pictures in one notice
+    /// that counts them and names each with its layout, though the arrows share an id.
+    #[test]
+    fn two_layouts_with_svg_arrows_of_one_id_say_they_are_pictures_in_one_notice() {
+        let svg: std::sync::Arc<str> =
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><path d="M5 0 L10 9 L0 9 Z"/></svg>"#.into();
+        let mut layouts = Vec::new();
+        for name in ["First", "Second"] {
+            let (mut layout, maps, frame) = page();
+            layout.name = name.to_string();
+            let mut arrow = ElementKind::north_arrow(frame);
+            if let ElementKind::NorthArrow { svg: slot, .. } = &mut arrow {
+                *slot = Some(svg.clone());
+            }
+            layout.add("N", (10.0, 10.0, 20.0, 30.0), arrow);
+            layouts.push((layout, maps));
+        }
+        let ((), said) = crate::shadows_said(|| {
+            for (layout, maps) in &mut layouts {
+                layout_svg(layout, maps, 72.0, &PageInfo::default()).unwrap();
+            }
+        });
+        let texts: Vec<&str> = said.notices.iter().map(|n| n.text.as_str()).filter(|t| t.contains("as a picture")).collect();
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        assert!(texts[0].starts_with("2 north-arrow SVG(s)"), "{texts:?}");
+        assert!(texts[0].contains("in layout 'First'") && texts[0].contains("in layout 'Second'"), "{texts:?}");
     }
 }

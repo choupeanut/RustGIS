@@ -10,8 +10,8 @@ use rustgis_geom::{Coord, Extent};
 use rustgis_map::layout::{
     ArrowStyle, COLORBAR_TEXT_PT, ChartForm, ChartLook, ColorScale, ElementKind, FrameShape, GRID_LABEL_INK, GRID_LABEL_PT, Grid, GridKind,
     INK, LAYOUT_TEXT_SIZE, LEGEND_TEXT_PT, Layout, LegendFit, LineHead, MAX_LEGEND_COLUMNS, Orientation, PT_PER_MM, SCALE_BAR_TEXT_PT,
-    ScaleBarFit, ScaleBarStyle, ScaleLabelPosition, ScaleUnits, Section, SectionLine, TableRows, TextAlign, TextCase, TextHalo, TextVAlign,
-    TickSide, UnitLabelPosition, frame_camera, layout_text_in_range, layout_text_scale, legend_columns_in_range,
+    ScaleBarFit, ScaleBarStyle, ScaleLabelPosition, ScaleUnits, Section, SectionLine, TableRows, TextAlign, TextCase, TextFill, TextHalo,
+    TextOutline, TextVAlign, TickSide, UnitLabelPosition, frame_camera, layout_text_in_range, layout_text_scale, legend_columns_in_range,
 };
 use rustgis_map::symbology::LegendEntry;
 use rustgis_map::{Map, Rgba};
@@ -1043,11 +1043,27 @@ fn draw_page(
                     outside_plans.iter().for_each(|p| p.paint_outside(&mut pm, (x0, y0), push, halos));
                 }
             }
-            ElementKind::NorthArrow { frame: f, style, fill, outline, font, font_name, halo } => {
+            ElementKind::NorthArrow { frame: f, style, fill, outline, font, font_name, halo, svg } => {
                 // Turned with its frame's map.
                 let bearing = frame(*f).map_or(0.0, |fr| fr.2.bearing);
-                let face = text_style(true, false, *font, font_name.as_deref(), TextAlign::Center, 0.0).face;
-                north_arrow(&mut pm, r, *style, *fill, *outline, face, *halo, ppp, bearing)
+                // The user's own SVG replaces the whole box, the `N` too; one that can't be drawn
+                // (the command refuses it, a saved file may hold it) leaves the arrow.
+                if let Some(img) = svg.as_ref().and_then(|t| crate::picture::north_svg(t, *fill, *outline).ok()) {
+                    // Drawn from a picture, not vectors: a PDF or SVG records it as one, and a page
+                    // that enlarges it draws it soft. Said in one notice of each kind, naming the arrows.
+                    let enlarged = !pm.is_recording() && north::north_svg_scale(r, &img) > 1.0;
+                    // Said only of an arrow that can reach the page: one wholly off it draws nothing.
+                    if (pm.is_recording() || enlarged) && north::may_show((e.x, e.y, e.w, e.h), (layout.width, layout.height)) {
+                        crate::approximations::north_svg_picture(
+                            format!("\"{}\" ({}) in layout '{}'", notice_cut(&e.name), e.id, notice_cut(&layout.name)),
+                            enlarged,
+                        );
+                    }
+                    draw_north_svg(&mut pm, r, &img, bearing);
+                } else {
+                    let face = text_style(true, false, *font, font_name.as_deref(), TextAlign::Center, 0.0).face;
+                    north_arrow(&mut pm, r, *style, *fill, *outline, face, *halo, ppp, bearing)
+                }
             }
             ElementKind::ScaleBar { frame: f, color, fill, .. } => {
                 if let Some(&(_, mi, cam, _, _)) = frame(*f)
@@ -1195,6 +1211,8 @@ fn draw_page(
                 line_spacing,
                 case,
                 halo,
+                outline,
+                fill,
             } => {
                 let first = layout.first_frame().and_then(frame);
                 let style =
@@ -1202,14 +1220,17 @@ fn draw_page(
                 // Its tokens filled in, then its case, then its wrap ([`drawn_text`]).
                 let s = expand(t, layout, info, first.and_then(|f| maps.get(f.1).map(|m| (m, f.2))));
                 let s = drawn_text(s, *case, *wrap, e.w, *size, style);
+                let look = TextLook { halo: *halo, outline: *outline, fill: *fill };
                 if *rotation == 0.0 {
-                    text_block(&mut pm, r, &s, *size as f32, *color, *halo, style, ppp);
+                    text_block(&mut pm, r, &s, *size as f32, *color, look, style, ppp);
                 } else if let Some(area) = text_area(r, &s, *size as f32, style, ppp) {
-                    // Room for its halo, which may reach farther than the margin round its letters.
-                    let reach = halo.drawn(*color).map_or(0.0, |(_, w)| text::halo_reach(w as f32) * 1.33 * ppp as f32);
+                    // Room for its halo and its outline, which may reach farther than the margin
+                    // round its letters.
+                    let halo_reach = halo.drawn(*color).map_or(0.0, |(_, w)| text::halo_reach(w as f32));
+                    let reach = halo_reach.max(look.outline_width() / 2.0) * 1.33 * ppp as f32;
                     let area = area.outset(reach, reach).unwrap_or(area);
                     draw_turned_box(&mut pm, r, *rotation as f32, area, |c, r, k| {
-                        text_block(c, r, &s, *size as f32, *color, *halo, style, ppp * k)
+                        text_block(c, r, &s, *size as f32, *color, look, style, ppp * k)
                     });
                 }
             }
