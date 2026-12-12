@@ -324,15 +324,19 @@ pub(crate) fn request(decl: &crate::manifest::ToolDecl, params: &Value, layers: 
 /// A command's `params` with the full path of each `folder` field and each `file` field in `save`
 /// mode of its dialog (`m.commands[].form`, `form`) that they give, checked as a tool's are: the
 /// folder must be there, and so must the folder of a file to write. Nothing is read or made. A
-/// field left out, `null` or empty is left as it is; an error names the field by its label, in
-/// the interface language (#3382).
+/// path is taken without the spaces around it, as the dialog sends it. A field left out, `null`,
+/// empty or only spaces is left as it is; an error names the field by its label, in the interface
+/// language (#3382).
 pub fn command_paths(m: &crate::manifest::Manifest, form: &[crate::manifest::ParamDecl], params: &Value) -> Result<Value, String> {
     let mut params = params.clone();
     let Some(given) = params.as_object_mut() else { return Ok(params) };
     for p in form.iter().filter(|p| p.kind == "folder" || (p.kind == "file" && p.mode == crate::manifest::FileMode::Save)) {
-        let Some(v) = given.get(&p.name).filter(|v| !v.is_null() && v.as_str() != Some("")) else { continue };
+        let Some(v) = given.get(&p.name).filter(|v| !v.is_null() && v.as_str().is_none_or(|t| !t.trim().is_empty())) else {
+            continue;
+        };
+        let v = v.as_str().map_or_else(|| v.clone(), |t| Value::String(t.trim().to_string()));
         let want = if p.kind == "folder" { Want::Folder } else { Want::NewFile };
-        let full = full_path(v, want).map_err(|e| format!("{}: {e}", m.translate(&crate::language(), &p.label)))?;
+        let full = full_path(&v, want).map_err(|e| format!("{}: {e}", m.translate(&crate::language(), &p.label)))?;
         given.insert(p.name.clone(), Value::String(full));
     }
     Ok(params)
@@ -390,8 +394,13 @@ fn full_path(v: &Value, want: Want) -> Result<String, String> {
         (Want::Folder, Ok(m)) if !m.is_dir() => return Err(format!("{path} is not a folder")),
         (Want::NewFile, found) => {
             // `absolute` keeps a trailing separator, which names a folder.
-            if path.ends_with(std::path::is_separator) || found.is_ok_and(|m| !m.is_file()) {
+            if path.ends_with(std::path::is_separator) || found.as_ref().is_ok_and(|m| !m.is_file()) {
                 return Err(format!("{path} is not a file"));
+            }
+            // A link to a file that isn't there would write that file, under another name than
+            // the one given, which the checks for files named twice or read can't see.
+            if found.is_err() && std::fs::symlink_metadata(&full).is_ok() {
+                return Err(format!("{path} is a link to a file that isn't there"));
             }
             if !full.parent().is_some_and(std::path::Path::is_dir) {
                 return Err(format!("{path}: its folder doesn't exist"));

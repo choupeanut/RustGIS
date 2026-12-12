@@ -219,8 +219,9 @@ cargo build --release --target wasm32-unknown-unknown
   `file` left out, except in `"mode": "save"` (a command that reads a file asks for it with host
   calls, behind the `files` permission; a process plugin's `folder` and file to write are
   [below](#folders-and-files-to-write)). A `table` offers the standalone tables (a CSV or a
-  spreadsheet without coordinates comes in as one, not as a layer) after the layers a `vectorLayer` offers, and sends
-  the name picked; a table named like a layer, which the name would find instead, isn't offered.
+  spreadsheet without coordinates comes in as one, not as a layer) after the layers a
+  `vectorLayer` offers, and sends the name picked; a table named like a layer, which the name
+  would find instead, isn't offered.
   `host.features` reads layers only. RustGIS versions before `table` refuse a plugin with one, so
   set `minRustgisVersion` to the first version with it. A `field` or `numericField` lists the
   fields of the nearest layer or table field above it, which must be a `vectorLayer`,
