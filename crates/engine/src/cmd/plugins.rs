@@ -864,6 +864,8 @@ impl Session {
         // A folder or a file to write that its dialog declares reaches the program as a full path
         // (it runs in the plugin's own folder), whether it comes from the dialog, a script or the
         // command line; a file to write is checked against what the session reads below (#3382).
+        // A deferred retry compares the parameters admitted, not these (`retry_plugin`).
+        let admitted = params;
         let params = rustgis_plugins::tools::command_paths(&cmd.plugin.manifest, &cmd.decl.form, params)?;
         let params = &params;
         let id = rustgis_plugins::command_id(&cmd.plugin.manifest.id, &cmd.decl.id);
@@ -922,7 +924,7 @@ impl Session {
         // and may answer the panel's new state. A failed command leaves the values as they were.
         let pid = plugin.manifest.id.clone();
         let panel = plugin.manifest.panel.clone();
-        let given = params;
+        let given = admitted;
         let mut params = params;
         let mut stripped;
         let mut refused = rustgis_plugins::Dropped::default();

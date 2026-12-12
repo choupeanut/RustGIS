@@ -1696,6 +1696,12 @@ fn folder_and_save_parameters_hand_process_tools_a_path() {
     let here = std::env::current_dir().unwrap();
     assert_eq!(r["params"]["models"], text(&here.join("src")));
     assert_eq!(r["params"]["out"], text(&here.join("new.gpkg")));
+    // Spaces around a path are dropped, and a path of only spaces names nothing, as a command's.
+    let r = run(json!(format!(" {} ", text(&dir))), json!(" new.gpkg ")).unwrap();
+    assert_eq!(r["params"]["models"], text(&dir));
+    assert_eq!(r["params"]["out"], text(&here.join("new.gpkg")));
+    let r = run(json!(""), json!(" \t ")).unwrap();
+    assert!(r["params"].get("models").is_none() && r["params"].get("out").is_none(), "{r}");
     // A folder that isn't one: missing, a file, not text.
     for models in [json!(text(&dir.join("missing"))), json!(text(&there)), json!(7), json!("a\0b")] {
         assert!(run(models.clone(), Value::Null).unwrap_err().starts_with("Models: "), "{models}");
@@ -1767,10 +1773,12 @@ fn command_paths_are_full_and_checked() {
     let here = std::env::current_dir().unwrap();
     let r = run(json!({"models": "src", "out": "new.gpkg"})).unwrap();
     assert_eq!((r["models"].clone(), r["out"].clone()), (json!(text(&here.join("src"))), json!(text(&here.join("new.gpkg")))));
-    // Left out, null, empty or only spaces: as it was, so a command without them still runs.
-    for params in [json!({}), json!({"models": null, "out": ""}), json!({"out": " \t "}), json!(null), json!([1])] {
+    // Left out or null: as it was, so a command without them still runs.
+    for params in [json!({}), json!({"models": null}), json!(null), json!([1])] {
         assert_eq!(run(params.clone()).unwrap(), params);
     }
+    // Empty or only spaces names nothing: taken out, as the dialog sends it.
+    assert_eq!(run(json!({"models": "", "out": " \t ", "note": " "})).unwrap(), json!({"note": " "}));
     // A path from a script is taken without the spaces around it, as the dialog sends it.
     let r = run(json!({"models": format!(" {} ", text(&dir)), "out": " new.gpkg "})).unwrap();
     assert_eq!(r, json!({"models": text(&dir), "out": text(&here.join("new.gpkg"))}));
