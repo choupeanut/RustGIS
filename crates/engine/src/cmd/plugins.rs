@@ -864,7 +864,7 @@ impl Session {
         // A folder or a file to write that its dialog declares reaches the program as a full path
         // (it runs in the plugin's own folder), whether it comes from the dialog, a script or the
         // command line, and a file to write is none the session reads (#3382).
-        let params = rustgis_plugins::tools::command_paths(&cmd.decl.form, params)?;
+        let params = rustgis_plugins::tools::command_paths(&cmd.plugin.manifest, &cmd.decl.form, params)?;
         #[cfg(not(target_arch = "wasm32"))]
         {
             use rustgis_plugins::manifest::FileMode;

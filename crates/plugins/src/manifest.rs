@@ -875,7 +875,10 @@ impl Manifest {
                 ));
             }
             if p.kind == "folder" && self.runtime != Runtime::Process {
-                return Err(format!("plugin.json: {owner}: '{}' is a folder, which only a process plugin's tool can take", p.name));
+                return Err(format!(
+                    "plugin.json: {owner}: '{}' is a folder, which only a process plugin's tool or command dialog can take",
+                    p.name
+                ));
             }
             // The picker's starting name, not a place: a folder in it would be one nobody picked.
             if p.mode == FileMode::Save

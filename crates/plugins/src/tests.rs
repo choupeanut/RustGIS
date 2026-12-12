@@ -1697,11 +1697,11 @@ fn folder_and_save_parameters_hand_process_tools_a_path() {
     assert_eq!(r["params"]["models"], text(&here.join("src")));
     assert_eq!(r["params"]["out"], text(&here.join("new.gpkg")));
     // A folder that isn't one: missing, a file, not text.
-    for models in [json!(text(&dir.join("missing"))), json!(text(&there)), json!(7)] {
+    for models in [json!(text(&dir.join("missing"))), json!(text(&there)), json!(7), json!("a\0b")] {
         assert!(run(models.clone(), Value::Null).unwrap_err().starts_with("Models: "), "{models}");
     }
     // A destination that can't be written: a folder, a missing folder, a trailing separator.
-    for out in [json!(text(&dir)), json!(text(&dir.join("missing/new.gpkg"))), json!(format!("{}/", text(&new))), json!(7)] {
+    for out in [json!(text(&dir)), json!(text(&dir.join("missing/new.gpkg"))), json!(format!("{}/", text(&new))), json!(7), json!("a\0b")] {
         assert!(run(Value::Null, out.clone()).unwrap_err().starts_with("Out: "), "{out}");
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -1755,7 +1755,8 @@ fn command_paths_are_full_and_checked() {
     let there = dir.join("there.gpkg");
     std::fs::write(&there, b"x").unwrap();
     let text = |p: &std::path::Path| p.display().to_string();
-    let run = |params: Value| crate::tools::command_paths(&form, &params);
+    let m = Manifest::parse(&testing::process_manifest("command-paths", &["files"], &["prog".into()])).unwrap();
+    let run = |params: Value| crate::tools::command_paths(&m, &form, &params);
     // A new file and an existing one pass as full paths, other fields as they were, nothing made.
     let new = dir.join("new.gpkg");
     for out in [&new, &there] {

@@ -186,13 +186,35 @@ fn held<'a>(
 /// another kind, which [`form_params`] leaves out (a plugin replaced while its dialog is open
 /// may have changed the field's kind).
 fn unfilled(f: &ParamDecl, values: &Map<String, Value>) -> bool {
-    f.required && !values.get(&f.name).is_some_and(|v| fits(f, v) && v.as_str() != Some(""))
+    f.required && !values.get(&f.name).is_some_and(|v| fits(f, v) && !blank(f, v))
 }
 
 /// The parameters **Run** sends: the values of the form as it is now. The plugin may have been
 /// replaced since they were set, dropping a field or changing its kind.
+/// A folder or file to write is sent without the spaces around it, and not at all when it is
+/// only spaces.
 fn form_params(form: &[ParamDecl], values: &Map<String, Value>) -> Value {
-    Value::Object(form.iter().filter_map(|f| values.get(&f.name).filter(|v| fits(f, v)).map(|v| (f.name.clone(), v.clone()))).collect())
+    let sent = |f: &ParamDecl, v: &Value| match v.as_str() {
+        Some(path) if is_path(f) => Value::String(path.trim().to_string()),
+        _ => v.clone(),
+    };
+    Value::Object(
+        form.iter()
+            .filter_map(|f| {
+                values.get(&f.name).filter(|v| fits(f, v) && !(is_path(f) && blank(f, v))).map(|v| (f.name.clone(), sent(f, v)))
+            })
+            .collect(),
+    )
+}
+
+/// Whether field `f` is a path: a `folder`, or a file to write.
+fn is_path(f: &ParamDecl) -> bool {
+    matches!(f.kind.as_str(), "folder" | "file")
+}
+
+/// Whether `v` is empty text, or for a path nothing but spaces.
+fn blank(f: &ParamDecl, v: &Value) -> bool {
+    v.as_str().is_some_and(|t| if is_path(f) { t.trim().is_empty() } else { t.is_empty() })
 }
 
 /// Whether `v` is a value field `f` gives: a number, a checkbox's bool, or a name or text.
@@ -595,7 +617,7 @@ fn field(
             }
             r
         }
-        "folder" | "file" => path_field(ui, f, values),
+        "folder" | "file" => path_field(ui, f, values, m.translate(lang, &f.label)),
         // `text`.
         _ => {
             let mut s = values.get(&f.name).and_then(Value::as_str).unwrap_or_default().to_string();
@@ -611,7 +633,7 @@ fn field(
 /// A `folder`, or a `file` to write (`mode` `save`): a path box, typed in or picked with the
 /// system's dialog (the desktop only, as only process plugins have these). The command gets the
 /// path alone, and none while the box is empty.
-fn path_field(ui: &mut Ui, f: &ParamDecl, values: &mut Map<String, Value>) -> egui::Response {
+fn path_field(ui: &mut Ui, f: &ParamDecl, values: &mut Map<String, Value>, label: &str) -> egui::Response {
     let mut path = values.get(&f.name).and_then(Value::as_str).unwrap_or_default().to_string();
     let hint = if f.kind == "folder" { tl!("folder path") } else { tl!("file path") };
     let button = if f.kind == "folder" { tl!("Browse") } else { tl!("Save As") };
@@ -621,7 +643,7 @@ fn path_field(ui: &mut Ui, f: &ParamDecl, values: &mut Map<String, Value>) -> eg
             let r = ui.add(egui::TextEdit::singleline(&mut path).hint_text(hint).desired_width(220.0));
             if cfg!(not(target_arch = "wasm32")) && ui.button(button).clicked() {
                 // A cancelled picker leaves the box as it was.
-                picked = pick(f, &path);
+                picked = pick(f, &path, label);
             }
             r
         })
@@ -643,18 +665,18 @@ fn path_field(ui: &mut Ui, f: &ParamDecl, values: &mut Map<String, Value>) -> eg
 /// when cancelled. Save As starts with the file name typed, else the field's `default`, else
 /// `output` with its first extension.
 #[cfg(not(target_arch = "wasm32"))]
-fn pick(f: &ParamDecl, typed: &str) -> Option<String> {
+fn pick(f: &ParamDecl, typed: &str, label: &str) -> Option<String> {
     if f.kind == "folder" {
         return crate::dialogs::pick_folder();
     }
     let exts: Vec<&str> = f.extensions.iter().map(String::as_str).collect();
     let name = crate::panes::save_name(Some(&typed.to_string()), f.default.as_ref().and_then(Value::as_str), &exts);
-    crate::dialogs::pick_save(&name, &exts, &f.label)
+    crate::dialogs::pick_save(&name, &exts, label)
 }
 
 /// The browser has no file dialogs, and no process plugins to ask for one.
 #[cfg(target_arch = "wasm32")]
-fn pick(_: &ParamDecl, _: &str) -> Option<String> {
+fn pick(_: &ParamDecl, _: &str, _: &str) -> Option<String> {
     None
 }
 
@@ -1202,8 +1224,10 @@ mod tests {
             h.run();
             assert_eq!(dialog(&h).values.get(name), Some(&json!(path)), "{button}");
         }
-        // A box emptied again sends nothing.
-        h.state_mut().ui.plugin_dialog.open.as_mut().unwrap().values.remove("out");
+        // A box holding only spaces sends nothing, and a path is sent without the spaces around it.
+        let values = &mut h.state_mut().ui.plugin_dialog.open.as_mut().unwrap().values;
+        values.insert("out".into(), json!("  \t "));
+        values.insert("models".into(), json!(format!(" {folder} ")));
         h.run();
         h.get_by_label("Run").click();
         h.step();

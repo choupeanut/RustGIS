@@ -116,6 +116,14 @@ fn a_plugin_command_takes_a_folder_and_a_new_file_as_paths() {
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success() && said.contains("source of layer"), "{said}");
     assert!(!plugin.join("request.json").exists());
+    // Nor the file a table is read from.
+    std::fs::write(dir.0.join("kept.csv"), "a,b\n1,2\n").unwrap();
+    let add = r#"layer.addData={"path":"kept.csv"}"#;
+    let over = r#"plugin:conv/c={"models":"models","out":"kept.csv"}"#;
+    let out = command(&dir, &["run", "--plugin", "conv", "--cmd", add, "--cmd", over]).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("source of table"), "{said}");
+    assert!(!plugin.join("request.json").exists());
     // Nor two files to write at one path: the second would replace the first.
     refused(r#"plugin:conv/c={"models":"models","out":"new.txt","report":"./new.txt"}"#, "same file to write");
 }

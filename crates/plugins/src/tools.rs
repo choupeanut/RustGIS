@@ -322,16 +322,17 @@ pub(crate) fn request(decl: &crate::manifest::ToolDecl, params: &Value, layers: 
 }
 
 /// A command's `params` with the full path of each `folder` field and each `file` field in `save`
-/// mode of its dialog (`form`) that they give, checked as a tool's are: the folder must be there,
-/// and so must the folder of a file to write. Nothing is read or made. A field left out, `null` or
-/// empty is left as it is (#3382).
-pub fn command_paths(form: &[crate::manifest::ParamDecl], params: &Value) -> Result<Value, String> {
+/// mode of its dialog (`m.commands[].form`, `form`) that they give, checked as a tool's are: the
+/// folder must be there, and so must the folder of a file to write. Nothing is read or made. A
+/// field left out, `null` or empty is left as it is; an error names the field by its label, in
+/// the interface language (#3382).
+pub fn command_paths(m: &crate::manifest::Manifest, form: &[crate::manifest::ParamDecl], params: &Value) -> Result<Value, String> {
     let mut params = params.clone();
     let Some(given) = params.as_object_mut() else { return Ok(params) };
     for p in form.iter().filter(|p| p.kind == "folder" || (p.kind == "file" && p.mode == crate::manifest::FileMode::Save)) {
         let Some(v) = given.get(&p.name).filter(|v| !v.is_null() && v.as_str() != Some("")) else { continue };
         let want = if p.kind == "folder" { Want::Folder } else { Want::NewFile };
-        let full = full_path(v, want).map_err(|e| format!("{}: {e}", p.label))?;
+        let full = full_path(v, want).map_err(|e| format!("{}: {e}", m.translate(&crate::language(), &p.label)))?;
         given.insert(p.name.clone(), Value::String(full));
     }
     Ok(params)
