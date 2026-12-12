@@ -276,3 +276,83 @@ fn many_layers_that_cant_take_the_symbology_are_listed_in_part() {
     assert_eq!(err.matches("is a Point layer").count(), 10, "{err}");
     assert!(err.ends_with("; and 2 more"), "{err}");
 }
+
+/// The error of pasting what `layer` holds onto `target`, which can't draw it, with nothing changed.
+fn refused(s: &mut Session, layer: &str, target: &str) -> String {
+    s.run("layer.copySymbology", &json!({"layer": layer})).unwrap();
+    let before = look(s, target);
+    let err = s.run("layer.pasteSymbology", &json!({"layer": target})).unwrap_err();
+    assert_eq!(look(s, target), before, "{err}");
+    err
+}
+
+#[test]
+fn symbology_drawn_by_an_expression_or_an_angle_needs_what_it_reads() {
+    let mut s = super::world();
+    assert!(s.map().layer_by_name("Lakes").unwrap().dataset.field_index("pop_est").is_none());
+    // Unique Values by an expression, which Renderer::field() doesn't name.
+    s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "expression": "pop_est > 10000000"})).unwrap();
+    let err = refused(&mut s, "Countries", "Lakes");
+    assert!(
+        err.starts_with("Lakes can't read the expression 'pop_est > 10000000' that the symbology copied from Countries draws by: "),
+        "{err}"
+    );
+    // A symbol-by expression.
+    s.run("layer.symbology", &json!({"layer": "Countries", "type": "single"})).unwrap();
+    s.run("layer.symbolBy", &json!({"layer": "Countries", "fill": "case when pop_est > 1e7 then '#ff0000' else '#00ff00' end"})).unwrap();
+    let err = refused(&mut s, "Countries", "Lakes");
+    assert!(err.contains("Lakes can't read the expression 'case when pop_est > 1e7 then"), "{err}");
+    // Beside the field a marker's angle is read from.
+    s.run("layer.template", &json!({"template": "points", "name": "Target"})).unwrap();
+    assert!(s.map().layer_by_name("Target").unwrap().dataset.field_index("pop_max").is_none());
+    s.run("layer.markerRotation", &json!({"layer": "Cities", "field": "pop_max"})).unwrap();
+    let err = refused(&mut s, "Cities", "Target");
+    assert_eq!(err, "Target has no field 'pop_max', which the symbology copied from Cities draws by");
+    // A target that has what they read takes them.
+    s.run("layer.copy", &json!({"layer": "Countries"})).unwrap();
+    s.run("layer.paste", &Value::Null).unwrap();
+    s.run("layer.copySymbology", &json!({"layer": "Countries"})).unwrap();
+    s.run("layer.pasteSymbology", &json!({"layer": "Countries copy"})).unwrap();
+}
+
+#[test]
+fn the_source_is_the_layer_copied_not_the_name_it_had() {
+    let mut s = with_dem(&["a", "b"]);
+    let id = s.map().layer_by_name("a").unwrap().id;
+    let id_b = s.map().layer_by_name("b").unwrap().id;
+    for l in [id, id_b] {
+        s.map_mut().layer_mut(l).unwrap().raster.as_mut().unwrap().style.stretch =
+            rustgis_map::Stretch::Custom { min: 210.0, max: 290.0, bands: None };
+    }
+    s.run("layer.copySymbology", &json!({"layer": "a"})).unwrap();
+    let units = |s: &Session, mark| said(s, mark).into_iter().filter(|n| n.contains("are in the units of")).count();
+    // The layer renamed, and pasted on itself: its own units.
+    s.run("layer.rename", &json!({"layer": id, "name": "Renamed"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("layer.pasteSymbology", &json!({"layer": "Renamed"})).unwrap();
+    assert_eq!(units(&s, mark), 0);
+    // Another layer that took the name it had: not its units.
+    s.run("layer.rename", &json!({"layer": id_b, "name": "a"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("layer.pasteSymbology", &json!({"layer": "a"})).unwrap();
+    assert_eq!(units(&s, mark), 1);
+}
+
+#[test]
+fn label_moves_dropped_with_a_class_are_a_coded_loss() {
+    use rustgis_data::loss::LossCode;
+    let mut s = super::world();
+    s.run("layer.copy", &json!({"layer": "Cities"})).unwrap();
+    s.run("layer.paste", &Value::Null).unwrap();
+    let target = s.map().layer_by_name("Cities copy").unwrap().id;
+    let feature = s.map().layer(target).unwrap().dataset.features.iter().next().unwrap().id;
+    // A label class of the target's own with a moved label, which the copied labels don't have.
+    s.run("labels.class.add", &json!({"layer": target, "name": "Big", "where": "true"})).unwrap();
+    s.run("labels.move", &json!({"layer": target, "feature": feature, "class": "Big", "to": [1, 1]})).unwrap();
+    s.run("layer.copySymbology", &json!({"layer": "Cities"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("layer.pasteSymbology", &json!({"layer": target})).unwrap();
+    let coded: Vec<_> =
+        s.notices_since(mark).iter().filter(|n| n.text.contains("label move(s) dropped")).filter_map(|n| n.loss()).collect();
+    assert_eq!(coded, [LossCode::DroppedLabelMove]);
+}

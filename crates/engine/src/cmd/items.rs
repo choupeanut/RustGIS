@@ -858,7 +858,8 @@ impl LabelsPut {
             s.notify(format!("{} saved label move(s) in {what} not applied: they name the features of {origin}", self.foreign), false);
         }
         if self.lost > 0 {
-            s.notify(format!("{} saved label move(s) dropped with label classes {what} doesn't have", self.lost), false);
+            let text = format!("{} saved label move(s) dropped with label classes {what} doesn't have", self.lost);
+            s.notify_loss(rustgis_data::loss::LossCode::DroppedLabelMove, text.into());
         }
     }
 }

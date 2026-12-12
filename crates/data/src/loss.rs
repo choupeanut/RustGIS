@@ -293,6 +293,12 @@ loss_codes! {
         "A legend dropped what it held for a layer, such as its label, its class labels or the classes it leaves out, because the layer was renamed to a name another layer already has, and a legend holds them by layer name.",
         "Rename the layer to a name no other layer has, then set the label, class labels or hidden classes on the legend again.",
     ),
+    DroppedLabelMove => (
+        "dropped.label-move",
+        Dropped,
+        "A layer's saved label moves were dropped because the label class they belong to isn't in the labels put on the layer (a saved style applied, or symbology pasted): the labels are drawn where the placement puts them.",
+        "Move the labels again, or put on labels that have a class of the same name as the one the moves belong to.",
+    ),
     ChangedRepaired => (
         "changed.repaired",
         Changed,

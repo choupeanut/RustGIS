@@ -361,6 +361,19 @@ layer as it treats the other layer of that name.
 **What to do:** Rename the layer to a name no other layer has, then set the label, class labels or
 hidden classes on the legend again.
 
+### `dropped.label-move` { #dropped.label-move }
+
+A layer's saved label moves were dropped because the label class they belong to isn't in the labels
+put on the layer (a saved style applied, or symbology pasted): the labels are drawn where the
+placement puts them.
+
+**Where you see it:** applying a saved style (`style.apply`) or pasting symbology
+(`layer.pasteSymbology`) onto a layer whose label classes hold moved labels, when the labels put on
+it have no class of the same name. The moves of the labels' own class (Default in Default) are kept.
+
+**What to do:** Move the labels again, or put on labels that have a class of the same name as the one
+the moves belong to.
+
 ## Changed
 
 Changed means data is still there but was altered, such as cut short or rounded.

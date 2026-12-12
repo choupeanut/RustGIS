@@ -24,8 +24,10 @@ use crate::{CmdResult, CommandSpec as C, Session};
 /// One layer's symbology, as it was when copied.
 #[derive(Clone, Debug)]
 pub struct SymbologyClip {
-    /// The layer it was copied from, by the name it had then.
+    /// The layer it was copied from, by the name it had then (for notices).
     pub source: String,
+    /// That layer's identity, which a rename doesn't change ([`Layer::instance_id`]).
+    source_id: u64,
     look: Look,
 }
 
@@ -118,9 +120,9 @@ fn copy(s: &mut Session, p: &Value) -> CmdResult {
     if l.graphics {
         return Err(format!("{} is a graphics layer: each graphic has its own style, so it has no symbology to copy", l.name));
     }
-    let (source, look) = (l.name.clone(), Look::of(l));
+    let (source, source_id, look) = (l.name.clone(), l.instance_id(), Look::of(l));
     let kind = if matches!(look, Look::Raster(_)) { "raster" } else { "features" };
-    s.symbology_clipboard = Some(SymbologyClip { source: source.clone(), look });
+    s.symbology_clipboard = Some(SymbologyClip { source: source.clone(), source_id, look });
     s.notify(format!("Copied the symbology of {source}"), false);
     Ok(json!({"copied": source, "kind": kind}))
 }
@@ -147,11 +149,23 @@ fn refusal(l: &Layer, clip: &SymbologyClip) -> Option<String> {
                 ));
             }
             let diagram = look.diagram.iter().flat_map(|d| d.categories.iter().map(|c| c.field.as_str()));
-            let fields = look.renderer.field().into_iter().chain(look.size_by.iter().map(|z| z.field.as_str())).chain(diagram);
-            fields
-                .filter(|f| !f.is_empty() && l.dataset.field_index(f).is_none())
-                .map(|f| format!("{name} has no field '{f}', which the symbology copied from {source} draws by"))
-                .next()
+            let angle = look.marker_rotation.iter().map(|r| r.field.as_str());
+            let fields = look.renderer.field().into_iter().chain(look.size_by.iter().map(|z| z.field.as_str())).chain(diagram).chain(angle);
+            if let Some(f) = fields.into_iter().find(|f| !f.is_empty() && l.dataset.field_index(f).is_none()) {
+                return Some(format!("{name} has no field '{f}', which the symbology copied from {source} draws by"));
+            }
+            // Expressions read their fields as they are drawn: one the target can't read draws as if
+            // it weren't set, so the target is refused, as for a field.
+            let by = &look.symbol_by;
+            let expressions = look
+                .renderer
+                .expression()
+                .into_iter()
+                .chain([&by.size, &by.fill, &by.stroke, &by.stroke_width, &by.angle].into_iter().filter_map(|e| e.as_deref()));
+            expressions.filter_map(|e| rustgis_data::query::parse_fields(e, &l.dataset).err().map(|why| (e, why))).next().map(|(e, why)| {
+                let e = crate::clip(e, 80);
+                format!("{name} can't read the expression '{e}' that the symbology copied from {source} draws by: {why}")
+            })
         }
         Look::Raster(look) => {
             let Some(rl) = &l.raster else {
@@ -199,9 +213,10 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
                 labels.add(put_features(l, look));
             }
             Look::Raster(look) => {
+                let own = l.instance_id() == clip.source_id;
                 if let Some(rl) = &mut l.raster {
                     // Values the style names are kept: they are in the copied layer's units.
-                    if !units.is_empty() && l.name != clip.source {
+                    if !units.is_empty() && !own {
                         in_units.push(l.name.clone());
                     }
                     rl.style = look.style.clone();
