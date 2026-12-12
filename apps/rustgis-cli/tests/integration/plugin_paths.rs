@@ -116,6 +116,18 @@ fn a_plugin_command_takes_a_folder_and_a_new_file_as_paths() {
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success() && said.contains("source of layer"), "{said}");
     assert!(!plugin.join("request.json").exists());
+    // Nor another name for it: a hard link is the same file under a different path.
+    std::fs::hard_link(dir.0.join("kept.geojson"), dir.0.join("hard.geojson")).unwrap();
+    let hard = r#"plugin:conv/c={"models":"models","out":"hard.geojson"}"#;
+    let out =
+        command(&dir, &["run", "--plugin", "conv", "--cmd", r#"layer.addData={"path":"kept.geojson"}"#, "--cmd", hard]).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("source of layer"), "{said}");
+    assert!(!plugin.join("request.json").exists());
+    // Nor a link to a file that isn't made yet, which would be that file under another name.
+    std::os::unix::fs::symlink("aliased.txt", dir.0.join("alias.txt")).unwrap();
+    refused(r#"plugin:conv/c={"models":"models","out":"alias.txt","report":"aliased.txt"}"#, "is a link to a file that isn't there");
+    refused(r#"plugin:conv/c={"models":"models","out":"aliased.txt","report":"./alias.txt"}"#, "is a link to a file that isn't there");
     // Nor the file a table is read from.
     std::fs::write(dir.0.join("kept.csv"), "a,b\n1,2\n").unwrap();
     let add = r#"layer.addData={"path":"kept.csv"}"#;
