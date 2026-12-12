@@ -356,3 +356,21 @@ fn label_moves_dropped_with_a_class_are_a_coded_loss() {
         s.notices_since(mark).iter().filter(|n| n.text.contains("label move(s) dropped")).filter_map(|n| n.loss()).collect();
     assert_eq!(coded, [LossCode::DroppedLabelMove]);
 }
+
+#[test]
+fn hidden_fills_the_paste_replaces_are_said() {
+    let mut s = with_copies();
+    s.run("layer.noFill", &json!({"layer": "Countries copy"})).unwrap();
+    assert!(s.map().layer_by_name("Countries copy").unwrap().hidden_fills.is_some());
+    s.run("layer.copySymbology", &json!({"layer": "Countries"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("layer.pasteSymbology", &json!({"layer": ["Countries copy", "Countries copy 2"]})).unwrap();
+    let notes = said(&s, mark);
+    let hidden: Vec<_> = notes.iter().filter(|n| n.contains("hidden by No Fill")).collect();
+    assert_eq!(hidden.len(), 1, "{notes:?}");
+    assert!(hidden[0].contains("on Countries copy,"), "{notes:?}");
+    // Nothing hidden: nothing said.
+    let mark = s.notice_mark();
+    s.run("layer.pasteSymbology", &json!({"layer": "Countries copy 2"})).unwrap();
+    assert!(said(&s, mark).iter().all(|n| !n.contains("hidden by No Fill")));
+}

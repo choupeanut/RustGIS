@@ -201,6 +201,9 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
     }
     let what = format!("the symbology copied from {}", clip.source);
     let (mut names, mut in_units, mut labels) = (Vec::new(), Vec::new(), super::items::LabelsPut::default());
+    // The fills No Fill hid on a layer, which Restore Fill would have put back: the pasted
+    // symbology takes their place.
+    let (mut hidden_fills, mut hid) = (0usize, Vec::new());
     let units = match &clip.look {
         Look::Raster(look) => units_of(&look.style),
         Look::Features(_) => Vec::new(),
@@ -210,6 +213,11 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
         names.push(l.name.clone());
         match &clip.look {
             Look::Features(look) => {
+                let n = super::layer::hidden_fill_count(l);
+                if n > 0 && l.instance_id() != clip.source_id {
+                    hidden_fills = hidden_fills.saturating_add(n);
+                    hid.push(l.name.clone());
+                }
                 labels.add(put_features(l, look));
             }
             Look::Raster(look) => {
@@ -240,6 +248,15 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
     );
     if !refused.is_empty() {
         s.notify(format!("Paste Symbology: {}", crate::listed(&refused)), false);
+    }
+    if hidden_fills > 0 {
+        s.notify(
+            format!(
+                "Paste Symbology: {hidden_fills} fill(s) hidden by No Fill on {}, which Restore Fill would have put back, are replaced by the pasted symbology",
+                super::layer::first_names(&hid)
+            ),
+            false,
+        );
     }
     if !in_units.is_empty() {
         s.notify(

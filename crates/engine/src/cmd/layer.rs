@@ -1393,10 +1393,15 @@ fn hide_again(l: &mut rustgis_map::Layer) -> Option<usize> {
 /// What turning No Fill off drops, for a notice: the fills and opacities it hid, which Restore
 /// Fill would put back. `None` when it hid none.
 fn dropped_by_no_fill(l: &rustgis_map::Layer) -> Option<String> {
-    let hidden = l.hidden_fills.as_ref()?;
-    let shown_opacities = hidden.alphas.iter().filter(|a| **a > 0).count();
-    let n = hidden.class_fills.len() + usize::from(!hidden.fills.is_empty()) + shown_opacities;
+    let n = hidden_fill_count(l);
     (n > 0).then(|| format!("{}: turning No Fill off drops {n} hidden fill(s) that Restore Fill can't put back", l.name))
+}
+
+/// How many fills No Fill hid on `l` that Restore Fill would put back.
+pub(crate) fn hidden_fill_count(l: &rustgis_map::Layer) -> usize {
+    let Some(hidden) = l.hidden_fills.as_ref() else { return 0 };
+    let shown_opacities = hidden.alphas.iter().filter(|a| **a > 0).count();
+    hidden.class_fills.len() + usize::from(!hidden.fills.is_empty()) + shown_opacities
 }
 
 /// Says what [`dropped_by_no_fill`] found, if anything.

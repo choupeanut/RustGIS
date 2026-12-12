@@ -2679,7 +2679,8 @@ fn layers_menu(app: &mut RustGisApp, ui: &mut Ui, picked: &[u32], reorder: bool)
     }
     // Onto every picked layer at once (#4060); one that can't draw it is named in a notice.
     if ui.add_enabled(app.session.symbology_clipboard.is_some(), egui::Button::new(tl!("Paste Symbology"))).clicked() {
-        act(app, ui, "layer.pasteSymbology", Value::Null);
+        // Named, so a recorded step pastes on these layers, not on the active one alone.
+        act(app, ui, "layer.pasteSymbology", json!({"layer": picked}));
     }
     ui.separator();
     if ui.button(tl!("Remove")).clicked() {
