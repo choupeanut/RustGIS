@@ -385,6 +385,14 @@ it have no class of the same name. The moves of the labels' own class (Default i
 **What to do:** Move the labels again, or put on labels that have a class of the same name as the one
 the moves belong to.
 
+### `dropped.hidden-fill` { #dropped.hidden-fill }
+
+Fills that No Fill hid on a layer, which Restore Fill would have put back, were dropped because a pasted symbology took their place.
+
+**Where you see it:** pasting a layer's symbology (`layer.pasteSymbology`) on a layer under No Fill.
+
+**What to do:** Undo the paste, then Restore Fill on the layer before pasting the symbology again.
+
 ### `dropped.picture` { #dropped.picture }
 
 A layout picture was drawn as a grey box because it has no image, or its image can't be drawn: it is damaged, or too large to decode.

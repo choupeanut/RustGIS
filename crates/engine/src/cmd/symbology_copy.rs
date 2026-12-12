@@ -76,7 +76,8 @@ struct RasterLook {
 
 impl Look {
     fn of(l: &Layer) -> Look {
-        let (fields, label_expressions) = (named_fields(l), label_reads(l));
+        let label_expressions = label_reads(l);
+        let fields = named_fields(l, &label_expressions);
         match &l.raster {
             Some(r) => Look::Raster(Box::new(RasterLook { style: r.style.clone(), transparency: l.transparency, blend: l.blend })),
             None => Look::Features(Box::new(FeatureLook {
@@ -106,8 +107,17 @@ impl Look {
 }
 
 /// The fields `l`'s symbology names that `l` has, with their types ([`FeatureLook::fields`]).
-fn named_fields(l: &Layer) -> Vec<(String, FieldType)> {
+fn named_fields(l: &Layer, label_expressions: &[String]) -> Vec<(String, FieldType)> {
     let mut names: Vec<&str> = l.renderer.field().into_iter().collect();
+    // The fields its expressions read: a text field of that name reads, but draws nothing alike.
+    let by = &l.symbol_by;
+    let own = [&by.size, &by.fill, &by.stroke, &by.stroke_width, &by.angle].into_iter().flatten().map(String::as_str);
+    for e in l.renderer.expression().into_iter().chain(own).chain(label_expressions.iter().map(String::as_str)) {
+        if let Ok(parsed) = rustgis_data::query::parse_fields(e, &l.dataset) {
+            let read = l.dataset.fields.iter().enumerate().filter(|(i, _)| rustgis_data::query::reads_field(&parsed, *i));
+            names.extend(read.map(|(_, f)| f.name.as_str()));
+        }
+    }
     names.extend(l.size_by.iter().map(|z| z.field.as_str()));
     names.extend(l.diagram.iter().flat_map(|d| d.categories.iter().map(|c| c.field.as_str())));
     names.extend(l.marker_rotation.iter().map(|r| r.field.as_str()));
@@ -329,12 +339,13 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
         s.notify(format!("Paste Symbology: {}", crate::listed(&refused)), false);
     }
     if hidden_fills > 0 {
-        s.notify(
+        s.notify_loss(
+            rustgis_data::loss::LossCode::DroppedHiddenFill,
             format!(
                 "Paste Symbology: {hidden_fills} fill(s) hidden by No Fill on {}, which Restore Fill would have put back, are replaced by the pasted symbology",
                 super::layer::first_names(&hid)
-            ),
-            false,
+            )
+            .into(),
         );
     }
     if !in_units.is_empty() {

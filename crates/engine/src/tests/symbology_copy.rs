@@ -293,15 +293,14 @@ fn symbology_drawn_by_an_expression_or_an_angle_needs_what_it_reads() {
     // Unique Values by an expression, which Renderer::field() doesn't name.
     s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "expression": "pop_est > 10000000"})).unwrap();
     let err = refused(&mut s, "Countries", "Lakes");
-    assert!(
-        err.starts_with("Lakes can't read the expression 'pop_est > 10000000' that the symbology copied from Countries draws by: "),
-        "{err}"
-    );
+    // The field the expression reads, which the target lacks.
+    assert_eq!(err, "Lakes has no field 'pop_est', which the symbology copied from Countries draws by");
     // A symbol-by expression.
     s.run("layer.symbology", &json!({"layer": "Countries", "type": "single"})).unwrap();
     s.run("layer.symbolBy", &json!({"layer": "Countries", "fill": "case when pop_est > 1e7 then '#ff0000' else '#00ff00' end"})).unwrap();
     let err = refused(&mut s, "Countries", "Lakes");
-    assert!(err.contains("Lakes can't read the expression 'case when pop_est > 1e7 then"), "{err}");
+    // The field the expression reads, which the target lacks.
+    assert_eq!(err, "Lakes has no field 'pop_est', which the symbology copied from Countries draws by");
     // Beside the field a marker's angle is read from.
     s.run("layer.template", &json!({"template": "points", "name": "Target"})).unwrap();
     assert!(s.map().layer_by_name("Target").unwrap().dataset.field_index("pop_max").is_none());
@@ -369,6 +368,8 @@ fn hidden_fills_the_paste_replaces_are_said() {
     let hidden: Vec<_> = notes.iter().filter(|n| n.contains("hidden by No Fill")).collect();
     assert_eq!(hidden.len(), 1, "{notes:?}");
     assert!(hidden[0].contains("on Countries copy,"), "{notes:?}");
+    let coded = s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedHiddenFill)).count();
+    assert_eq!(coded, 1);
     // Nothing hidden: nothing said.
     let mark = s.notice_mark();
     s.run("layer.pasteSymbology", &json!({"layer": "Countries copy 2"})).unwrap();
@@ -408,8 +409,8 @@ fn a_layer_the_copied_labels_cant_read_is_refused() {
     s.run("layer.copySymbology", &json!({"layer": "Countries"})).unwrap();
     let lakes = look(&s, "Lakes");
     let err = s.run("layer.pasteSymbology", &json!({"layer": "Lakes"})).unwrap_err();
-    assert!(err.starts_with("Lakes "), "{err}");
-    assert!(err.contains("the labels copied from Countries"), "{err}");
+    // The field the expression reads, which the target lacks.
+    assert_eq!(err, "Lakes has no field 'pop_est', which the symbology copied from Countries draws by");
     assert_eq!(look(&s, "Lakes"), lakes);
 }
 
@@ -443,4 +444,19 @@ fn the_copied_label_fields_are_pasted_as_they_are() {
     let l = s.map().layer_by_name("Cities copy").unwrap();
     assert!(l.labels.enabled);
     assert_eq!(l.labels.default.field, "");
+}
+
+#[test]
+fn a_text_field_a_copied_expression_reads_as_a_number_is_refused() {
+    let mut s = super::world();
+    s.run("layer.copy", &json!({"layer": "Cities"})).unwrap();
+    s.run("layer.paste", &Value::Null).unwrap();
+    s.run("edit.deleteField", &json!({"layer": "Cities copy", "field": "pop_max"})).unwrap();
+    s.run("edit.addField", &json!({"layer": "Cities copy", "name": "pop_max", "type": "text"})).unwrap();
+    s.run("layer.symbology", &json!({"layer": "Cities", "type": "single"})).unwrap();
+    s.run("layer.symbolBy", &json!({"layer": "Cities", "size": "pop_max"})).unwrap();
+    s.run("layer.copySymbology", &json!({"layer": "Cities"})).unwrap();
+    let err = s.run("layer.pasteSymbology", &json!({"layer": "Cities copy"})).unwrap_err();
+    assert!(err.starts_with("Cities copy's field 'pop_max' is Text; the symbology copied from Cities reads it as "), "{err}");
+    assert!(s.map().layer_by_name("Cities copy").unwrap().symbol_by.is_empty());
 }

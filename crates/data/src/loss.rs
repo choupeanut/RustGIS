@@ -305,6 +305,12 @@ loss_codes! {
         "A layer's saved label moves were dropped because the label class they belong to isn't in the labels put on the layer (a saved style applied, or symbology pasted): the labels are drawn where the placement puts them.",
         "Move the labels again, or put on labels that have a class of the same name as the one the moves belong to.",
     ),
+    DroppedHiddenFill => (
+        "dropped.hidden-fill",
+        Dropped,
+        "Fills that No Fill hid on a layer, which Restore Fill would have put back, were dropped because a pasted symbology took their place.",
+        "Undo the paste, then Restore Fill on the layer before pasting the symbology again.",
+    ),
     DroppedPicture => (
         "dropped.picture",
         Dropped,
