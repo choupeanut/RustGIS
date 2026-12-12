@@ -9,8 +9,8 @@
 //! The clipboard holds the symbology only (never rows or pixels) and is the session's, as the
 //! layer clipboard is: it isn't saved with the project.
 
-use rustgis_data::GeometryType;
 use rustgis_data::raster::ColorHint;
+use rustgis_data::{FieldType, GeometryType};
 use rustgis_map::effects::{Blend, DropShadow, OuterGlow};
 use rustgis_map::fills::FillLayer;
 use rustgis_map::symbol_by::{SizeBy, SymbolBy};
@@ -41,11 +41,11 @@ enum Look {
 #[derive(Clone, Debug)]
 struct FeatureLook {
     geometry: GeometryType,
-    /// The renderer's field held numbers on the layer copied from (Graduated Colors and
-    /// Proportional Symbols class by them).
-    numeric: bool,
-    /// The fields and expressions the shown labels read that held on the layer copied from.
-    label_fields: Vec<String>,
+    /// Every field it names that the layer copied from has, with its type there: the renderer's,
+    /// the size's, the chart's, the marker angle's, and with labels on each label class's text and
+    /// guide field, hidden classes too. A layer it is pasted on has each, of the same kind.
+    fields: Vec<(String, FieldType)>,
+    /// The where clauses and expressions of the label classes that read on the layer copied from.
     label_expressions: Vec<String>,
     renderer: Renderer,
     labels: Labeling,
@@ -76,13 +76,12 @@ struct RasterLook {
 
 impl Look {
     fn of(l: &Layer) -> Look {
-        let (label_fields, label_expressions) = label_reads(l);
+        let (fields, label_expressions) = (named_fields(l), label_reads(l));
         match &l.raster {
             Some(r) => Look::Raster(Box::new(RasterLook { style: r.style.clone(), transparency: l.transparency, blend: l.blend })),
             None => Look::Features(Box::new(FeatureLook {
                 geometry: l.geometry_type(),
-                numeric: numeric_field(l, l.renderer.field()),
-                label_fields,
+                fields,
                 label_expressions,
                 renderer: l.renderer.clone(),
                 labels: l.labels.clone(),
@@ -106,28 +105,49 @@ impl Look {
     }
 }
 
-/// Whether `field` is a numeric field of `l`.
-fn numeric_field(l: &Layer, field: Option<&str>) -> bool {
-    field.and_then(|f| l.dataset.field_index(f)).and_then(|i| l.dataset.fields.get(i)).is_some_and(|f| f.ty.is_numeric())
+/// The fields `l`'s symbology names that `l` has, with their types ([`FeatureLook::fields`]).
+fn named_fields(l: &Layer) -> Vec<(String, FieldType)> {
+    let mut names: Vec<&str> = l.renderer.field().into_iter().collect();
+    names.extend(l.size_by.iter().map(|z| z.field.as_str()));
+    names.extend(l.diagram.iter().flat_map(|d| d.categories.iter().map(|c| c.field.as_str())));
+    names.extend(l.marker_rotation.iter().map(|r| r.field.as_str()));
+    if l.labels.enabled {
+        for c in std::iter::once(&l.labels.default).chain(&l.labels.classes) {
+            if c.by.text.is_none() {
+                names.push(&c.field);
+            }
+            names.extend(c.guide.iter().filter_map(|g| g.field.as_deref()));
+        }
+    }
+    let mut fields: Vec<(String, FieldType)> = Vec::new();
+    for name in names {
+        let ty = l.dataset.field_index(name).and_then(|i| l.dataset.fields.get(i)).map(|f| f.ty);
+        if let Some(ty) = ty.filter(|_| !fields.iter().any(|(n, _)| n == name)) {
+            fields.push((name.to_string(), ty));
+        }
+    }
+    fields
 }
 
-/// The fields and expressions `l`'s shown labels read, those that hold on its own data: a layer they
-/// don't hold on would label from another field, or a class would label nothing.
-fn label_reads(l: &Layer) -> (Vec<String>, Vec<String>) {
-    let (mut fields, mut expressions) = (Vec::new(), Vec::new());
+/// Whether a field of type `b` draws as one of type `a` does: numbers as numbers, dates as dates.
+fn same_kind(a: FieldType, b: FieldType) -> bool {
+    a == b || (a.is_numeric() && b.is_numeric()) || (a.is_temporal() && b.is_temporal())
+}
+
+/// The where clauses and expressions of `l`'s label classes (hidden ones too, which can be shown
+/// again) that read on its own data; none with labels off.
+fn label_reads(l: &Layer) -> Vec<String> {
     if !l.labels.enabled {
-        return (fields, expressions);
+        return Vec::new();
     }
     let reads = |e: &str| rustgis_data::query::parse_fields(e, &l.dataset).is_ok();
-    for c in std::iter::once(&l.labels.default).chain(&l.labels.classes).filter(|c| c.visible) {
-        if c.by.text.is_none() && !c.field.is_empty() && l.dataset.field_index(&c.field).is_some() {
-            fields.push(c.field.clone());
-        }
+    let mut expressions = Vec::new();
+    for c in std::iter::once(&l.labels.default).chain(&l.labels.classes) {
         let by = &c.by;
         let texts = c.where_.iter().chain([&by.text, &by.size, &by.color, &by.angle].into_iter().flatten());
         expressions.extend(texts.filter(|t| !t.trim().is_empty() && reads(t)).cloned());
     }
-    (fields, expressions)
+    expressions
 }
 
 pub fn commands() -> Vec<C> {
@@ -188,12 +208,20 @@ fn refusal(l: &Layer, clip: &SymbologyClip) -> Option<String> {
             if let Some(f) = fields.into_iter().find(|f| !f.is_empty() && l.dataset.field_index(f).is_none()) {
                 return Some(format!("{name} has no field '{f}', which the symbology copied from {source} draws by"));
             }
-            let classes_by_number = matches!(look.renderer, Renderer::Graduated { .. } | Renderer::Proportional { .. });
-            if let Some(f) = look.renderer.field().filter(|f| classes_by_number && look.numeric && !numeric_field(l, Some(f))) {
-                return Some(format!("{name}'s field '{f}' isn't numeric; the symbology copied from {source} classes by its numbers"));
-            }
-            if let Some(f) = look.label_fields.iter().find(|f| l.dataset.field_index(f).is_none()) {
-                return Some(format!("{name} has no field '{f}', which the labels copied from {source} show"));
+            // Each field it names, of the kind it was: a text field where numbers were classed or
+            // sized draws them all alike.
+            for (f, ty) in &look.fields {
+                match l.dataset.field_index(f).and_then(|i| l.dataset.fields.get(i)) {
+                    None => return Some(format!("{name} has no field '{f}', which the symbology copied from {source} draws by")),
+                    Some(have) if !same_kind(*ty, have.ty) => {
+                        return Some(format!(
+                            "{name}'s field '{f}' is {}; the symbology copied from {source} reads it as {}",
+                            have.ty.label(),
+                            ty.label()
+                        ));
+                    }
+                    Some(_) => {}
+                }
             }
             if let Some((e, why)) =
                 look.label_expressions.iter().find_map(|e| rustgis_data::query::parse_fields(e, &l.dataset).err().map(|why| (e, why)))
@@ -360,5 +388,6 @@ fn put_features(l: &mut Layer, look: &FeatureLook) -> super::items::LabelsPut {
     l.symbol_by.clone_from(&look.symbol_by);
     l.size_by.clone_from(&look.size_by);
     l.reference_scale = look.reference_scale;
-    super::items::put_labels(l, look.labels.clone())
+    // The copied labels as they are: no field of this layer's in place of theirs.
+    super::items::put_labels(l, look.labels.clone(), true)
 }

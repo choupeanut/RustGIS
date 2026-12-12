@@ -396,7 +396,7 @@ fn a_text_field_for_a_graduated_renderer_is_refused() {
     s.run("layer.copySymbology", &json!({"layer": "Countries"})).unwrap();
     let before = look(&s, "Countries copy");
     let err = s.run("layer.pasteSymbology", &json!({"layer": "Countries copy"})).unwrap_err();
-    assert_eq!(err, "Countries copy's field 'pop_est' isn't numeric; the symbology copied from Countries classes by its numbers");
+    assert!(err.starts_with("Countries copy's field 'pop_est' is Text; the symbology copied from Countries reads it as "), "{err}");
     assert_eq!(look(&s, "Countries copy"), before);
 }
 
@@ -411,4 +411,36 @@ fn a_layer_the_copied_labels_cant_read_is_refused() {
     assert!(err.starts_with("Lakes "), "{err}");
     assert!(err.contains("the labels copied from Countries"), "{err}");
     assert_eq!(look(&s, "Lakes"), lakes);
+}
+
+#[test]
+fn a_text_field_for_a_copied_size_is_refused() {
+    let mut s = super::world();
+    s.run("layer.copy", &json!({"layer": "Cities"})).unwrap();
+    s.run("layer.paste", &Value::Null).unwrap();
+    s.run("edit.deleteField", &json!({"layer": "Cities copy", "field": "pop_max"})).unwrap();
+    s.run("layer.symbology", &json!({"layer": "Cities", "type": "unique", "field": "name"})).unwrap();
+    s.run("layer.sizeBy", &json!({"layer": "Cities", "field": "pop_max"})).unwrap();
+    s.run("edit.addField", &json!({"layer": "Cities copy", "name": "pop_max", "type": "text"})).unwrap();
+    s.run("layer.copySymbology", &json!({"layer": "Cities"})).unwrap();
+    let before = format!("{:?}", s.map().layer_by_name("Cities copy").unwrap().size_by);
+    let err = s.run("layer.pasteSymbology", &json!({"layer": "Cities copy"})).unwrap_err();
+    assert!(err.starts_with("Cities copy's field 'pop_max' is Text; the symbology copied from Cities reads it as "), "{err}");
+    assert_eq!(format!("{:?}", s.map().layer_by_name("Cities copy").unwrap().size_by), before);
+}
+
+#[test]
+fn the_copied_label_fields_are_pasted_as_they_are() {
+    let mut s = super::world();
+    s.run("layer.copy", &json!({"layer": "Cities"})).unwrap();
+    s.run("layer.paste", &Value::Null).unwrap();
+    // Labels on with no field label nothing: pasted, they stay so, not on the target's own field.
+    let id = s.map().layer_by_name("Cities").unwrap().id;
+    s.run("labels.enable", &json!({"layer": id, "on": true})).unwrap();
+    s.map_mut().layer_mut(id).unwrap().labels.default.field.clear();
+    s.run("layer.copySymbology", &json!({"layer": id})).unwrap();
+    s.run("layer.pasteSymbology", &json!({"layer": "Cities copy"})).unwrap();
+    let l = s.map().layer_by_name("Cities copy").unwrap();
+    assert!(l.labels.enabled);
+    assert_eq!(l.labels.default.field, "");
 }

@@ -144,7 +144,7 @@ pub fn commands() -> Vec<C> {
             let no_fill_dropped = super::layer::end_no_fill_for_new_renderer(l);
             // Saved moves name features by id: the style's belong to the layer it was made from,
             // so this layer keeps its own, in the class of the same name (Default in Default).
-            let put = put_labels(l, st.labels);
+            let put = put_labels(l, st.labels, false);
             l.transparency = st.transparency;
             let area_notice = super::design::display_area_message(l);
             if let Some(notice) = no_fill_dropped { s.notify(notice, false); }
@@ -832,14 +832,18 @@ pub(super) struct LabelsPut {
 }
 
 /// Gives `l` the labels `labels` (a style's, or a copied layer's), keeping its own saved moves, which name
-/// its own features, in the class of the same name (Default in Default). The label field stays if
-/// the new one isn't in the layer.
-pub(super) fn put_labels(l: &mut Layer, mut labels: rustgis_map::symbology::Labeling) -> LabelsPut {
+/// its own features, in the class of the same name (Default in Default). Unless `as_given` (a
+/// pasted symbology, whose fields were checked against the layer), the label field stays if the
+/// new one isn't in the layer, and classes on a missing field move to another.
+pub(super) fn put_labels(l: &mut Layer, mut labels: rustgis_map::symbology::Labeling, as_given: bool) -> LabelsPut {
     let field = l.labels.default.field.clone();
     let (foreign, lost) = carry_moves(&l.labels, &mut labels);
     // Compared with the layer as it stands, its moves still in it.
     let relock = !super::labels::lock_holds(l, &labels);
     l.labels = labels;
+    if as_given {
+        return LabelsPut { foreign, lost, relock };
+    }
     if l.dataset.field_index(&l.labels.default.field).is_none() {
         l.labels.default.field = field;
     }
