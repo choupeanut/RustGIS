@@ -8934,7 +8934,9 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                         .max_decimals(3);
                     let slider = match which {
                         relief_row::AZIMUTH | relief_row::ALTITUDE | relief_row::SOFTNESS | relief_row::ADAPT => slider.suffix("°"),
-                        relief_row::Z_FACTOR => slider.logarithmic(true),
+                        // Its smallest values need more decimals than the box shows elsewhere: a slider rounds
+                        // what is typed or set to them.
+                        relief_row::Z_FACTOR => slider.logarithmic(true).max_decimals(6),
                         relief_row::FLATS_SIZE => slider.integer(),
                         relief_row::GENERALIZE => slider.logarithmic(true).smallest_positive(1.0).suffix(" m"),
                         _ => slider,
@@ -14020,7 +14022,7 @@ pub(crate) mod tests {
             }));
             h.run_steps(3);
         };
-        for (typed, sent) in [(0.001, 0.001), (1000.0, 1000.0), (5000.0, 1000.0), (0.0001, 0.001), (2.5, 2.5)] {
+        for (typed, sent) in [(0.001, 0.001), (1000.0, 1000.0), (5000.0, 1000.0), (0.0001, 0.001), (2.5, 2.5), (0.0014, 0.0014)] {
             set(&mut h, typed);
             assert_eq!(z(&h), sent, "{typed} set");
         }
