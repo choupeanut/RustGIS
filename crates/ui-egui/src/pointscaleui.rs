@@ -23,16 +23,12 @@ enum Saved {
 }
 
 fn parse(saved: &str) -> Saved {
-    let saved = saved.trim();
-    match saved.strip_prefix(VERSION) {
+    match saved.trim().strip_prefix(VERSION) {
+        // As the whole-read cap treats it: what isn't this version's form is another version's.
+        None => Saved::Newer,
         Some("auto") => Saved::Read(None),
         Some(text) => match text.parse::<f64>() {
             Ok(n) if rustgis_engine::Session::point_scale_is_valid(n) => Saved::Read(Some(n)),
-            _ => Saved::Damaged,
-        },
-        // `v2:…`: written by a version that knows more than this one.
-        None => match saved.strip_prefix('v').and_then(|rest| rest.split_once(':')) {
-            Some((version, _)) if !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit()) => Saved::Newer,
             _ => Saved::Damaged,
         },
     }
@@ -96,13 +92,31 @@ mod tests {
         assert_eq!(parse("v1:auto"), Saved::Read(None));
         assert_eq!(parse(" v1:2500 "), Saved::Read(Some(2500.0)));
         assert_eq!(parse("v1:1"), Saved::Read(Some(1.0)));
-        for damaged in ["", "lots", "1000", "v1:", "v1:0", "v1:-5", "v1:nan", "v1:inf", "v1:1e400", "v1:2e9", "v1:0.5", "v:1", "vx:1"] {
+        for damaged in ["v1:", "v1:0", "v1:-5", "v1:nan", "v1:inf", "v1:1e400", "v1:2e9", "v1:0.5", "v1:lots"] {
             assert_eq!(parse(damaged), Saved::Damaged, "{damaged:?}");
         }
-        for newer in ["v2:500", "v10:auto"] {
+        for newer in ["v2:500", "v10:auto", "", "lots", "1000"] {
             assert_eq!(parse(newer), Saved::Newer, "{newer}");
         }
         assert_eq!(parse(&value(Some(1000.0))), Saved::Read(Some(1000.0)));
         assert_eq!(parse(&value(None)), Saved::Read(None));
+    }
+
+    /// Another copy of RustGIS saved the setting meanwhile: the window reads it back.
+    #[test]
+    fn an_overtaken_setting_is_read_again() {
+        use std::sync::{Arc, Mutex};
+        let stored = Arc::new(Mutex::new(Some("v1:500".to_string())));
+        let read = stored.clone();
+        let services = crate::Services {
+            load_pref: Some(Box::new(move |k| (k == PREF).then(|| read.lock().unwrap().clone()).flatten())),
+            ..crate::Services::default()
+        };
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default())).with_services(services);
+        assert_eq!(app.session.point_scale(), Some(500.0));
+        *stored.lock().unwrap() = Some("v1:2500".to_string());
+        app.reload_prefs(&[PREF.to_string()]);
+        assert_eq!(app.session.point_scale(), Some(2500.0));
+        assert!(rustgis_engine::prefs::DROPPED_WHEN_OVERTAKEN.contains(&PREF));
     }
 }

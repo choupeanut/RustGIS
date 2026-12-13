@@ -68,7 +68,7 @@ fn a_scale_that_is_not_one_is_refused_and_changes_nothing() {
 
 #[test]
 fn a_saved_value_edited_by_hand_is_automatic_and_said() {
-    for damaged in ["lots", "1000", "v1:0", "v1:-3", "v1:nan", "v1:inf", "v1:1e400", "v1:3e9", ""] {
+    for damaged in ["v1:0", "v1:-3", "v1:nan", "v1:inf", "v1:1e400", "v1:3e9", "v1:lots", "v1:"] {
         let prefs: Prefs = Arc::new(Mutex::new(HashMap::from([(KEY.to_string(), damaged.to_string())])));
         let mut app = start(&prefs);
         assert_eq!(app.session.point_scale(), None, "{damaged:?}");
@@ -81,6 +81,15 @@ fn a_saved_value_edited_by_hand_is_automatic_and_said() {
 
 #[test]
 fn a_newer_versions_value_is_kept_as_it_is() {
+    // Any form but this version's is another version's, as for the whole-read cap.
+    for kept in ["v2:1000;snap", "lots", "1000"] {
+        let prefs: Prefs = Arc::new(Mutex::new(HashMap::from([(KEY.to_string(), kept.to_string())])));
+        let mut app = start(&prefs);
+        assert_eq!(app.session.point_scale(), None, "{kept}");
+        assert!(told(&app, "isn't supported by this version"), "{kept}");
+        app.run("ui.pointScale", json!({"scale": 500})).unwrap();
+        assert_eq!(prefs.lock().unwrap()[KEY], kept, "{kept}");
+    }
     let prefs: Prefs = Arc::new(Mutex::new(HashMap::from([(KEY.to_string(), "v2:1000;snap".to_string())])));
     let mut app = start(&prefs);
     assert_eq!(app.session.point_scale(), None);

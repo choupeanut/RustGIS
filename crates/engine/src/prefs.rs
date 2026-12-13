@@ -163,6 +163,7 @@ pub const DROPPED_WHEN_OVERTAKEN: &[&str] = &[
     "ask_file_layers",
     "download_datum_grids",
     "sharp_tiles",
+    "point_zoom_scale",
     READ_BUDGET_KEY,
 ];
 

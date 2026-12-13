@@ -478,12 +478,12 @@ fn param_entries<'a>(desc: &'a str, mut visit: impl FnMut(&'a str, bool)) -> Opt
     Some(())
 }
 
-/// What a zoom to a place the map's projection doesn't reach says, once in a command.
 /// A scale denominator as a notice writes it: whole when it is, else to two decimals.
 fn scale_text(scale: f64) -> String {
     if scale.fract() == 0.0 { format!("{scale:.0}") } else { format!("{scale:.2}") }
 }
 
+/// What a zoom to a place the map's projection doesn't reach says, once in a command.
 const BEYOND_PROJECTION: &str = "The place lies beyond what the map's projection shows, so the view wasn't moved to it.";
 
 /// What a command (#194) or a tool (#2307) says of the parameters it was given but doesn't read,
@@ -5340,6 +5340,11 @@ impl Session {
         let Some(scale) = self.point_scale.filter(|_| !self.map().projection.is_globe()) else {
             return self.zoom_to(neighbourhood);
         };
+        // As `zoom_to` does, an empty view isn't moved, quietly.
+        let (w, h) = self.view_size;
+        if w <= 1.0 || h <= 1.0 {
+            return false;
+        }
         // Web Mercator maps any latitude, clamped to its 85°: a point past them isn't one it shows
         // (as `Map::fit_lonlat` says), so the neighbourhood's fit refuses it and says so.
         let shows =
@@ -5365,6 +5370,18 @@ impl Session {
     /// around their longitude/latitude extent. `None` when they have nothing to zoom to; else
     /// whether it did.
     pub fn zoom_to_layers(&mut self, ids: &[u32], of: rustgis_map::ExtentOf) -> Option<bool> {
+        self.zoom_layers(ids, of, false)
+    }
+
+    /// [`Session::zoom_to_layers`] for Zoom To Selection and Zoom To Layer, which take one point
+    /// to the point scale ([`Session::set_point_scale`]) when there is one. Full Extent and the
+    /// framing of what was just added keep the point's neighbourhood: they show the data, and
+    /// don't ask to be close to it.
+    pub fn zoom_to_layers_at_point_scale(&mut self, ids: &[u32], of: rustgis_map::ExtentOf) -> Option<bool> {
+        self.zoom_layers(ids, of, true)
+    }
+
+    fn zoom_layers(&mut self, ids: &[u32], of: rustgis_map::ExtentOf, point_scale: bool) -> Option<bool> {
         let m = self.map();
         let layers: Vec<&rustgis_map::Layer> = ids.iter().filter_map(|id| m.layer(*id)).collect();
         // In map coordinates first, where a layer's are its own: its longitude/latitude extent,
@@ -5390,8 +5407,8 @@ impl Session {
         if lonlat.is_empty() {
             return None;
         }
-        // One point goes to the point scale, when there is one.
-        if lonlat.width() == 0.0 && lonlat.height() == 0.0 {
+        // One point goes to the point scale, when asked to and there is one.
+        if point_scale && lonlat.width() == 0.0 && lonlat.height() == 0.0 {
             return Some(self.zoom_to_point(lonlat.center(), &lonlat));
         }
         Some(self.zoom_to(&lonlat))

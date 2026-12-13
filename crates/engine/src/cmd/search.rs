@@ -333,7 +333,11 @@ pub fn go_to(s: &mut Session, hit: &Hit) -> CmdResult {
             let e = s.map().layer(*id).map(|l| l.shown_extent()).ok_or_else(|| format!("no layer '{name}'"))?;
             s.active_layer = Some(*id);
             if !e.is_empty() {
-                s.zoom_to(&e);
+                if e.width() == 0.0 && e.height() == 0.0 {
+                    s.zoom_to_point(e.center(), &e);
+                } else {
+                    s.zoom_to(&e);
+                }
             }
             // Not measured here: a layer read in place with a query is zoomed to what was measured
             // last, else to whole, and says so (#4301).
@@ -1504,5 +1508,61 @@ mod tests {
         assert!((s.map().scale() - 1000.0).abs() < 0.5, "1:{}", s.map().scale());
         crate::cmd::geocode::go_to_place(&mut s, &place(Some([9.0, 19.0, 11.0, 21.0])));
         assert!(s.map().scale() > 10_000.0, "1:{}", s.map().scale());
+    }
+
+    /// Only Zoom To Selection, Zoom To Layer and a search take one point to the setting: Full
+    /// Extent and the framing of a layer just added keep the neighbourhood, as before.
+    #[test]
+    fn full_extent_and_adding_a_layer_keep_the_neighbourhood_of_a_lone_point() {
+        let frame = |scale: Option<f64>| {
+            let mut s = Session::new(crate::Project::default());
+            s.view_size = (1000.0, 700.0);
+            s.set_point_scale(scale).unwrap();
+            let id = one_point(&mut s, 10.0, 20.0);
+            let added = s.map().camera;
+            s.run("map.zoomFull", &json!({})).unwrap();
+            let full = s.map().camera;
+            (id, added, full)
+        };
+        let (_, added, full) = frame(None);
+        let (_, set_added, set_full) = frame(Some(1000.0));
+        assert_eq!(added, set_added, "adding the layer");
+        assert_eq!(full, set_full, "Full Extent");
+    }
+
+    #[test]
+    fn a_search_hit_that_is_a_one_point_layer_takes_the_point_scale() {
+        let mut s = Session::new(crate::sample::world_project());
+        s.view_size = (1000.0, 700.0);
+        s.set_point_scale(Some(1000.0)).unwrap();
+        one_point(&mut s, 10.0, 20.0);
+        s.run("map.zoomFull", &json!({})).unwrap();
+        let v = search_cmd(&mut s, &json!({"query": "Lone", "go": 0})).unwrap();
+        assert_eq!(v["hits"][0]["kind"], "layer", "{v}");
+        assert!((s.map().scale() - 1000.0).abs() < 0.5, "1:{}", s.map().scale());
+    }
+
+    #[test]
+    fn a_projected_map_goes_to_the_point_scale_too() {
+        for system in ["EPSG:2056", "EPSG:3857"] {
+            let mut s = Session::new(crate::sample::world_project());
+            s.view_size = (1000.0, 700.0);
+            s.run("map.projection", &json!({"type": system})).unwrap();
+            s.set_point_scale(Some(2000.0)).unwrap();
+            let id = one_point(&mut s, 8.0, 47.0);
+            s.run("map.zoomFull", &json!({})).unwrap();
+            s.run("layer.zoomTo", &json!({"layer": id})).unwrap();
+            assert!((s.map().scale() - 2000.0).abs() < 1.0, "{system}: 1:{}", s.map().scale());
+        }
+    }
+
+    #[test]
+    fn a_view_without_size_is_not_moved() {
+        let mut s = Session::new(crate::sample::world_project());
+        s.view_size = (0.0, 0.0);
+        s.set_point_scale(Some(1000.0)).unwrap();
+        let before = s.map().camera;
+        assert!(!s.zoom_to_point(Coord::new(10.0, 20.0), &Extent::new(9.9, 19.9, 10.1, 20.1)));
+        assert_eq!(s.map().camera, before);
     }
 }

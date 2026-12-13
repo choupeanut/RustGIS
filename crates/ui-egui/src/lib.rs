@@ -3781,6 +3781,7 @@ impl RustGisApp {
                     self.datum_grids_changed();
                 }
                 rustgis_engine::READ_BUDGET_KEY => readbudgetui::load(self, readbudgetui::OnMissing::Reset),
+                pointscaleui::PREF => pointscaleui::load(self),
                 "sharp_tiles" => {
                     self.ui.sharp_tiles = load(self, key).is_none_or(|v| v != "off");
                     self.sharp_tiles_changed();
