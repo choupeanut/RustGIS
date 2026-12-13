@@ -8943,7 +8943,13 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                         )),
                         _ => r,
                     };
+                    // A slider let go places its value where the pointer is let go, which may have moved in
+                    // the same frame: kept over the value held from the frame before.
+                    let released = r.drag_stopped().then_some(x);
                     let settled = drag.settled(ui, &r, &mut x);
+                    if let Some(at) = released {
+                        x = at;
+                    }
                     // egui adds an arrow key's step after it clamps to the range: kept in it here,
                     // so a step past an end sends the end, not a value the command refuses.
                     // Leaving the box commits its text, which it clamps to the range: on a saved value past an end
@@ -8961,6 +8967,7 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                                     egui::Event::Text(_)
                                         | egui::Event::Paste(_)
                                         | egui::Event::Cut
+                                        | egui::Event::Ime(egui::ImeEvent::Commit(_))
                                         | egui::Event::Key { key: egui::Key::Backspace | egui::Key::Delete, pressed: true, .. }
                                 )
                             })
@@ -8969,8 +8976,9 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                         ui.data_mut(|d| d.insert_temp(typed_key, true));
                     }
                     let typed = r.lost_focus() && ui.data_mut(|d| d.remove_temp::<bool>(typed_key)).unwrap_or(false);
-                    let left_as_it_was =
-                        r.lost_focus() && !typed && !r.drag_stopped() && x == v.clamp(*range.start(), *range.end());
+                    // Left with nothing typed, the box commits the text it showed: the end of the range for a
+                    // value past it, or the value cut to the decimals shown. Neither is an edit.
+                    let left_as_it_was = r.lost_focus() && !typed && !r.drag_stopped();
                     let edited = x != v && !left_as_it_was;
                     let x = x.clamp(*range.start(), *range.end());
                     if settled && edited && x != v {
@@ -13842,6 +13850,63 @@ pub(crate) mod tests {
         h.run_steps(3);
         assert_eq!(ambient(&h), 0.25, "one Undo takes the click back");
         assert_eq!(h.state().session.can_undo(), undo_before, "a click is one step");
+    }
+
+    /// A slider let go in the frame its pointer last moved takes the place it is let go at, not the
+    /// one the frame before held (#3999).
+    #[test]
+    fn a_relief_slider_let_go_as_it_moves_takes_where_it_is_let_go() {
+        use egui::accesskit::Role;
+        use egui::{Event, Modifiers, PointerButton};
+        use egui_kittest::kittest::Queryable;
+        let (mut h, id) = relief_sliders_harness(|_, _| {});
+        let ambient = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+            let (_, _, _, ambient, balanced) = relief_of(h, id);
+            rustgis_engine::map::raster::relief_ambient(ambient, balanced)
+        };
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let rail = h.get_by_role_and_label(Role::Slider, "Ambient").rect();
+        let (from, mid, to) =
+            (rail.lerp_inside(egui::vec2(0.25, 0.5)), rail.lerp_inside(egui::vec2(0.5, 0.5)), rail.lerp_inside(egui::vec2(0.75, 0.5)));
+        h.event(Event::PointerMoved(from));
+        h.step();
+        h.event(button(from, true));
+        h.step();
+        h.event(Event::PointerMoved(mid));
+        h.step();
+        h.event(Event::PointerMoved(to));
+        h.event(button(to, false));
+        h.run_steps(3);
+        let set = ambient(&h);
+        assert!((0.65..=0.85).contains(&set), "let go at three quarters: {set}");
+    }
+
+    /// Leaving a box with nothing typed, on a value with more decimals than the box shows, sends
+    /// nothing: the box's text is cut to its decimals, which is not an edit (#3999).
+    #[test]
+    fn leaving_a_relief_box_unedited_keeps_its_decimals() {
+        use egui::accesskit::{Action, ActionRequest, Role};
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let (mut h, id) = relief_sliders_harness(|app, id| {
+            if let Some(RasterRenderer::ShadedRelief { z_factor, .. }) =
+                app.session.map_mut().layer_mut(id).and_then(|l| l.raster.as_mut()).map(|r| &mut r.style.renderer)
+            {
+                *z_factor = 0.0012345;
+            }
+        });
+        let undo = h.state().session.can_undo();
+        for label in ["Z factor", "Altitude"] {
+            let (node, tree) = h.get_by_role_and_label(Role::SpinButton, label).accesskit_node().locate();
+            h.event(egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::Focus,
+                target_tree: tree,
+                target_node: node,
+                data: None,
+            }));
+            h.run_steps(3);
+        }
+        assert_eq!(relief_of(&h, id).0, 0.0012345, "left as it was");
+        assert_eq!(h.state().session.can_undo(), undo, "no step made");
     }
 
     /// Leaving a number box with no edit, on a value saved past an end of its range, sends nothing:
