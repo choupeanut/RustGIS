@@ -8621,6 +8621,26 @@ fn rgb_stretch_bounds(app: &mut RustGisApp, ui: &mut Ui, layer: impl std::hash::
     }
 }
 
+/// Which Shaded Relief setting a row of the Symbology pane is (#3999): the key its hover text, slider and
+/// command key are told apart by.
+mod relief_row {
+    pub const AZIMUTH: u8 = 0;
+    pub const ALTITUDE: u8 = 1;
+    pub const Z_FACTOR: u8 = 2;
+    pub const SHADOW: u8 = 3;
+    pub const SKY: u8 = 4;
+    pub const FILL: u8 = 5;
+    pub const AMBIENT: u8 = 6;
+    pub const SOFTNESS: u8 = 7;
+    pub const AERIAL: u8 = 8;
+    pub const TERRAIN: u8 = 9;
+    pub const FLATS: u8 = 10;
+    pub const FLATS_SIZE: u8 = 11;
+    pub const GENERALIZE: u8 = 12;
+    pub const TEXTURE: u8 = 13;
+    pub const ADAPT: u8 = 14;
+}
+
 fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
     ui.label(egui::RichText::new(&l.name).font(semibold(14.0)));
     let Some(rl) = l.raster.clone() else { return };
@@ -8811,25 +8831,25 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
             band_combo(app, ui, "Band", *band, &|i| ("raster.symbology".into(), relief(i, az, alt, zf, sh)));
             egui::Grid::new("relief").num_columns(2).spacing(vec2(10.0, 4.0)).show(ui, |ui| {
                 let mut rows = vec![
-                    ("Azimuth", az, 0.0..=360.0, 1.0, 0),
-                    ("Altitude", alt, 0.0..=90.0, 0.5, 1),
-                    ("Z factor", zf, 0.001..=1000.0, 0.01, 2),
-                    ("Cast shadows", sh, 0.0..=1.0, 0.01, 3),
-                    ("Shadow softness", ss, SOFT_EDGE_MIN..=SOFT_EDGE_MAX, 0.1, 7),
-                    ("Sky visibility", sk, 0.0..=1.0, 0.01, 4),
-                    ("Fill light", fl, 0.0..=1.0, 0.01, 5),
-                    ("Ambient", am, 0.0..=1.0, 0.01, 6),
-                    ("Aerial perspective", ae, 0.0..=1.0, 0.01, 8),
-                    ("Terrain type", tt, -1.0..=1.0, 0.01, 9),
-                    ("Flat-area detail", flats.map_or(0.0, |f| f.amount), 0.0..=1.0, 0.01, 10),
+                    ("Azimuth", az, 0.0..=360.0, 1.0, relief_row::AZIMUTH),
+                    ("Altitude", alt, 0.0..=90.0, 0.5, relief_row::ALTITUDE),
+                    ("Z factor", zf, 0.001..=1000.0, 0.01, relief_row::Z_FACTOR),
+                    ("Cast shadows", sh, 0.0..=1.0, 0.01, relief_row::SHADOW),
+                    ("Shadow softness", ss, SOFT_EDGE_MIN..=SOFT_EDGE_MAX, 0.1, relief_row::SOFTNESS),
+                    ("Sky visibility", sk, 0.0..=1.0, 0.01, relief_row::SKY),
+                    ("Fill light", fl, 0.0..=1.0, 0.01, relief_row::FILL),
+                    ("Ambient", am, 0.0..=1.0, 0.01, relief_row::AMBIENT),
+                    ("Aerial perspective", ae, 0.0..=1.0, 0.01, relief_row::AERIAL),
+                    ("Terrain type", tt, -1.0..=1.0, 0.01, relief_row::TERRAIN),
+                    ("Flat-area detail", flats.map_or(0.0, |f| f.amount), 0.0..=1.0, 0.01, relief_row::FLATS),
                 ];
                 // Its neighbourhood, once it is on, right below it.
                 if let Some(f) = flats {
-                    rows.push(("Flat-area size", f64::from(f.size), 1.0..=f64::from(Flats::MAX_SIZE), 1.0, 11));
+                    rows.push(("Flat-area size", f64::from(f.size), 1.0..=f64::from(Flats::MAX_SIZE), 1.0, relief_row::FLATS_SIZE));
                 }
-                rows.push(("Generalise", *generalize, 0.0..=GENERALIZE_MAX, 1.0, 12));
-                rows.push(("Texture", *texture, 0.0..=1.0, 0.01, 13));
-                rows.push(("Adapt light to landforms", *adapt, 0.0..=rustgis_engine::map::adapt::ADAPT_MAX, 0.5, 14));
+                rows.push(("Generalise", *generalize, 0.0..=GENERALIZE_MAX, 1.0, relief_row::GENERALIZE));
+                rows.push(("Texture", *texture, 0.0..=1.0, 0.01, relief_row::TEXTURE));
+                rows.push(("Adapt light to landforms", *adapt, 0.0..=rustgis_engine::map::adapt::ADAPT_MAX, 0.5, relief_row::ADAPT));
                 for (label, v, range, speed, which) in rows {
                     let input_label = ui.label(tl!(label));
                     // The slider leaves room for its value box in what the label leaves, so the pane isn't
@@ -8847,42 +8867,42 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                         .drag_value_speed(speed)
                         .max_decimals(3);
                     let slider = match which {
-                        0 | 1 | 7 | 14 => slider.suffix("°"),
-                        2 => slider.logarithmic(true),
-                        11 => slider.integer(),
-                        12 => slider.logarithmic(true).smallest_positive(1.0).suffix(" m"),
+                        relief_row::AZIMUTH | relief_row::ALTITUDE | relief_row::SOFTNESS | relief_row::ADAPT => slider.suffix("°"),
+                        relief_row::Z_FACTOR => slider.logarithmic(true),
+                        relief_row::FLATS_SIZE => slider.integer(),
+                        relief_row::GENERALIZE => slider.logarithmic(true).smallest_positive(1.0).suffix(" m"),
                         _ => slider,
                     };
                     let r = ui.add(slider).labelled_by(input_label.id);
                     let r = match which {
-                        3 => r.on_hover_text(tl!("How dark the shadows the terrain casts are, from 0 (none) to 1, for the sun set above")),
-                        4 => r.on_hover_text(tl!(
+                        relief_row::SHADOW => r.on_hover_text(tl!("How dark the shadows the terrain casts are, from 0 (none) to 1, for the sun set above")),
+                        relief_row::SKY => r.on_hover_text(tl!(
                             "How much the sky each cell sees, over the terrain around it, scales its ambient light, from 0 (not at all) to 1"
                         )),
-                        5 => r.on_hover_text(tl!(
+                        relief_row::FILL => r.on_hover_text(tl!(
                             "A light from the side opposite the sun that lightens the slopes turned toward it, from 0 (none) to 1"
                         )),
-                        6 => r.on_hover_text(tl!("The share of the colour a slope turned fully from the sun keeps, from 0 to 1")),
-                        7 => r.on_hover_text(tl!(
+                        relief_row::AMBIENT => r.on_hover_text(tl!("The share of the colour a slope turned fully from the sun keeps, from 0 to 1")),
+                        relief_row::SOFTNESS => r.on_hover_text(tl!(
                             "How soft the edges of the cast shadows are: half the sun's apparent size, from 0.5° (crisp) to 15°"
                         )),
-                        8 => r.on_hover_text(tl!(
+                        relief_row::AERIAL => r.on_hover_text(tl!(
                             "Low ground, by its height on the stretch, lit with less contrast and hazed, so the high ground stands out, from 0 (none) to 1"
                         )),
-                        9 => r.on_hover_text(tl!(
+                        relief_row::TERRAIN => r.on_hover_text(tl!(
                             "How the sun lights slopes gentler or steeper than 30°: above 0 brings out low hills, below 0 stresses steep ground, from -1 to 1"
                         )),
-                        10 => r.on_hover_text(tl!(
+                        relief_row::FLATS => r.on_hover_text(tl!(
                             "Levees, terraces and shallow channels on ground flatter than 4°, lit by their height above the ground around them, from 0 (none) to 1"
                         )),
-                        11 => r.on_hover_text(tl!("How many cells around each cell its height is compared with, from 1 to 32")),
-                        12 => r.on_hover_text(tl!(
+                        relief_row::FLATS_SIZE => r.on_hover_text(tl!("How many cells around each cell its height is compared with, from 1 to 32")),
+                        relief_row::GENERALIZE => r.on_hover_text(tl!(
                             "Lights the relief from its heights smoothed over this many metres, so gullies fade and valleys and ranges stay; the colours keep each cell's height. 0 (none) to 10 000"
                         )),
-                        13 => r.on_hover_text(tl!(
+                        relief_row::TEXTURE => r.on_hover_text(tl!(
                             "Darkens valleys and keeps ridges in the sun by the terrain's texture (its drainage and ridges, at every scale, with no light direction), from 0 (none) to 1"
                         )),
-                        14 => r.on_hover_text(tl!(
+                        relief_row::ADAPT => r.on_hover_text(tl!(
                             "Turns the light, at most this many degrees, toward the faces of the major landforms, so a ridge along the light is lit across rather than lost; 0 (one light) to 45"
                         )),
                         _ => r,
@@ -8890,24 +8910,29 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                     let settled = drag.settled(ui, &r, &mut x);
                     // egui adds an arrow key's step after it clamps to the range: kept in it here,
                     // so a step past an end sends the end, not a value the command refuses.
+                    // Leaving the box commits its text, which it clamps to the range: on a saved value past an end
+                    // that lands on the end without an edit, and isn't sent. (Typing that very end, and Enter, is
+                    // the same to the box; dragging the slider or any other value sets it.)
+                    let left_as_it_was = r.lost_focus() && !r.drag_stopped() && x == v.clamp(*range.start(), *range.end());
+                    let edited = x != v && !left_as_it_was;
                     let x = x.clamp(*range.start(), *range.end());
-                    if settled && x != v {
+                    if settled && edited && x != v {
                         relief_edit(app, l.id, |p| match which {
-                            0 => p["azimuth"] = json!(x),
-                            1 => p["altitude"] = json!(x),
-                            2 => p["zFactor"] = json!(x),
-                            3 => p["shadow"] = json!(x),
-                            4 => p["sky"] = json!(x),
-                            5 => p["fill"] = json!(x),
-                            6 => p["ambient"] = json!(x),
-                            7 => p["shadowSoftness"] = json!(x),
-                            8 => p["aerial"] = json!(x),
-                            9 => p["terrain"] = json!(x),
-                            10 => p["flats"] = if x > 0.0 { json!({"amount": x}) } else { json!(false) },
-                            11 => p["flats"] = json!({"size": x.round()}),
-                            12 => p["generalize"] = json!(x),
-                            13 => p["texture"] = json!(x),
-                            14 => p["adapt"] = json!(x),
+                            relief_row::AZIMUTH => p["azimuth"] = json!(x),
+                            relief_row::ALTITUDE => p["altitude"] = json!(x),
+                            relief_row::Z_FACTOR => p["zFactor"] = json!(x),
+                            relief_row::SHADOW => p["shadow"] = json!(x),
+                            relief_row::SKY => p["sky"] = json!(x),
+                            relief_row::FILL => p["fill"] = json!(x),
+                            relief_row::AMBIENT => p["ambient"] = json!(x),
+                            relief_row::SOFTNESS => p["shadowSoftness"] = json!(x),
+                            relief_row::AERIAL => p["aerial"] = json!(x),
+                            relief_row::TERRAIN => p["terrain"] = json!(x),
+                            relief_row::FLATS => p["flats"] = if x > 0.0 { json!({"amount": x}) } else { json!(false) },
+                            relief_row::FLATS_SIZE => p["flats"] = json!({"size": x.round()}),
+                            relief_row::GENERALIZE => p["generalize"] = json!(x),
+                            relief_row::TEXTURE => p["texture"] = json!(x),
+                            relief_row::ADAPT => p["adapt"] = json!(x),
                             _ => {}
                         });
                     }
@@ -13419,7 +13444,7 @@ pub(crate) mod tests {
         type_azimuth(&mut h, 190.0);
         // The row's label, the leftmost of what is named so: its slider and box carry the name too.
         let at = h.get_all_by_label("Altitude").map(|n| n.rect()).min_by(|a, b| a.min.x.total_cmp(&b.min.x)).map(|r| r.center());
-        let at = at.unwrap_or_default();
+        let at = at.expect("the Altitude row's label");
         press_and_release(&mut h, at);
         assert_eq!(azimuth(&h), 190.0, "a click elsewhere commits the value typed");
         let mut az = 200.0;
@@ -13678,8 +13703,38 @@ pub(crate) mod tests {
         assert_eq!(h.state().session.can_undo(), undo_before, "a click is one step");
     }
 
+    /// Leaving a number box with no edit, on a value saved past an end of its range, sends nothing:
+    /// the focus going away is not a change (#3999).
+    #[test]
+    fn leaving_a_relief_box_unedited_doesnt_rewrite_a_value_past_its_range() {
+        use egui::accesskit::{Action, ActionRequest, Role};
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let (mut h, id) = relief_sliders_harness(|app, id| {
+            if let Some(RasterRenderer::ShadedRelief { z_factor, .. }) =
+                app.session.map_mut().layer_mut(id).and_then(|l| l.raster.as_mut()).map(|r| &mut r.style.renderer)
+            {
+                *z_factor = 2000.0;
+            }
+        });
+        let undo = h.state().session.can_undo();
+        let focus = |h: &mut egui_kittest::Harness<'_, RustGisApp>, label: &str| {
+            let (node, tree) = h.get_by_role_and_label(Role::SpinButton, label).accesskit_node().locate();
+            h.event(egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::Focus,
+                target_tree: tree,
+                target_node: node,
+                data: None,
+            }));
+            h.run_steps(3);
+        };
+        focus(&mut h, "Z factor");
+        focus(&mut h, "Altitude");
+        assert_eq!(relief_of(&h, id).0, 2000.0, "left as it was");
+        assert_eq!(h.state().session.can_undo(), undo, "no step made");
+    }
+
     /// The Z factor slider is logarithmic and reaches 0.001 and 1000, sending them as they are,
-    /// typed or dragged to the ends of its rail (#3999).
+    /// set by assistive technology (a SetValue on the slider) or dragged to the ends of its rail (#3999).
     #[test]
     fn the_relief_z_factor_slider_reaches_both_ends_and_sends_them_as_they_are() {
         use egui::accesskit::{Action, ActionData, ActionRequest, Role};
@@ -13699,7 +13754,7 @@ pub(crate) mod tests {
         };
         for (typed, sent) in [(0.001, 0.001), (1000.0, 1000.0), (5000.0, 1000.0), (0.0001, 0.001), (2.5, 2.5)] {
             set(&mut h, typed);
-            assert_eq!(z(&h), sent, "{typed} typed");
+            assert_eq!(z(&h), sent, "{typed} set");
         }
         // Dragged to each end of the rail.
         let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
