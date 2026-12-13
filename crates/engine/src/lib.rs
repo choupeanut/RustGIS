@@ -1174,8 +1174,8 @@ pub struct Session {
     /// The feature cache fills itself after projection changes (Data › Feature Cache).
     pub auto_cache: bool,
     /// The scale a lone point is zoomed to (the app's Point Scale setting); None: the point's
-    /// neighbourhood. Not in the project. It isn't carried to the copies of a session (a layout
-    /// preview, a QGIS import) because no zoom to a point runs on one.
+    /// neighbourhood. Not in the project. A script or model's copy (`workflows::ahead_on_copy`)
+    /// takes it; other copies (a layout preview, a QGIS import) run no zoom to a point.
     point_scale: Option<f64>,
     /// Mensuration results (Imagery › Mensuration › Results).
     pub measurements: Vec<serde_json::Value>,

@@ -37,8 +37,12 @@ pub fn go_to_place(s: &mut Session, p: &Place) {
             s.zoom_to(&Extent::new(w, south, e, n));
         }
         // No extent: a point, at the point scale when there is one.
-        _ => {
+        None => {
             s.zoom_to_point(Coord::new(p.lon, p.lat), &Extent::new(p.lon - 0.01, p.lat - 0.01, p.lon + 0.01, p.lat + 0.01));
+        }
+        // An extent too wide (or not one): around its point, as before; it isn't a point.
+        Some(_) => {
+            s.zoom_to(&Extent::new(p.lon - 0.01, p.lat - 0.01, p.lon + 0.01, p.lat + 0.01));
         }
     }
 }

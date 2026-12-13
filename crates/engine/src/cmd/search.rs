@@ -1508,6 +1508,13 @@ mod tests {
         assert!((s.map().scale() - 1000.0).abs() < 0.5, "1:{}", s.map().scale());
         crate::cmd::geocode::go_to_place(&mut s, &place(Some([9.0, 19.0, 11.0, 21.0])));
         assert!(s.map().scale() > 10_000.0, "1:{}", s.map().scale());
+        // An extent too wide to fit is not a point: around it, as with Automatic.
+        let wide = place(Some([-125.0, 25.0, -65.0, 50.0]));
+        crate::cmd::geocode::go_to_place(&mut s, &wide);
+        let mut automatic = Session::new(crate::sample::world_project());
+        automatic.view_size = (1000.0, 700.0);
+        crate::cmd::geocode::go_to_place(&mut automatic, &wide);
+        assert_eq!(s.map().camera, automatic.map().camera);
     }
 
     /// Only Zoom To Selection, Zoom To Layer and a search take one point to the setting: Full

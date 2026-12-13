@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 use crate::RustGisApp;
 
 /// The preference the setting is kept under: `v1:auto` or `v1:` and the scale's denominator.
-pub(crate) const PREF: &str = "point_zoom_scale";
-const VERSION: &str = "v1:";
+pub(crate) const PREF: &str = rustgis_engine::prefs::POINT_SCALE_KEY;
+const VERSION: &str = rustgis_engine::prefs::POINT_SCALE_VERSION;
 
 /// What a saved value says.
 #[derive(Debug, PartialEq)]
