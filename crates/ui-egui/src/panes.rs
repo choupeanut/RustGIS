@@ -8832,12 +8832,28 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                 rows.push(("Adapt light to landforms", *adapt, 0.0..=rustgis_engine::map::adapt::ADAPT_MAX, 0.5, 14));
                 for (label, v, range, speed, which) in rows {
                     let input_label = ui.label(tl!(label));
+                    // The slider leaves room for its value box in what the label leaves, so the pane isn't
+                    // wider than with boxes alone (#3999).
+                    const VALUE: f32 = 70.0;
+                    ui.spacing_mut().slider_width = (ui.available_width() - VALUE).clamp(40.0, 150.0);
                     let mut x = v;
                     // Kept across a drag until it is let go (#607).
                     let drag = Dragged::lend(ui, egui::Id::unique(("relief_drag", l.id, which)), &mut x);
-                    let r = ui
-                        .add(egui::DragValue::new(&mut x).update_while_editing(false).range(range.clone()).speed(speed).max_decimals(3))
-                        .labelled_by(input_label.id);
+                    // A saved value past an end of the range is shown as it is: the default clamping would
+                    // call it a change and send the end as the pane is opened.
+                    let slider = egui::Slider::new(&mut x, range.clone())
+                        .update_while_editing(false)
+                        .clamping(egui::SliderClamping::Edits)
+                        .drag_value_speed(speed)
+                        .max_decimals(3);
+                    let slider = match which {
+                        0 | 1 | 7 | 14 => slider.suffix("°"),
+                        2 => slider.logarithmic(true),
+                        11 => slider.integer(),
+                        12 => slider.logarithmic(true).smallest_positive(1.0).suffix(" m"),
+                        _ => slider,
+                    };
+                    let r = ui.add(slider).labelled_by(input_label.id);
                     let r = match which {
                         3 => r.on_hover_text(tl!("How dark the shadows the terrain casts are, from 0 (none) to 1, for the sun set above")),
                         4 => r.on_hover_text(tl!(
@@ -13401,7 +13417,9 @@ pub(crate) mod tests {
         };
         // A click on a plain label commits what was typed: the harness types as a user does.
         type_azimuth(&mut h, 190.0);
-        let at = h.get_by_label("Altitude").rect().center();
+        // The row's label, the leftmost of what is named so: its slider and box carry the name too.
+        let at = h.get_all_by_label("Altitude").map(|n| n.rect()).min_by(|a, b| a.min.x.total_cmp(&b.min.x)).map(|r| r.center());
+        let at = at.unwrap_or_default();
         press_and_release(&mut h, at);
         assert_eq!(azimuth(&h), 190.0, "a click elsewhere commits the value typed");
         let mut az = 200.0;
@@ -13569,6 +13587,162 @@ pub(crate) mod tests {
         set(&mut h, "Flat-area detail", 0.0);
         assert_eq!(flats(&h), None);
         assert!(h.query_by_role_and_label(Role::SpinButton, "Flat-area size").is_none(), "off again, no size");
+    }
+
+    /// A Shaded Relief layer on a small elevation model, the Symbology pane's relief rows drawn
+    /// alone in a window of 420 points (#3999).
+    fn relief_sliders_harness(edit: impl FnOnce(&mut RustGisApp, u32)) -> (egui_kittest::Harness<'static, RustGisApp>, u32) {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let mut app = RustGisApp::with_sample();
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.5, pixel_height: -0.5 };
+        let r = Raster::new("dem", 2, 2, vec![vec![0.0, 1.0, 2.0, 3.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let id = app.session.map_mut().add_raster("dem", rustgis_engine::map::RasterLayer::from_path(r, "dem.tif"));
+        app.session.active_layer = Some(id);
+        app.run("raster.symbology", json!({"layer": id, "type": "shadedRelief"})).unwrap();
+        edit(&mut app, id);
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(420.0, 900.0)).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    return;
+                }
+                let layer = app.session.map().layer(id).unwrap().clone();
+                raster_symbology(app, ui, &layer, &Tokens::light());
+            },
+            app,
+        );
+        h.run_steps(3);
+        (h, id)
+    }
+
+    /// The relief of a layer, read back.
+    fn relief_of(h: &egui_kittest::Harness<'_, RustGisApp>, id: u32) -> (f64, f64, f64, Option<f64>, bool) {
+        match h.state().session.map().layer(id).and_then(|l| l.raster.as_ref()).map(|r| &r.style.renderer) {
+            Some(RasterRenderer::ShadedRelief { z_factor, generalize, azimuth, ambient, balanced, .. }) => {
+                (*z_factor, *generalize, *azimuth, *ambient, *balanced)
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Each Shaded Relief setting is a slider with its value beside it (#3999): a drag sends
+    /// nothing until the slider is let go, then one `raster.symbology` with the value, one Undo
+    /// step; so does a click on the rail without a move.
+    #[test]
+    fn a_relief_slider_sends_once_on_release_with_one_undo_step() {
+        use egui::accesskit::Role;
+        use egui::{Event, Modifiers, PointerButton};
+        use egui_kittest::kittest::Queryable;
+        let (mut h, id) = relief_sliders_harness(|_, _| {});
+        let ambient = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+            let (_, _, _, ambient, balanced) = relief_of(h, id);
+            rustgis_engine::map::raster::relief_ambient(ambient, balanced)
+        };
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let rail = h.get_by_role_and_label(Role::Slider, "Ambient").rect();
+        assert_eq!(ambient(&h), 0.25);
+        let undo_before = h.state().session.can_undo();
+        let (from, to) = (rail.lerp_inside(egui::vec2(0.25, 0.5)), rail.lerp_inside(egui::vec2(0.75, 0.5)));
+        h.event(Event::PointerMoved(from));
+        h.step();
+        h.event(button(from, true));
+        h.step();
+        for i in 1..=4 {
+            h.event(Event::PointerMoved(from + (to - from) * i as f32 / 4.0));
+            h.step();
+        }
+        assert_eq!(ambient(&h), 0.25, "nothing is sent while it is held");
+        h.event(button(to, false));
+        h.run_steps(3);
+        let dragged = ambient(&h);
+        assert!((0.6..=0.9).contains(&dragged), "the value dragged to: {dragged}");
+        h.state_mut().run("edit.undo", Value::Null).unwrap();
+        h.run_steps(3);
+        assert_eq!(ambient(&h), 0.25, "one Undo takes the whole drag back");
+        assert_eq!(h.state().session.can_undo(), undo_before, "and it was one step");
+        // A click on the rail, no move: one send, so one Undo step.
+        let at = rail.lerp_inside(egui::vec2(0.5, 0.5));
+        h.event(Event::PointerMoved(at));
+        h.step();
+        h.event(button(at, true));
+        h.step();
+        h.event(button(at, false));
+        h.run_steps(3);
+        let clicked = ambient(&h);
+        assert!((0.4..=0.6).contains(&clicked), "the click sets its place: {clicked}");
+        h.state_mut().run("edit.undo", Value::Null).unwrap();
+        h.run_steps(3);
+        assert_eq!(ambient(&h), 0.25, "one Undo takes the click back");
+        assert_eq!(h.state().session.can_undo(), undo_before, "a click is one step");
+    }
+
+    /// The Z factor slider is logarithmic and reaches 0.001 and 1000, sending them as they are,
+    /// typed or dragged to the ends of its rail (#3999).
+    #[test]
+    fn the_relief_z_factor_slider_reaches_both_ends_and_sends_them_as_they_are() {
+        use egui::accesskit::{Action, ActionData, ActionRequest, Role};
+        use egui::{Event, Modifiers, PointerButton};
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let (mut h, id) = relief_sliders_harness(|_, _| {});
+        let z = |h: &egui_kittest::Harness<'_, RustGisApp>| relief_of(h, id).0;
+        let set = |h: &mut egui_kittest::Harness<'_, RustGisApp>, value: f64| {
+            let (node, tree) = h.get_by_role_and_label(Role::Slider, "Z factor").accesskit_node().locate();
+            h.event(Event::AccessKitActionRequest(ActionRequest {
+                action: Action::SetValue,
+                target_tree: tree,
+                target_node: node,
+                data: Some(ActionData::NumericValue(value)),
+            }));
+            h.run_steps(3);
+        };
+        for (typed, sent) in [(0.001, 0.001), (1000.0, 1000.0), (5000.0, 1000.0), (0.0001, 0.001), (2.5, 2.5)] {
+            set(&mut h, typed);
+            assert_eq!(z(&h), sent, "{typed} typed");
+        }
+        // Dragged to each end of the rail.
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let drag_to = |h: &mut egui_kittest::Harness<'_, RustGisApp>, x: f32| {
+            let rail = h.get_by_role_and_label(Role::Slider, "Z factor").rect();
+            let from = rail.center();
+            let to = egui::pos2(x, from.y);
+            h.event(Event::PointerMoved(from));
+            h.step();
+            h.event(button(from, true));
+            h.step();
+            h.event(Event::PointerMoved(to));
+            h.step();
+            h.event(button(to, false));
+            h.run_steps(3);
+        };
+        let rail = h.get_by_role_and_label(Role::Slider, "Z factor").rect();
+        drag_to(&mut h, rail.left() - 40.0);
+        assert_eq!(z(&h), 0.001, "dragged past the left end");
+        drag_to(&mut h, rail.right() + 400.0);
+        assert_eq!(z(&h), 1000.0, "dragged past the right end");
+        // Half way along a logarithmic rail is about 1: a click there.
+        drag_to(&mut h, rail.center().x);
+        assert!((0.3..=3.0).contains(&z(&h)), "the middle of the rail: {}", z(&h));
+    }
+
+    /// A value past an end of its range, as an old file may hold, is shown as it is: looking at
+    /// the pane sends nothing, so it makes no Undo step and rewrites nothing (#3999).
+    #[test]
+    fn a_relief_value_past_an_end_is_not_rewritten_on_display() {
+        let (mut h, id) = relief_sliders_harness(|app, id| {
+            if let Some(RasterRenderer::ShadedRelief { z_factor, generalize, .. }) =
+                app.session.map_mut().layer_mut(id).and_then(|l| l.raster.as_mut()).map(|r| &mut r.style.renderer)
+            {
+                *z_factor = 2000.0;
+                *generalize = 20_000.0;
+            }
+        });
+        let undo = h.state().session.can_undo();
+        h.run_steps(6);
+        let (z, generalize, ..) = relief_of(&h, id);
+        assert_eq!((z, generalize), (2000.0, 20_000.0), "left as they were");
+        assert_eq!(h.state().session.can_undo(), undo, "no step made");
     }
 }
 

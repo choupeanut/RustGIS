@@ -204,6 +204,19 @@ fn surfaces() -> Vec<Surface> {
     all.push(Surface::new("Symbology window", vec![cities.clone(), symbology.clone(), symbology_out], |a, _| {
         a.ui.pane_out(RightPane::Symbology)
     }));
+    // The Symbology pane on a Shaded Relief, whose settings are sliders with a value box each (#3999), with flat-area
+    // detail on so its size row is drawn too.
+    all.push(Surface::new("pane Symbology, Shaded Relief", vec![symbology.clone()], |a, _| a.ui.right == Some(RightPane::Symbology)).then(
+        |app, _| {
+            use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+            let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.5, pixel_height: -0.5 };
+            let cells = vec![vec![0.0, 1.0, 2.0, 3.0]];
+            let dem = Raster::new("dem", 2, 2, cells, gt, Crs::LonLat, None, ColorHint::Gray, "Float32").expect("a 2 x 2 raster");
+            let id = app.session.map_mut().add_raster("dem", rustgis_engine::map::RasterLayer::from_path(dem, "dem.tif"));
+            app.session.active_layer = Some(id);
+            app.run("raster.symbology", json!({"layer": id, "type": "shadedRelief", "flats": {"amount": 0.5}})).expect("a Shaded Relief");
+        },
+    ));
     // The side-by-side view's second map in a window of its own: the map and its Attach.
     let second_map = vec![("map.new", json!({"name": "Other"})), ("ui.splitView", json!({"window": true}))];
     all.push(Surface::new("second map window", second_map, |a, _| a.ws.split_window.out && crate::splitwindow::other(a).is_some()));
