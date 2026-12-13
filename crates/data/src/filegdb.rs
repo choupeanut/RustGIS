@@ -293,6 +293,29 @@ struct Item {
     measures: Option<Vec<String>>,
 }
 
+/// The local name of an XML definition's root element, past its prolog and any comments before
+/// it: `DEFeatureClassInfo` for `<typens:DEFeatureClassInfo …>`. Empty when there is none.
+fn root_name(def: &str) -> &str {
+    let mut rest = def.trim_start_matches(['\u{feff}', ' ', '\t', '\r', '\n']);
+    loop {
+        let close = if rest.starts_with("<?") {
+            "?>"
+        } else if rest.starts_with("<!--") {
+            "-->"
+        } else if rest.starts_with("<!") {
+            ">"
+        } else {
+            break;
+        };
+        let skipped = rest.find(close).map(|end| end + close.len());
+        let Some(after) = skipped.and_then(|at| rest.get(at..)) else { return "" };
+        rest = after.trim_start();
+    }
+    let Some(tag) = rest.strip_prefix('<') else { return "" };
+    let name = tag.split(|c: char| c.is_whitespace() || c == '/' || c == '>').next().unwrap_or("");
+    name.rsplit(':').next().unwrap_or(name)
+}
+
 /// Each item `GDB_Items` defines.
 fn items(t: &[u8], x: &[u8]) -> Vec<Item> {
     let (Ok(table), Ok(rows)) = (Table::parse(t), row_offsets(x)) else { return Vec::new() };
@@ -310,8 +333,7 @@ fn items(t: &[u8], x: &[u8]) -> Vec<Item> {
             let code = |tag: &str| text(def, tag)?.parse::<u32>().ok();
             // `<AreaFieldName></AreaFieldName>`, `<AreaFieldName/>` or no tag: a class with no such field.
             // ArcGIS writes the root `<DEFeatureClassInfo …>`, GDAL `<typens:DEFeatureClassInfo …>`.
-            let measures = def
-                .contains("DEFeatureClassInfo")
+            let measures = (root_name(def) == "DEFeatureClassInfo")
                 .then(|| ["AreaFieldName", "LengthFieldName"].iter().filter_map(|tag| text(def, tag)).filter(|n| !n.is_empty()).collect());
             Some(Item { name, wkid: code("LatestWKID").or_else(|| code("WKID")), measures })
         })
@@ -451,11 +473,7 @@ pub(crate) fn arcgis_codes(reference: &serde_json::Value) -> impl Iterator<Item 
     [code("latestWkid"), code("wkid")].into_iter().flatten()
 }
 
-/// One table as a dataset: `None` for a table with no rows and no fields worth showing. `wkid` is
-/// its coordinate system's code, when the item definitions give one; `measures` the fields its
-/// definition names for its shapes' areas and lengths (none when it names none), or `None` when
-/// the table has no feature class definition.
-/// Reads a table and its row index, keeping typed attributes and reporting invalid or rounded dates.
+/// Test helper: [`read_table_sharing`] without the notes it shares, for a table read on its own.
 #[cfg(test)]
 fn read_table(name: &str, t: &[u8], x: &[u8], wkid: Option<u32>, measures: Option<&[String]>) -> Result<Option<(Dataset, ReadReport)>> {
     Ok(read_table_sharing(name, t, x, wkid, measures)?.map(|(ds, report, _)| (ds, report)))
@@ -464,7 +482,9 @@ fn read_table(name: &str, t: &[u8], x: &[u8], wkid: Option<u32>, measures: Optio
 /// One table as a dataset, as [`read`] reads each (`None` for a table with no rows and no fields
 /// worth showing), and the notes of its report it may share with other tables: what reading its
 /// coordinate system says, and how multipatches are drawn. Every other note is the table's own,
-/// said by its name.
+/// said by its name. `wkid` is its coordinate system's code, when the item definitions give one;
+/// `measures` the fields its definition names for its shapes' areas and lengths (none when it
+/// names none), or `None` when the table has no feature class definition.
 fn read_table_sharing(
     name: &str,
     t: &[u8],
