@@ -7,8 +7,10 @@ use serde_json::{Value, json};
 use crate::RustGisApp;
 
 /// The preference the setting is kept under: `v1:auto` or `v1:` and the scale's denominator.
-pub(crate) const PREF: &str = rustgis_engine::prefs::POINT_SCALE_KEY;
-const VERSION: &str = rustgis_engine::prefs::POINT_SCALE_VERSION;
+/// The same as `rustgis_engine::prefs::POINT_SCALE_KEY` and `POINT_SCALE_VERSION`, which the desktop's
+/// locked write checks (that module isn't built for the browser).
+pub(crate) const PREF: &str = "point_zoom_scale";
+const VERSION: &str = "v1:";
 
 /// What a saved value says.
 #[derive(Debug, PartialEq)]
@@ -122,6 +124,7 @@ mod tests {
         app.reload_prefs(&[PREF.to_string()]);
         assert_eq!(app.session.point_scale(), Some(2500.0));
         assert!(rustgis_engine::prefs::DROPPED_WHEN_OVERTAKEN.contains(&PREF));
+        assert_eq!((PREF, VERSION), (rustgis_engine::prefs::POINT_SCALE_KEY, rustgis_engine::prefs::POINT_SCALE_VERSION));
         // The key removed meanwhile: Automatic, not the scale the window held.
         *stored.lock().unwrap() = None;
         app.reload_prefs(&[PREF.to_string()]);
