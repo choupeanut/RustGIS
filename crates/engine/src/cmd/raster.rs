@@ -1985,6 +1985,10 @@ pub(crate) struct ByteRead<'a> {
     pub drawn: Option<DownloadRead>,
     pub asked: Option<rustgis_data::raster::Crs>,
     pub encoding: Option<&'a str>,
+    /// The bytes are what a download of an address built from the files it named (a GrADS
+    /// descriptor with its data file, [`raster::grads::pack`]), never an upload's or a text's: bytes
+    /// that only end as such a pack are a file like any other.
+    pub fetched: bool,
 }
 
 /// Adds a GeoTIFF read out of the zip `zip_name` as a raster layer, named by `"name"` or the
@@ -2035,7 +2039,7 @@ pub(crate) fn add_named_bytes_read(
     name: String,
     bytes: Vec<u8>,
     zoom: Option<bool>,
-    ByteRead { drawn, asked, encoding }: ByteRead<'_>,
+    ByteRead { drawn, asked, encoding, fetched }: ByteRead<'_>,
 ) -> CmdResult {
     if !super::layer::takes_dbf_encoding(&name) {
         super::layer::dbf_encoding_ignored(s, encoding);
@@ -2049,7 +2053,8 @@ pub(crate) fn add_named_bytes_read(
     // gather in one.
     let scan = wants_scan(p, &name)?;
     // A GrADS descriptor with its data file, fetched by address (#3888): the grid read, kept as a GeoTIFF.
-    if rustgis_data::raster::grads::is_descriptor_name(&name) && rustgis_data::raster::grads::is_pack(&bytes) {
+    // Only a download builds the pack: an upload of a descriptor alone stays refused ([`raster::grads::NEEDS_ITS_DATA`]).
+    if fetched && rustgis_data::raster::grads::is_descriptor_name(&name) && rustgis_data::raster::grads::is_pack(&bytes) {
         return add_grads_pack(s, p, &name, bytes, zoom, drawn);
     }
     // `"scaled"` is for a raster's bands: said ignored for anything else.

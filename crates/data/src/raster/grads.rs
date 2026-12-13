@@ -250,14 +250,17 @@ impl Descriptor {
 
     /// The address of the data file beside the descriptor at `ctl_url`: the same folder, with the
     /// query and fragment kept (a signed address stays signed). The name is text from a file the
-    /// address answered, so it is taken only as a plain file name (letters, digits and `. _ - + ~`:
+    /// address answered, so it is taken only as a plain file name (a letter or digit first, then letters, digits and `. _ - + ~`:
     /// [`Descriptor::parse`] already refuses a folder, a drive and `..`), never one that could
     /// change the address's query, fragment, host or encoding.
     pub fn data_file_url(&self, ctl_url: &str) -> Result<String> {
         let name = &self.data_file;
-        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '~')) {
+        if name.is_empty()
+            || name.starts_with('.')
+            || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '~'))
+        {
             return Err(bad(format!(
-                "its data file name {name} can't be fetched by address: it holds a character other than letters, digits and . _ - + ~"
+                "its data file name {name} can't be fetched by address: it must start with a letter or digit, and hold only letters, digits and . _ - + ~"
             )));
         }
         let (path, rest) = ctl_url.split_at(ctl_url.find(['?', '#']).unwrap_or(ctl_url.len()));
@@ -525,7 +528,8 @@ const PACK_MAGIC: &[u8; 8] = b"RGGRADS1";
 /// A descriptor and the data file it names, fetched by address, held as one file: the data file,
 /// then the descriptor's bytes, then the descriptor's length (8 bytes, little-endian) and a mark.
 /// The data file keeps its place at the start, so [`read_pack`] reads it where it lies, with no
-/// second copy. It carries the two through the one download of bytes a file is added from (the
+/// second copy. Making room for the end can move the data file to a new allocation, so the two
+/// may be held together for a moment. It carries the two through the one download of bytes a file is added from (the
 /// browser's and the desktop's), and is never saved.
 pub fn pack(mut data: Vec<u8>, descriptor: &[u8]) -> Result<Vec<u8>> {
     if descriptor.len() as u64 > MAX_DESCRIPTOR_BYTES {
@@ -940,7 +944,7 @@ mod tests {
             assert!(e.ends_with("its address has no folder to fetch the data file from"), "{bad_address}: {e}");
         }
         // A name from the file that would reach past its folder, host, query or encoding.
-        for name in ["a?x=1.bin", "a#b.bin", "é.bin", "a@b.bin"] {
+        for name in ["a?x=1.bin", "a#b.bin", "é.bin", "a@b.bin", ".hidden.bin"] {
             let d = Descriptor::parse(&RAIN.replace("S11166352_202612060120.bin", name)).unwrap();
             let e = d.data_file_url("https://x.org/a.ctl").unwrap_err().to_string();
             assert!(e.contains(&format!("its data file name {name} can't be fetched by address")), "{name}: {e}");

@@ -6821,7 +6821,7 @@ fn add_url_as_given(s: &mut Session, p: &Value) -> CmdResult {
             name,
             bytes,
             b(p, "zoom"),
-            super::raster::ByteRead { asked, encoding: encoding.as_deref(), ..Default::default() },
+            super::raster::ByteRead { asked, encoding: encoding.as_deref(), fetched: is_grads_address(url), ..Default::default() },
         )
         .map_err(named)?;
         for note in [left_out, cut].into_iter().flatten() {
@@ -7309,13 +7309,16 @@ fn is_grads_address(url: &str) -> bool {
 fn grads_data_file(url: &str, ctl: &[u8], public: bool) -> Result<(String, String), String> {
     use rustgis_data::raster::grads::Descriptor;
     if is_web_page(ctl) {
-        return Err(part_failed(url, "a web page answered, not a .ctl".into()));
+        return Err(grads_failed(url, "a web page answered, not a .ctl".into()));
     }
-    let d = Descriptor::parse_bytes(ctl).map_err(|e| part_failed(url, e.to_string()))?;
-    d.check_size(rustgis_data::raster::max_samples()).map_err(|e| part_failed(url, e.to_string()))?;
-    let data = d.data_file_url(url).map_err(|e| part_failed(url, e.to_string()))?;
+    let d = Descriptor::parse_bytes(ctl).map_err(|e| grads_failed(url, e.to_string()))?;
+    d.check_size(rustgis_data::raster::max_samples()).map_err(|e| grads_failed(url, e.to_string()))?;
+    let data = d.data_file_url(url).map_err(|e| grads_failed(url, e.to_string()))?;
+    // Defence in depth: the data address is the descriptor's own address with one file name in
+    // place of another (host, port and query kept), so it is as reachable as the descriptor,
+    // which a public-restricted request has already had checked before it was fetched.
     if public {
-        crate::render::rustgis_tiles::address::check(&data, Some(url)).map_err(|e| part_failed(&data, e))?;
+        crate::render::rustgis_tiles::address::check(&data, Some(url)).map_err(|e| grads_failed(&data, e))?;
     }
     Ok((data, d.data_file))
 }
@@ -7323,7 +7326,20 @@ fn grads_data_file(url: &str, ctl: &[u8], public: bool) -> Result<(String, Strin
 /// A GrADS descriptor's data file that failed to come, named by its address.
 fn grads_data_failed(data_url: &str, name: &str, e: String) -> String {
     let e = if e.starts_with("larger than ") { format!("{e}, what the .ctl left of the download limit") } else { e };
-    part_failed(data_url, format!("GrADS descriptor: its data file {name} couldn't be fetched: {e}"))
+    grads_failed(data_url, format!("GrADS descriptor: its data file {name} couldn't be fetched: {e}"))
+}
+
+/// A GrADS descriptor's or its data file's failure, named by its address without its keys or
+/// signature, with what a 403 may mean ([`status_hint`] says it for a Shapefile's parts).
+fn grads_failed(url: &str, e: String) -> String {
+    let why = match crate::render::rustgis_tiles::cache::http_status(&e) {
+        Some(403) if keyed(url) => {
+            " (to an address read with keys, this may also mean the file isn't there, or that the keys or signature don't cover it: a presigned address signs one file, so the descriptor's data file needs a signature of its own)"
+        }
+        Some(403) => " (S3 also answers this for a file that isn't there, to those who can't list its bucket)",
+        _ => "",
+    };
+    format!("{}{why}", crate::sources::message_with_address(url, &e))
 }
 
 /// A GrADS descriptor by its `.ctl` address, waited for (#3888): the descriptor, then the data file
@@ -7342,11 +7358,11 @@ fn download_grads_blocking_with(url: &str, public: bool, anonymous: bool) -> Res
             w => cache::download_blocking_within(&fetch_u, max, w).map_err(cache::large_file_hint),
         }
     };
-    let ctl = within(url, rustgis_data::raster::grads::MAX_DESCRIPTOR_BYTES as usize).map_err(|e| part_failed(url, e))?;
+    let ctl = within(url, rustgis_data::raster::grads::MAX_DESCRIPTOR_BYTES as usize).map_err(|e| grads_failed(url, e))?;
     let (data_url, name) = grads_data_file(url, &ctl, public)?;
     let data = within(&data_url, cache::MAX_DOWNLOAD.saturating_sub(ctl.len())).map_err(|e| grads_data_failed(&data_url, &name, e))?;
     cache::check_still(&cache::current_still())?;
-    rustgis_data::raster::grads::pack(data, &ctl).map_err(|e| part_failed(url, e.to_string()))
+    rustgis_data::raster::grads::pack(data, &ctl).map_err(|e| grads_failed(url, e.to_string()))
 }
 
 /// [`download_grads_blocking_with`] as callbacks, off the frame (the desktop app and the browser):
@@ -7358,7 +7374,7 @@ fn download_grads(url: &str, public: bool, max: usize, done: crate::render::rust
     let on_ctl: cache::Done = Box::new(move |r| {
         let ctl = match r {
             Ok(ctl) => ctl,
-            Err(e) => return done(Err(part_failed(&url, e))),
+            Err(e) => return done(Err(grads_failed(&url, e))),
         };
         let (data_url, name) = match grads_data_file(&url, &ctl, public) {
             Ok(next) => next,
@@ -7368,7 +7384,7 @@ fn download_grads(url: &str, public: bool, max: usize, done: crate::render::rust
         let from = data_url.clone();
         let on_data: cache::Done = Box::new(move |r| {
             done(match r {
-                Ok(data) => rustgis_data::raster::grads::pack(data, &ctl).map_err(|e| part_failed(&url, e.to_string())),
+                Ok(data) => rustgis_data::raster::grads::pack(data, &ctl).map_err(|e| grads_failed(&url, e.to_string())),
                 Err(e) => Err(grads_data_failed(&data_url, &name, e)),
             })
         });
@@ -9114,7 +9130,7 @@ fn add_download(s: &mut Session, p: &Value) -> CmdResult {
         name,
         bytes,
         b(p, "zoom"),
-        super::raster::ByteRead { drawn, asked, encoding: encoding.as_deref() },
+        super::raster::ByteRead { drawn, asked, encoding: encoding.as_deref(), fetched: is_grads_address(&url) },
     )?;
     for note in [left_out, cut].into_iter().flatten() {
         s.notify(note, false);

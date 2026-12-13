@@ -21,7 +21,7 @@ fn a_grads_descriptor_is_added_by_address_and_reopens() {
     let (base, asked) = serve_files(vec![("/r/S1.ctl?token=1".into(), RAIN.as_bytes().to_vec()), ("/r/S1.bin?token=1".into(), cells())]);
     let mut s = Session::new(Project::default());
     let mark = s.notice_mark();
-    let result = s.run("layer.addUrl", &json!({"url": format!("{base}/r/S1.ctl?token=1"), "layer": "rr"})).unwrap();
+    let result = s.run("layer.addUrl", &json!({"url": format!("{base}/r/S1.ctl?token=1"), "layer": "rr", "crs": "EPSG:3857"})).unwrap();
     let layer = s.map().layer(result["layer"].as_u64().unwrap() as u32).unwrap();
     let r = layer.raster.as_ref().unwrap().data.as_ref().unwrap();
     assert_eq!((r.width, r.height, r.value(0, 1, 0)), (4, 3, Some(603.0)));
@@ -31,12 +31,22 @@ fn a_grads_descriptor_is_added_by_address_and_reopens() {
     let notices = s.notices_since(mark);
     assert_eq!(said(&s, mark, "7 of its 12 cells are UNDEF (0), read as no data"), 1, "{notices:?}");
     assert_eq!(said(&s, mark, "TDEF gives 31 times, but the data file holds 1 time"), 1, "{notices:?}");
-    assert_eq!(said(&s, mark, "read as WGS 84 longitude/latitude"), 1, "{notices:?}");
+    assert_eq!(said(&s, mark, "doesn't say its coordinate system, so its grid is read as WGS 84 longitude/latitude"), 1, "{notices:?}");
     assert_eq!(
         said(
             &s,
             mark,
             "the grid read is kept in the project as a GeoTIFF; the .ctl and its data file aren't kept, so they aren't fetched again"
+        ),
+        1,
+        "{notices:?}"
+    );
+    // What is given for a descriptor by path is ignored by address too, and said.
+    assert_eq!(
+        said(
+            &s,
+            mark,
+            "the \"layer\" and \"crs\" given are ignored: a GrADS descriptor is read at its first variable, level and time, and a GrADS grid is read as WGS 84 longitude/latitude"
         ),
         1,
         "{notices:?}"
@@ -67,6 +77,8 @@ fn a_grads_address_that_cannot_be_read_is_refused_saying_why() {
         ("/odd/S1.ctl?token=1".into(), RAIN.replace("^S1.bin", "^S1?x=1.bin").into_bytes()),
         ("/short/S1.ctl?token=1".into(), RAIN.as_bytes().to_vec()),
         ("/short/S1.bin?token=1".into(), vec![1, 2, 3]),
+        ("/long/S1.ctl?token=1".into(), format!("{RAIN}{}", "*".repeat(1 << 20)).into_bytes()),
+        ("/long/S1.bin?token=1".into(), cells()),
     ]);
     let mut s = Session::new(Project::default());
     let mut refused = |path: &str| s.run("layer.addUrl", &json!({"url": format!("{base}{path}?token=1")})).unwrap_err().to_string();
@@ -82,6 +94,9 @@ fn a_grads_address_that_cannot_be_read_is_refused_saying_why() {
     assert!(e.contains("its data file name S1?x=1.bin can't be fetched by address"), "{e}");
     let e = refused("/short/S1.ctl");
     assert!(e.contains("its data file is 3 bytes, fewer than the"), "{e}");
+    // A descriptor past the 1 MiB read is refused as it comes, and its data file is never asked for.
+    let e = refused("/long/S1.ctl");
+    assert!(e.contains("larger than 1048576 bytes"), "{e}");
     assert_eq!(
         *asked.lock().unwrap(),
         [
@@ -91,7 +106,8 @@ fn a_grads_address_that_cannot_be_read_is_refused_saying_why() {
             "/big/S1.ctl?token=1",
             "/odd/S1.ctl?token=1",
             "/short/S1.ctl?token=1",
-            "/short/S1.bin?token=1"
+            "/short/S1.bin?token=1",
+            "/long/S1.ctl?token=1"
         ]
     );
     assert!(s.map().layers.is_empty());
@@ -119,31 +135,110 @@ fn a_clean_grads_address_says_only_what_it_assumed_and_keeps() {
     assert_eq!(said(&s, mark, "kept in the project as a GeoTIFF"), 1, "{notices:?}");
 }
 
-/// The app's download brings the two files as one, which adds as the download lands (and a
-/// descriptor's own bytes alone are still refused).
+/// The app's download brings the two files as one, which is added as the download lands (read
+/// off the frame as it lands, or when it is added), within the budget the two share.
 #[test]
 fn the_apps_download_of_a_grads_address_is_added_from_its_bytes() {
-    use base64::Engine;
-    let (base, _) = serve_files(vec![("/r/S1.ctl".into(), RAIN.as_bytes().to_vec()), ("/r/S1.bin".into(), cells())]);
+    let (base, _) = serve_files(vec![
+        ("/r/S1.ctl".into(), RAIN.as_bytes().to_vec()),
+        ("/r/S1.bin".into(), cells()),
+        ("/l/S1.ctl".into(), format!("{RAIN}{}", "*".repeat(1 << 20)).into_bytes()),
+    ]);
     let fetch = |url: String, max: usize| {
         let (tx, rx) = std::sync::mpsc::channel();
         crate::cmd::layer::download_data(&url, max, Box::new(move |r| drop(tx.send(r))));
         rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the download landed")
     };
-    let pack = fetch(format!("{base}/r/S1.ctl"), 1 << 20).unwrap();
+    let url = format!("{base}/r/S1.ctl");
+    let pack = fetch(url.clone(), 1 << 20).unwrap();
     assert!(rustgis_data::raster::grads::is_pack(&pack));
-    // Within the budget the two share: the descriptor and its data file are 24 bytes and RAIN's length.
-    let tight = fetch(format!("{base}/r/S1.ctl"), RAIN.len() + 20).unwrap_err();
+    // The data file is what the descriptor leaves of the budget: 20 bytes are fewer than its 24.
+    let tight = fetch(url.clone(), RAIN.len() + 20).unwrap_err();
     assert!(
         tight.contains("its data file S1.bin couldn't be fetched") && tight.contains("what the .ctl left of the download limit"),
         "{tight}"
     );
     let gone = fetch(format!("{base}/x/S1.ctl"), 1 << 20).unwrap_err();
     assert!(gone.contains("/x/S1.ctl") && gone.contains("404"), "{gone}");
+    let long = fetch(format!("{base}/l/S1.ctl"), 1 << 30).unwrap_err();
+    assert!(long.contains("larger than 1048576 bytes"), "{long}");
 
+    // Added as the app adds a download: `layer.addDownload` with the bytes landed.
+    let check = |s: &Session, r: &Value| {
+        let grid = s.map().layer(r["layer"].as_u64().unwrap() as u32).unwrap().raster.as_ref().unwrap().data.as_ref().unwrap().clone();
+        assert_eq!((grid.width, grid.height, grid.value(0, 1, 0)), (4, 3, Some(603.0)));
+    };
     let mut s = Session::new(Project::default());
-    let data = base64::engine::general_purpose::STANDARD.encode(&pack);
-    let r = s.run("layer.addDataBytes", &json!({"fileName": "S1.ctl", "data": data})).unwrap();
-    let grid = s.map().layer(r["layer"].as_u64().unwrap() as u32).unwrap().raster.as_ref().unwrap().data.as_ref().unwrap().clone();
-    assert_eq!((grid.width, grid.height, grid.value(0, 1, 0)), (4, 3, Some(603.0)));
+    let id = s.download_started();
+    assert!(s.download_landed(id, pack.clone()));
+    let r = s.run("layer.addDownload", &json!({"id": id, "url": url})).unwrap();
+    check(&s, &r);
+    // The desktop reads it off the frame as it lands, and adds that read with the bytes.
+    let p = json!({});
+    let (name, ..) = crate::cmd::raster::download_page(&url, &p, &pack).expect("a pair is read off the frame");
+    assert_eq!(name, "S1.ctl");
+    let page = crate::cmd::raster::read_download_shared_page(&name, std::sync::Arc::new(pack.clone()), None, true, false, None).unwrap();
+    let id = s.download_started();
+    assert!(s.download_landed_page(id, pack.clone(), page));
+    let r = s.run("layer.addDownload", &json!({"id": id, "url": url})).unwrap();
+    check(&s, &r);
+    // Bytes that end as such a pair are one only for a `.ctl` address: another address's aren't read off the frame as one.
+    let crafted = rustgis_data::raster::grads::pack(cells(), RAIN.as_bytes()).unwrap();
+    assert!(crate::cmd::raster::download_page("https://x.org/data.bin", &p, &crafted).is_none());
+}
+
+/// The held pair is built by the download of an address, never read from an upload: crafted bytes
+/// that end as one are refused as a descriptor alone.
+#[test]
+fn an_upload_that_ends_as_a_held_pair_is_still_refused() {
+    use base64::Engine;
+    let crafted = rustgis_data::raster::grads::pack(cells(), RAIN.as_bytes()).unwrap();
+    let data = base64::engine::general_purpose::STANDARD.encode(&crafted);
+    let mut s = Session::new(Project::default());
+    let e = s.run("layer.addDataBytes", &json!({"fileName": "S1.ctl", "data": data})).unwrap_err().to_string();
+    assert!(e.contains(rustgis_data::raster::grads::NEEDS_ITS_DATA), "{e}");
+    assert!(s.map().layers.is_empty());
+}
+
+/// A request restricted to public addresses (a web document's) asks a local server nothing:
+/// not its descriptor, so not the data file it would name.
+#[test]
+fn a_public_restricted_grads_address_asks_the_server_nothing() {
+    use crate::render::rustgis_tiles::cache;
+    let (base, asked) = serve_files(vec![("/p/S1.ctl".into(), RAIN.as_bytes().to_vec()), ("/p/S1.bin".into(), cells())]);
+    let url = format!("{base}/p/S1.ctl");
+    cache::restrict_to_public(&url);
+    let mut s = Session::new(Project::default());
+    // Asked by a web document: public addresses only, which this isn't.
+    let e = s.run("layer.addUrl", &json!({"url": url, "fromDocument": true})).unwrap_err().to_string();
+    assert!(!e.contains("S1.bin"), "{e}");
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::cmd::layer::download_data_from(&url, true, 1 << 20, Box::new(move |r| drop(tx.send(r))));
+    let e = rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the download ended").unwrap_err();
+    assert!(!e.is_empty());
+    assert!(asked.lock().unwrap().is_empty(), "{:?}", asked.lock().unwrap());
+    assert!(s.map().layers.is_empty());
+}
+
+/// What else the file holds is said by address as by path, and not said when it holds nothing more.
+#[test]
+fn a_grads_address_says_the_variables_and_times_it_leaves_out() {
+    let ctl = "DSET ^M.bin\nUNDEF -9999\nXDEF 2 LINEAR 10 1\nYDEF 2 LINEAR 40 1\nZDEF 1 LINEAR 1 1\nTDEF 2 LINEAR 00Z01Jan2026 1dy\nVARS 2\n\
+        t 0 99 temperature\nu 0 99 wind\nENDVARS\n";
+    let data: Vec<u8> = (1..=16u32).flat_map(|v| (v as f32).to_le_bytes()).collect();
+    let (base, _) = serve_files(vec![("/m/M.ctl".into(), ctl.as_bytes().to_vec()), ("/m/M.bin".into(), data)]);
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    let r = s.run("layer.addUrl", &json!({"url": format!("{base}/m/M.ctl")})).unwrap();
+    // The first variable at the first time: its south row first in the file, so north first here.
+    let layer = s.map().layer(r["layer"].as_u64().unwrap() as u32).unwrap();
+    let grid = layer.raster.as_ref().unwrap().data.as_ref().unwrap();
+    assert_eq!((grid.value(0, 0, 0), grid.value(0, 1, 1)), (Some(3.0), Some(2.0)));
+    let notices = s.notices_since(mark);
+    assert_eq!(
+        said(&s, mark, "only t's first level at the first time is read: the file holds 2 variables (t, u), 2 times"),
+        1,
+        "{notices:?}"
+    );
+    assert_eq!(said(&s, mark, "TDEF gives"), 0, "{notices:?}");
 }
