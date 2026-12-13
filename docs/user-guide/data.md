@@ -2025,8 +2025,8 @@ first five with their values; downloads that finish at different moments each po
 
 In the Symbology pane each of a Shaded Relief's settings is a slider with its value beside it, so you
 can see where the value sits between its ends: drag the slider, or type a value in the box. The map
-redraws, and one Undo step is made, when you let go of the slider or leave the box. Z factor and Generalise run on a logarithmic
-scale, so the small values take as much of the track as the large ones.
+redraws, and one Undo step is made, when you let go of the slider or leave the box. Z factor and
+Generalise run on a logarithmic scale, so the small values take as much of the track as the large ones.
 
 **Cast shadows**, on a Shaded Relief layer (`raster.symbology` `"shadow"`, 0 to 1), darkens the
 slopes the terrain hides from the sun as well as those facing away from it: a valley behind a ridge

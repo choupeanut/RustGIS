@@ -8998,7 +8998,11 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                                         | egui::Event::Paste(_)
                                         | egui::Event::Cut
                                         | egui::Event::Ime(egui::ImeEvent::Commit(_))
-                                        | egui::Event::Key { key: egui::Key::Backspace | egui::Key::Delete, pressed: true, .. }
+                                        | egui::Event::Key {
+                                            key: egui::Key::Backspace | egui::Key::Delete | egui::Key::ArrowUp | egui::Key::ArrowDown,
+                                            pressed: true,
+                                            ..
+                                        }
                                 )
                             })
                         })
@@ -13976,6 +13980,25 @@ pub(crate) mod tests {
         focus(&mut h, "Altitude");
         assert_eq!(relief_of(&h, id).0, 1000.0, "the end typed is sent");
         assert!(h.state().session.can_undo(), "as one step");
+        // A step of the arrow key and Enter in one frame is an edit too.
+        focus(&mut h, "Altitude");
+        let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let altitude = |h: &egui_kittest::Harness<'_, RustGisApp>| match h
+            .state()
+            .session
+            .map()
+            .layer(id)
+            .and_then(|l| l.raster.as_ref())
+            .map(|r| &r.style.renderer)
+        {
+            Some(RasterRenderer::ShadedRelief { altitude, .. }) => *altitude,
+            other => panic!("{other:?}"),
+        };
+        let before = altitude(&h);
+        h.event(key(egui::Key::ArrowUp));
+        h.event(key(egui::Key::Enter));
+        h.run_steps(3);
+        assert_eq!(altitude(&h), before + 0.5, "stepped and committed in one frame");
     }
 
     /// The Z factor slider is logarithmic and reaches 0.001 and 1000, sending them as they are,
