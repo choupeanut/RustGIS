@@ -529,7 +529,8 @@ fn update_file_raw(
             let stored = held.flatten().and_then(Value::as_str);
             let version = VERSIONED.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
             if let (Some(version), Some(text)) = (version, stored)
-                && !text.starts_with(version)
+                // The point scale's reader takes its value with spaces around it, so this does too.
+                && !(if key == POINT_SCALE_KEY { text.trim_start() } else { text }).starts_with(version)
             {
                 return Err(Updated::Newer);
             }
@@ -1434,6 +1435,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(FILE);
         std::fs::write(&path, r#"{"point_zoom_scale":"v1:1000"}"#).unwrap();
+        assert_eq!(write_in(&path, POINT_SCALE_KEY, "v1:500").unwrap(), Updated::Saved(None));
+        assert_eq!(read_at(&path).unwrap()[POINT_SCALE_KEY], "v1:500");
+        // Spaces around this version's value (edited by hand), which the setting reads: replaced.
+        std::fs::write(&path, r#"{"point_zoom_scale":" v1:2500 "}"#).unwrap();
         assert_eq!(write_in(&path, POINT_SCALE_KEY, "v1:500").unwrap(), Updated::Saved(None));
         assert_eq!(read_at(&path).unwrap()[POINT_SCALE_KEY], "v1:500");
         let newer = r#"{"point_zoom_scale":"v2:1000;snap"}"#;
