@@ -32,6 +32,9 @@ pub struct WorkspaceState {
     pub profile_layer: String,
     pub profile_lines: String,
     pub profile: Option<Value>,
+    /// The place of the profile sample the pointer is over on the Profile pane's chart, and the
+    /// frame it was set in: the map marks it while that frame is this one or the last (#2329).
+    pub profile_cursor: Option<(rustgis_engine::geom::Coord, u64)>,
     /// The Time Series pane's Zarr layer, and the series read at points (`zarr.series`), newest last.
     pub series_layer: String,
     pub series: Vec<Value>,
@@ -439,30 +442,44 @@ pub fn profile(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 .and_then(|v| v.as_array().and_then(|a| a.first().cloned()));
         }
     });
-    let Some(p) = app.ws.profile.clone() else { return };
-    let pts: Vec<(f64, f64)> = p["samples"]
-        .as_array()
-        .map(|a| a.iter().filter_map(|s| Some((s["distance"].as_f64()?, s["elevation"].as_f64()?))).collect())
-        .unwrap_or_default();
+    let Some(p) = app.ws.profile.clone() else {
+        app.ws.profile_cursor = None;
+        return;
+    };
+    let samples = profile_samples(&p);
+    let pts: Vec<(f64, f64)> = samples.iter().filter_map(|s| Some((s.distance, s.elevation?))).collect();
     if pts.len() < 2 {
+        app.ws.profile_cursor = None;
         return;
     }
     let (lo, hi) = (p["min"].as_f64().unwrap_or(0.0), p["max"].as_f64().unwrap_or(1.0).max(p["min"].as_f64().unwrap_or(0.0) + 1.0));
     let len = p["length"].as_f64().unwrap_or(1.0);
     // A degenerate profile still needs a plotting span; its reported length stays unchanged.
     let plot_len = if len > 0.0 { len } else { 1.0 };
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 150.0), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 150.0), Sense::hover());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, tl!("Elevation profile")));
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 4.0, t.canvas);
     let to = |(d, z): (f64, f64)| {
         pos2(
-            rect.min.x + 6.0 + (d / plot_len) as f32 * (rect.width() - 12.0),
+            rect.min.x + PROFILE_MARGIN + (d / plot_len) as f32 * (rect.width() - 2.0 * PROFILE_MARGIN),
             rect.max.y - 16.0 - ((z - lo) / (hi - lo)) as f32 * (rect.height() - 30.0),
         )
     };
     let line: Vec<egui::Pos2> = pts.iter().map(|p| to(*p)).collect();
     painter.add(egui::Shape::mesh(area_under(&line, rect.max.y - 16.0, t.accent.gamma_multiply(0.18))));
     painter.add(egui::Shape::line(line, egui::Stroke::new(2.0, t.accent)));
+    // The pointer over the chart: the sample nearest it, read out and, where it has a place, marked
+    // on the map (#2329).
+    let hovered = resp.hover_pos().filter(|at| at.x.is_finite() && rect.width() > 2.0 * PROFILE_MARGIN).and_then(|at| {
+        nearest_sample(&samples, f64::from((at.x - rect.min.x - PROFILE_MARGIN) / (rect.width() - 2.0 * PROFILE_MARGIN)) * plot_len)
+    });
+    let cursor = hovered.and_then(|s| s.at);
+    if app.ws.profile_cursor.map(|c| c.0) != cursor {
+        // The map is in the root viewport, and this pane can be in a window of its own.
+        ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+    }
+    app.ws.profile_cursor = cursor.map(|c| (c, ui.ctx().cumulative_frame_nr()));
     let fmt = |v: f64| crate::measure_units::elevation(v, app.ui.measurement_imperial);
     painter.text(rect.left_top() + vec2(6.0, 4.0), egui::Align2::LEFT_TOP, fmt(hi), regular(10.0), t.text_dim);
     painter.text(rect.left_bottom() + vec2(6.0, -4.0), egui::Align2::LEFT_BOTTOM, fmt(lo), regular(10.0), t.text_dim);
@@ -473,6 +490,24 @@ pub fn profile(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         regular(10.0),
         t.text_dim,
     );
+    if let Some(s) = hovered {
+        let x = to((s.distance, lo)).x;
+        painter.line_segment([pos2(x, rect.min.y + 16.0), pos2(x, rect.max.y - 16.0)], egui::Stroke::new(1.0, t.text_dim));
+        if let Some(z) = s.elevation {
+            painter.circle_filled(to((s.distance, z)), 3.5, t.accent);
+        }
+        let elevation = s.elevation.map_or_else(|| tl!("no data").to_string(), fmt);
+        painter.text(
+            pos2(rect.center().x, rect.min.y + 4.0),
+            egui::Align2::CENTER_TOP,
+            crate::i18n::fmt(
+                "Distance {distance} · elevation {elevation}",
+                &[("distance", &crate::measure_units::distance(s.distance, app.ui.measurement_imperial)), ("elevation", &elevation)],
+            ),
+            regular(10.0),
+            t.text,
+        );
+    }
     ui.label(
         egui::RichText::new(crate::i18n::fmt(
             "Length {length} · gain {gain} · loss {loss}",
@@ -608,6 +643,57 @@ fn series_progress(app: &mut RustGisApp, ui: &mut Ui) -> bool {
         }
     });
     true
+}
+
+/// The room left and right of the Profile pane's chart, in points.
+const PROFILE_MARGIN: f32 = 6.0;
+
+/// One sample of a profile (`profile.*`): its distance along the path, its elevation (none where
+/// the raster has no data) and its place, when it gives a finite longitude and latitude.
+struct ProfileSample {
+    distance: f64,
+    elevation: Option<f64>,
+    at: Option<rustgis_engine::geom::Coord>,
+}
+
+/// The samples of a profile's result that have a finite distance, in their order.
+fn profile_samples(profile: &Value) -> Vec<ProfileSample> {
+    let Some(rows) = profile["samples"].as_array() else { return Vec::new() };
+    rows.iter()
+        .filter_map(|s| {
+            let at = Option::zip(s["lon"].as_f64(), s["lat"].as_f64())
+                .map(|(lon, lat)| rustgis_engine::geom::Coord::new(lon, lat))
+                .filter(|c| c.is_finite());
+            Some(ProfileSample { distance: s["distance"].as_f64()?, elevation: s["elevation"].as_f64(), at })
+        })
+        .collect()
+}
+
+/// The sample nearest `distance` along the path (the earlier one at a tie); none for a distance
+/// that isn't a number or no samples.
+fn nearest_sample(samples: &[ProfileSample], distance: f64) -> Option<&ProfileSample> {
+    if distance.is_nan() {
+        return None;
+    }
+    samples.iter().min_by(|a, b| (a.distance - distance).abs().total_cmp(&(b.distance - distance).abs()))
+}
+
+/// The marker on the map for the profile sample the pointer is over on the Profile pane's chart.
+pub fn paint_cursor(
+    app: &RustGisApp,
+    p: &egui::Painter,
+    t: &Tokens,
+    to_screen: impl Fn(rustgis_engine::geom::Coord) -> Option<egui::Pos2>,
+) {
+    let Some((at, frame)) = app.ws.profile_cursor else { return };
+    // Set in this frame or the last: a pane that closed or a pointer that left stops it.
+    if frame.saturating_add(1) < p.ctx().cumulative_frame_nr() {
+        return;
+    }
+    let Some(sp) = to_screen(at) else { return };
+    p.circle_filled(sp, 2.5, t.accent);
+    p.circle_stroke(sp, 9.5, egui::Stroke::new(1.0, Color32::WHITE));
+    p.circle_stroke(sp, 8.0, egui::Stroke::new(2.0, t.accent));
 }
 
 /// The area between a profile's line and its base, as one quad (two triangles) per segment: a
@@ -1170,6 +1256,30 @@ mod tests {
             .sum();
         assert!((area - 1550.0).abs() < 1e-3, "{area}");
         assert!(area_under(&line[..1], 100.0, Color32::WHITE).vertices.is_empty());
+    }
+
+    /// The pointer's distance picks the nearest sample, the earlier at a tie, the ends past them.
+    #[test]
+    fn nearest_sample_picks_the_closest_distance() {
+        let at = rustgis_engine::geom::Coord::new(1.0, 2.0);
+        let samples = profile_samples(&json!({"samples": [
+            {"distance": 0, "lon": 1.0, "lat": 2.0, "elevation": 5},
+            {"distance": 100, "elevation": null},
+            {"distance": "far", "elevation": 1},
+            {"distance": 200, "lon": null, "lat": 2.0, "elevation": 7},
+        ]}));
+        // The one with no distance is left out; one with no place or elevation is kept.
+        assert_eq!(samples.iter().map(|s| s.distance).collect::<Vec<_>>(), [0.0, 100.0, 200.0]);
+        assert_eq!(samples.first().and_then(|s| s.at), Some(at));
+        assert!(samples.iter().skip(1).all(|s| s.at.is_none()));
+        let pick = |d: f64| nearest_sample(&samples, d).map(|s| s.distance);
+        assert_eq!(pick(40.0), Some(0.0));
+        assert_eq!(pick(50.0), Some(0.0), "a tie goes to the earlier sample");
+        assert_eq!(pick(160.0), Some(200.0));
+        assert_eq!((pick(-30.0), pick(9e9)), (Some(0.0), Some(200.0)));
+        assert_eq!(pick(f64::NAN), None);
+        assert_eq!(nearest_sample(&[], 1.0).map(|s| s.distance), None);
+        assert!(profile_samples(&json!({})).is_empty());
     }
 
     #[test]
