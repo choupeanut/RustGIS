@@ -1324,6 +1324,9 @@ pub(crate) fn read_grads_pack(name: &str, pack: &[u8]) -> Result<Raster, String>
     raster::grads::read_pack(pack, stem, raster::max_samples()).map_err(|e| format!("{name}: {e}"))
 }
 
+/// Why `"scaled"` does nothing for a GrADS descriptor fetched by address.
+pub(crate) const GRADS_SCALED_IGNORED: &str = "scaled was ignored: a GrADS grid's values are read as stored";
+
 /// A GrADS grid `r` of the descriptor `name` with the GeoTIFF the project keeps of it (the cells
 /// are all it keeps). Off the frame where the app reads the download there, so the frame doesn't
 /// write it.
@@ -2074,6 +2077,10 @@ pub(crate) fn add_named_bytes_read(
     // A GrADS descriptor with its data file, fetched by address (#3888): the grid read, kept as a GeoTIFF.
     // Only a download builds the pack: an upload of a descriptor alone stays refused ([`raster::grads::NEEDS_ITS_DATA`]).
     if fetched && rustgis_data::raster::grads::is_descriptor_name(&name) && rustgis_data::raster::grads::is_pack(&bytes) {
+        // Its values are read as stored, so `"scaled"` does nothing for it: said, as for other files.
+        if p.get("scaled").is_some_and(|v| !v.is_null()) {
+            s.notify(GRADS_SCALED_IGNORED, false);
+        }
         return add_grads_pack(s, p, &name, bytes, zoom, drawn);
     }
     // `"scaled"` is for a raster's bands: said ignored for anything else.

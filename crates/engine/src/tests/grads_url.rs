@@ -21,7 +21,9 @@ fn a_grads_descriptor_is_added_by_address_and_reopens() {
     let (base, asked) = serve_files(vec![("/r/S1.ctl?token=1".into(), RAIN.as_bytes().to_vec()), ("/r/S1.bin?token=1".into(), cells())]);
     let mut s = Session::new(Project::default());
     let mark = s.notice_mark();
-    let result = s.run("layer.addUrl", &json!({"url": format!("{base}/r/S1.ctl?token=1"), "layer": "rr", "crs": "EPSG:3857"})).unwrap();
+    let result = s
+        .run("layer.addUrl", &json!({"url": format!("{base}/r/S1.ctl?token=1"), "layer": "rr", "crs": "EPSG:3857", "scaled": true}))
+        .unwrap();
     let layer = s.map().layer(result["layer"].as_u64().unwrap() as u32).unwrap();
     let r = layer.raster.as_ref().unwrap().data.as_ref().unwrap();
     assert_eq!((r.width, r.height, r.value(0, 1, 0)), (4, 3, Some(603.0)));
@@ -51,6 +53,7 @@ fn a_grads_descriptor_is_added_by_address_and_reopens() {
         1,
         "{notices:?}"
     );
+    assert_eq!(said(&s, mark, crate::cmd::raster::GRADS_SCALED_IGNORED), 1, "{notices:?}");
     assert!(!notices.iter().any(|n| n.text.contains("token=1")), "{notices:?}");
 
     // Saved and opened again, it is read from the project's copy: nothing more is asked of the server.
