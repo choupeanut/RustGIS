@@ -813,12 +813,16 @@ impl GpkgSource {
         }
         let mut sql = format!("SELECT {} FROM {}", self.select_list(), quote(&self.table));
         let mut row_bound = 0;
+        // A stored record fits in the database's logical pages. Account for SQLite's per-field
+        // buffers, and for UTF-16 text and its UTF-8 conversion overlapping.
+        let copies = if workspace.is_none() {
+            1usize
+        } else {
+            let encoding = conn.pragma_query_value(None, "encoding", |row| row.get::<_, String>(0)).map_err(err)?;
+            if encoding.eq_ignore_ascii_case("utf-8") { 1 } else { 3 }
+        };
         let budget = if guarded {
             use std::fmt::Write;
-            let encoding = conn.pragma_query_value(None, "encoding", |row| row.get::<_, String>(0)).map_err(err)?;
-            // A stored record fits in the database's logical pages. Account for SQLite's
-            // per-field buffers, and for UTF-16 text and its UTF-8 conversion overlapping.
-            let copies = if encoding.eq_ignore_ascii_case("utf-8") { 1usize } else { 3 };
             row_bound = page_bytes.saturating_mul(copies).saturating_add(width.saturating_add(2).saturating_mul(64));
             // SQLite reads the length of stored text and blobs from the record header.
             // A cheap upper bound usually fits. Near the limit use the exact charge so
@@ -876,6 +880,10 @@ impl GpkgSource {
         let lengths = if guarded { 128usize.saturating_mul(width.saturating_add(2)) } else { 0 };
         let fixed = cache_bytes.saturating_add(counts).saturating_add(prepared_bytes).saturating_add(lengths);
         let mut rows = st.query([]).map_err(err)?;
+        // A whole read of a table the guard can't measure (a view, a generated geometry, a REAL
+        // column) can't see a value's size before SQLite holds it, so SQLite is told the largest
+        // value it may hold. It refuses a longer one (SQLITE_TOOBIG) before allocating it.
+        let capped = (workspace.is_some() && !guarded).then(SqliteRowBudget::default);
         crate::progress::begin(self.progress_total());
         loop {
             let preflight = |bytes: usize| {
@@ -896,10 +904,33 @@ impl GpkgSource {
                     budget.set_limit(row_bound, preflight)?;
                 }
             }
+            if let Some(capped) = &capped {
+                let room = if let Some(left) = workspace_left {
+                    let available = left();
+                    if available < fixed {
+                        preflight(0)?;
+                    }
+                    available.saturating_sub(fixed)
+                } else {
+                    capped.set_limit(i32::MAX as usize, preflight)?;
+                    capped.limit.load(Relaxed)
+                };
+                // Every cell of the row may be as long as the limit, so each gets its share of
+                // the allowance: the row can't take more than is left. The cost is that a value
+                // longer than that share is refused even when it alone would fit: about 25 MiB
+                // of 768 MiB for 30 columns. The refusal names the way out, as any past the
+                // budget does (filter or clip first, or raise the cap).
+                let cap = cell_cap(room, copies, width.saturating_add(2));
+                conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, cap).map_err(err)?;
+            }
             let r = match rows.next() {
                 Ok(Some(r)) => r,
                 Ok(None) => break,
                 Err(error) => {
+                    if capped.is_some() && matches!(&error, rusqlite::Error::SqliteFailure(e, _) if e.code == rusqlite::ErrorCode::TooBig) {
+                        // Asked with everything: SQLite refused a value the allowance can't hold.
+                        preflight(usize::MAX)?;
+                    }
                     if let Some(budget) = &budget {
                         let bytes = budget.rejected.load(Relaxed);
                         if bytes > 0 {
@@ -1031,6 +1062,13 @@ impl SqliteRowBudget {
         self.limit.store(limit, Relaxed);
         Ok(())
     }
+}
+
+/// The longest value SQLite may hold for one of a row's `cells` when `room` bytes are left for
+/// the row, `copies` of a text value being held at once (3 for a UTF-16 database, which SQLite
+/// converts). Never negative, as SQLite ignores a negative limit.
+fn cell_cap(room: usize, copies: usize, cells: usize) -> i32 {
+    i32::try_from(room / copies.max(1).saturating_mul(cells.max(1))).unwrap_or(i32::MAX)
 }
 
 /// How to fetch rows of `table` in a scan's order ([`RowOrder`]). Only "no such row" answers a
@@ -2071,6 +2109,121 @@ mod tests {
         assert!(super::can_guard_row_lengths(&conn, "stored", "geom").unwrap());
         assert!(!super::can_guard_row_lengths(&conn, "generated", "geom").unwrap());
         assert!(!super::can_guard_row_lengths(&conn, "computed", "geom").unwrap());
+    }
+
+    /// A one-point GeoPackage with a layer SQLite can't measure before it holds a value: a view and
+    /// a generated geometry (computed), or a REAL-affinity column holding a blob (stored). `cell`
+    /// is the size of the oversized value in bytes; `None` keeps ordinary values. Returns the folder (kept alive), the file and the layer.
+    fn unmeasured_fixture(kind: &str, cell: Option<usize>) -> (tempfile::TempDir, std::path::PathBuf, &'static str) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("points.gpkg");
+        let mut points = crate::Dataset::new("points", crate::GeometryType::Point, Vec::new());
+        points.push_next(Some(crate::Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))), Vec::new());
+        super::write(&points, &path).unwrap();
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        // The fixture changes tables only. The external writer has no spatial trigger functions.
+        writer.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false).unwrap();
+        let computed = cell.map_or_else(|| "geom".to_string(), |n| format!("zeroblob({n})"));
+        let point: Vec<u8> = writer.query_row("SELECT geom FROM points", [], |row| row.get(0)).unwrap();
+        let literal = point.iter().fold(String::from("x'"), |hex, byte| hex + &format!("{byte:02x}")) + "'";
+        let register = |name: &str| {
+            format!(
+                "INSERT INTO gpkg_contents(table_name, data_type, identifier, srs_id) VALUES ('{name}', 'features', '{name}', 4326);
+                 INSERT INTO gpkg_geometry_columns VALUES ('{name}', 'geom', 'POINT', 4326, 0, 0);"
+            )
+        };
+        let layer = match kind {
+            "view" => {
+                writer
+                    .execute_batch(&format!(
+                        "CREATE VIEW computed AS SELECT fid AS rowid, {computed} AS geom FROM points; {}",
+                        register("computed")
+                    ))
+                    .unwrap();
+                "computed"
+            }
+            "generated" => {
+                writer
+                    .execute_batch(&format!(
+                        "CREATE TABLE generated(id INTEGER PRIMARY KEY, geom BLOB GENERATED ALWAYS AS ({}) VIRTUAL);
+                         INSERT INTO generated DEFAULT VALUES; {}",
+                        if cell.is_some() { computed.as_str() } else { literal.as_str() },
+                        register("generated")
+                    ))
+                    .unwrap();
+                "generated"
+            }
+            _ => {
+                writer
+                    .execute_batch(&format!(
+                        "ALTER TABLE points ADD COLUMN measure double precision; UPDATE points SET measure = {};",
+                        cell.map_or_else(|| "1.5".to_string(), |n| format!("zeroblob({n})"))
+                    ))
+                    .unwrap();
+                "points"
+            }
+        };
+        drop(writer);
+        (dir, path, layer)
+    }
+
+    /// SQLite can't measure these values before it holds them, so the read gives it the largest
+    /// value the allowance left can hold: a value past it is refused before it is allocated, and
+    /// no workspace that held it is ever put to the budget.
+    #[test]
+    fn an_unmeasured_value_is_refused_before_sqlite_holds_it() {
+        use super::FeatureSource;
+        // (kind, the budget, the value's size)
+        let mut late = Vec::new();
+        for (kind, budget, cell) in [("view", 4usize << 20, 64usize << 20), ("generated", 4 << 20, 64 << 20), ("real", 40 << 20, 30 << 20)]
+        {
+            let (_dir, path, layer) = unmeasured_fixture(kind, Some(cell));
+            let source = super::GpkgSource::open(&path, Some(layer)).unwrap();
+            let last = std::cell::Cell::new(0usize);
+            let check = |bytes: usize| {
+                // The refusal of a value SQLite wouldn't hold asks with everything.
+                if bytes != usize::MAX {
+                    last.set(bytes);
+                }
+                if bytes > budget { Err(crate::DataError::Format("row budget".into())) } else { Ok(()) }
+            };
+            let error = source
+                .visit_whole_rows_with_workspace(&check, &|| budget, &mut |_, _| panic!("{kind}: an oversized row was returned"))
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(error.to_string(), crate::DataError::Format("row budget".into()).to_string(), "{kind}");
+            // Before the value is held the budget is asked about the page cache and the statement
+            // (the planning of the read asks about more than it keeps, so only the last ask counts);
+            // a workspace that held the cell is asked about after it.
+            if last.get() >= cell {
+                late.push(format!("{kind}: the last ask of the budget was {} bytes, after SQLite held the {cell}-byte value", last.get()));
+            }
+        }
+        assert!(late.is_empty(), "{late:?}");
+    }
+
+    /// Ordinary values on those layers read as they do without a budget, with nothing said.
+    #[test]
+    fn unmeasured_layers_within_the_budget_read_the_same() {
+        use super::FeatureSource;
+        for kind in ["view", "generated", "real"] {
+            let (_dir, path, layer) = unmeasured_fixture(kind, None);
+            let source = super::GpkgSource::open(&path, Some(layer)).unwrap();
+            let (loaded, report) = super::super::materialize_up_to(&source, 4 << 20, "row budget").unwrap();
+            let read = source.read(&super::Request::all()).unwrap();
+            assert_eq!(loaded.features.len(), 1, "{kind}");
+            assert_eq!(loaded.features.len(), read.features.len(), "{kind}");
+            assert!(report.messages.is_empty(), "{kind}: {:?}", report.messages);
+        }
+    }
+
+    #[test]
+    fn cell_cap_follows_the_allowance_left() {
+        assert_eq!(super::cell_cap(0, 1, 5), 0);
+        assert_eq!(super::cell_cap(usize::MAX, 1, 1), i32::MAX);
+        assert_eq!(super::cell_cap(1 << 20, 3, 4), (1 << 20) / 12);
+        // Neither a row without cells nor a copy count of 0 divides by zero.
+        assert_eq!(super::cell_cap(100, 0, 0), 100);
     }
 
     #[test]
