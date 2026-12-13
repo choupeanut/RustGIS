@@ -885,36 +885,34 @@ impl GpkgSource {
         // value it may hold. It refuses a longer one (SQLITE_TOOBIG) before allocating it.
         let capped = (workspace.is_some() && !guarded).then(SqliteRowBudget::default);
         crate::progress::begin(self.progress_total());
+        let preflight = |bytes: usize| {
+            if let Some(check) = workspace {
+                check(fixed.saturating_add(bytes))?;
+            }
+            Ok(())
+        };
+        // What the next row may take: the allowance left less `fixed`, asked again for each row
+        // because the column builder grows. Without `workspace_left` it is the most that
+        // `check` accepts, up to `upper` (`usize::MAX` for all of it).
+        let room_for_row = |state: &SqliteRowBudget, upper: usize| -> Result<usize> {
+            if let Some(left) = workspace_left {
+                let available = left();
+                if available < fixed {
+                    preflight(0)?;
+                }
+                Ok(available.saturating_sub(fixed))
+            } else {
+                state.set_limit(upper, preflight)?;
+                Ok(state.limit.load(Relaxed))
+            }
+        };
         loop {
-            let preflight = |bytes: usize| {
-                if let Some(check) = workspace {
-                    check(fixed.saturating_add(bytes))?;
-                }
-                Ok(())
-            };
             if let Some(budget) = &budget {
-                if let Some(left) = workspace_left {
-                    let available = left();
-                    if available < fixed {
-                        preflight(0)?;
-                    }
-                    let available = available.saturating_sub(fixed);
-                    budget.limit.store(if row_bound <= available { usize::MAX } else { available }, Relaxed);
-                } else {
-                    budget.set_limit(row_bound, preflight)?;
-                }
+                let room = room_for_row(budget, row_bound)?;
+                budget.limit.store(if row_bound <= room { usize::MAX } else { room }, Relaxed);
             }
             if let Some(capped) = &capped {
-                let room = if let Some(left) = workspace_left {
-                    let available = left();
-                    if available < fixed {
-                        preflight(0)?;
-                    }
-                    available.saturating_sub(fixed)
-                } else {
-                    capped.set_limit(i32::MAX as usize, preflight)?;
-                    capped.limit.load(Relaxed)
-                };
+                let room = room_for_row(capped, usize::try_from(SQLITE_LENGTH_MAX).unwrap_or(usize::MAX))?;
                 // Every cell of the row may be as long as the limit, so each gets its share of
                 // the allowance: the row can't take more than is left. The cost is that a value
                 // longer than that share is refused even when it alone would fit: about 25 MiB
@@ -1064,11 +1062,14 @@ impl SqliteRowBudget {
     }
 }
 
+/// SQLite's own greatest `SQLITE_LIMIT_LENGTH`: no cell is capped above it.
+const SQLITE_LENGTH_MAX: i32 = i32::MAX;
+
 /// The longest value SQLite may hold for one of a row's `cells` when `room` bytes are left for
 /// the row, `copies` of a text value being held at once (3 for a UTF-16 database, which SQLite
 /// converts). Never negative, as SQLite ignores a negative limit.
 fn cell_cap(room: usize, copies: usize, cells: usize) -> i32 {
-    i32::try_from(room / copies.max(1).saturating_mul(cells.max(1))).unwrap_or(i32::MAX)
+    i32::try_from(room / copies.max(1).saturating_mul(cells.max(1))).unwrap_or(SQLITE_LENGTH_MAX)
 }
 
 /// How to fetch rows of `table` in a scan's order ([`RowOrder`]). Only "no such row" answers a
@@ -2113,7 +2114,8 @@ mod tests {
 
     /// A one-point GeoPackage with a layer SQLite can't measure before it holds a value: a view and
     /// a generated geometry (computed), or a REAL-affinity column holding a blob (stored). `cell`
-    /// is the size of the oversized value in bytes; `None` keeps ordinary values. Returns the folder (kept alive), the file and the layer.
+    /// is the oversized value's size in bytes; `None` keeps ordinary values. Returns the folder
+    /// (kept alive), the file and the layer.
     fn unmeasured_fixture(kind: &str, cell: Option<usize>) -> (tempfile::TempDir, std::path::PathBuf, &'static str) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("points.gpkg");
@@ -2180,9 +2182,12 @@ mod tests {
             let (_dir, path, layer) = unmeasured_fixture(kind, Some(cell));
             let source = super::GpkgSource::open(&path, Some(layer)).unwrap();
             let last = std::cell::Cell::new(0usize);
+            let asked_all = std::cell::Cell::new(false);
             let check = |bytes: usize| {
                 // The refusal of a value SQLite wouldn't hold asks with everything.
-                if bytes != usize::MAX {
+                if bytes == usize::MAX {
+                    asked_all.set(true);
+                } else {
                     last.set(bytes);
                 }
                 if bytes > budget { Err(crate::DataError::Format("row budget".into())) } else { Ok(()) }
@@ -2192,6 +2197,7 @@ mod tests {
                 .unwrap()
                 .unwrap_err();
             assert_eq!(error.to_string(), crate::DataError::Format("row budget".into()).to_string(), "{kind}");
+            assert!(asked_all.get(), "{kind}: refused without SQLite's own TooBig");
             // Before the value is held the budget is asked about the page cache and the statement
             // (the planning of the read asks about more than it keeps, so only the last ask counts);
             // a workspace that held the cell is asked about after it.
@@ -2200,6 +2206,89 @@ mod tests {
             }
         }
         assert!(late.is_empty(), "{late:?}");
+    }
+
+    /// Without the allowance left (`visit_whole_rows`), the cap comes from what the check accepts.
+    #[test]
+    fn an_unmeasured_value_is_refused_when_the_allowance_left_is_not_given() {
+        use super::FeatureSource;
+        let (_dir, path, layer) = unmeasured_fixture("view", Some(64 << 20));
+        let source = super::GpkgSource::open(&path, Some(layer)).unwrap();
+        let asked_all = std::cell::Cell::new(false);
+        let check = |bytes: usize| {
+            asked_all.set(asked_all.get() || bytes == usize::MAX);
+            if bytes > 4 << 20 { Err(crate::DataError::Format("row budget".into())) } else { Ok(()) }
+        };
+        let error = source.visit_whole_rows(&check, &mut |_, _| panic!("an oversized row was returned")).unwrap().unwrap_err();
+        assert_eq!(error.to_string(), crate::DataError::Format("row budget".into()).to_string());
+        assert!(asked_all.get());
+    }
+
+    /// SQLite refuses a value longer than the cap and holds one of its length, so `cell_cap` is
+    /// the longest value a cell may have.
+    #[test]
+    fn a_value_of_the_cap_s_length_is_held() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let cap = super::cell_cap(3 << 20, 1, 2);
+        conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, cap).unwrap();
+        let length = |n: i32| conn.query_row(&format!("SELECT length(zeroblob({n}))"), [], |row| row.get::<_, i64>(0));
+        assert_eq!(length(cap).unwrap(), i64::from(cap));
+        assert!(length(cap + 1).is_err());
+    }
+
+    /// A GeoPackage copied into a UTF-16 database, which SQLite converts to UTF-8 as it reads:
+    /// the read takes three copies of a value into account, so the cap is a third of a UTF-8 one.
+    fn as_utf16(source: &std::path::Path) -> std::path::PathBuf {
+        use rusqlite::types::Value as Cell;
+        let path = source.with_file_name("utf16.gpkg");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.pragma_update(None, "encoding", "UTF-16le").unwrap();
+        // An attached database must share the encoding, so the rows are carried across by hand.
+        let from = rusqlite::Connection::open(source).unwrap();
+        let tables: Vec<(String, String)> = from
+            .prepare(
+                "SELECT name, sql FROM sqlite_master WHERE type IN ('table', 'view') AND sql NOT LIKE 'CREATE VIRTUAL%'
+                 AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'rtree_%' ORDER BY type DESC",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        for (name, sql) in &tables {
+            conn.execute_batch(sql).unwrap();
+            if sql.starts_with("CREATE VIEW") {
+                continue;
+            }
+            let mut select = from.prepare(&format!("SELECT * FROM \"{name}\"")).unwrap();
+            let marks = vec!["?"; select.column_count()].join(",");
+            let mut insert = conn.prepare(&format!("INSERT INTO \"{name}\" VALUES ({marks})")).unwrap();
+            let mut rows = select.query([]).unwrap();
+            while let Some(row) = rows.next().unwrap() {
+                let values: Vec<Cell> = (0..row.as_ref().column_count()).map(|k| row.get(k).unwrap()).collect();
+                insert.execute(rusqlite::params_from_iter(values)).unwrap();
+            }
+        }
+        assert_eq!(conn.pragma_query_value(None, "encoding", |row| row.get::<_, String>(0)).unwrap(), "UTF-16le");
+        path
+    }
+
+    /// A value under the cap is read; the same one is refused when the database is UTF-16, whose
+    /// cap is a third as long.
+    #[test]
+    fn a_value_under_the_cap_is_read_and_a_utf16_database_caps_it_lower() {
+        use super::FeatureSource;
+        // About 3.7 MiB of the 4 MiB is left for the row: 1.8 MiB a cell in UTF-8, 0.6 MiB in UTF-16.
+        let (_dir, path, layer) = unmeasured_fixture("view", Some(1 << 20));
+        let utf16 = as_utf16(&path);
+        let check = |bytes: usize| if bytes > 4 << 20 { Err(crate::DataError::Format("row budget".into())) } else { Ok(()) };
+        let read = |path: &std::path::Path| {
+            let source = super::GpkgSource::open(path, Some(layer)).unwrap();
+            source.visit_whole_rows_with_workspace(&check, &|| 4 << 20, &mut |_, _| Ok(())).unwrap()
+        };
+        assert!(read(&path).is_ok());
+        let refused = read(&utf16).unwrap_err();
+        assert_eq!(refused.to_string(), crate::DataError::Format("row budget".into()).to_string());
     }
 
     /// Ordinary values on those layers read as they do without a budget, with nothing said.
