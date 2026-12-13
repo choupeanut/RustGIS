@@ -973,6 +973,12 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
   **Whole-Read Memory** beside it sets the memory cap for a streamed feature layer
   [read whole a chunk at a time](data.md#large-files), on desktop and in the web app. A layer
   read whole in one piece isn't covered by it.
+- **Zoom**: **Settings › Zoom › Point Scale** sets the scale the map takes when it goes to one point:
+  a search result, a typed coordinate, **Zoom To Selection** or **Zoom To Layer** on a single point,
+  or a place with no extent. **Automatic** shows the point's neighbourhood. Choose 1:500 to 1:10,000
+  or type a scale (`ui.pointScale={"scale": 1000}`, `null` for Automatic). It is remembered for the
+  next start and isn't saved with a project; **By Coordinates** keeps the current scale unless you
+  give one, and a globe keeps the neighbourhood.
 - **Start-up**: **Settings › Start-up** sets what RustGIS opens with: **Start With** the World Atlas
   sample or a blank map, or, in the desktop app, **Last Project** (the `.rgis` project last opened
   or saved) or **Choose Project…** (one you pick once), the **Projection** the map opens in (a

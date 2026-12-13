@@ -325,7 +325,8 @@ fn contains_ci(t: &str, needle: &str) -> bool {
 pub fn go_to(s: &mut Session, hit: &Hit) -> CmdResult {
     match hit {
         Hit::Coordinate { lon, lat } => {
-            s.zoom_to(&around(Coord::new(*lon, *lat)));
+            let at = Coord::new(*lon, *lat);
+            s.zoom_to_point(at, &around(at));
             Ok(Value::Null)
         }
         Hit::Layer { id, name } => {
@@ -360,7 +361,11 @@ pub fn go_to(s: &mut Session, hit: &Hit) -> CmdResult {
             let e = s.map().layer(*layer).map(|l| l.rows_extent([*row])).unwrap_or_default();
             // A feature without a shape (a table row) is still selected.
             if !e.is_empty() {
-                s.zoom_to(&if e.width() == 0.0 && e.height() == 0.0 { around(e.center()) } else { e });
+                if e.width() == 0.0 && e.height() == 0.0 {
+                    s.zoom_to_point(e.center(), &around(e.center()));
+                } else {
+                    s.zoom_to(&e);
+                }
             }
             Ok(Value::Null)
         }
@@ -1389,5 +1394,115 @@ mod tests {
         assert!(search_cmd(&mut s, &json!({"query": "Tokyo", "go": 0.0})).is_ok());
         let e = search_cmd(&mut s, &json!({"query": "Tokyo", "go": -1.5})).err().unwrap_or_default();
         assert!(e.starts_with("go is"), "{e}");
+    }
+
+    /// A lone point goes to the Point Scale setting, not to a neighbourhood (#2894); with none set,
+    /// as before.
+    #[test]
+    fn going_to_a_lone_point_takes_the_point_scale() {
+        let run = |scale: Option<f64>| {
+            let mut s = Session::new(crate::sample::world_project());
+            s.view_size = (1000.0, 700.0);
+            s.set_point_scale(scale).unwrap();
+            search_cmd(&mut s, &json!({"query": "Tokyo", "go": true})).unwrap();
+            let at = s.map().layers.iter().find(|l| !l.selection.is_empty()).map(|l| l.rows_extent(l.selection.iter().copied()).center());
+            (s, at.unwrap())
+        };
+        let (automatic, tokyo) = run(None);
+        assert!(automatic.map().scale() > 10_000.0, "a neighbourhood: {}", automatic.map().scale());
+        let (s, _) = run(Some(1000.0));
+        let want = s.map().to_map(tokyo).unwrap();
+        let center = s.map().camera.center;
+        assert!((s.map().scale() - 1000.0).abs() < 0.5, "1:{}", s.map().scale());
+        assert!((center.x - want.x).abs() < 1e-6 && (center.y - want.y).abs() < 1e-6, "{center:?} {want:?}");
+    }
+
+    /// One point layer, one feature, at lon/lat.
+    fn one_point(s: &mut Session, lon: f64, lat: f64) -> u32 {
+        let mut ds = rustgis_data::Dataset::new("Lone", rustgis_data::GeometryType::Point, Vec::new());
+        ds.push(Some(rustgis_data::Geometry::Point(Coord::new(lon, lat))), Vec::new());
+        crate::cmd::layer::add_dataset(s, ds)
+    }
+
+    #[test]
+    fn zoom_to_selection_and_layer_take_a_lone_point_to_the_point_scale() {
+        let mut s = Session::new(crate::sample::world_project());
+        s.view_size = (1000.0, 700.0);
+        s.set_point_scale(Some(2500.0)).unwrap();
+        let id = one_point(&mut s, 10.0, 20.0);
+        s.run("layer.zoomTo", &json!({"layer": id})).unwrap();
+        assert!((s.map().scale() - 2500.0).abs() < 0.5, "layer: 1:{}", s.map().scale());
+        s.run("map.zoomFull", &json!({})).unwrap();
+        s.run("select.all", &json!({"layer": id})).unwrap();
+        s.run("select.zoomTo", &json!({})).unwrap();
+        assert!((s.map().scale() - 2500.0).abs() < 0.5, "selection: 1:{}", s.map().scale());
+        // More than one place is fitted, not taken to the setting.
+        s.run("map.zoomFull", &json!({})).unwrap();
+        s.run("layer.zoomTo", &json!({"layer": ["Cities", "Lone"]})).unwrap();
+        assert!(s.map().scale() > 100_000.0, "1:{}", s.map().scale());
+    }
+
+    #[test]
+    fn the_point_scale_refuses_what_is_not_a_scale() {
+        let mut s = Session::new(crate::sample::world_project());
+        s.set_point_scale(Some(1000.0)).unwrap();
+        for bad in [0.0, -5.0, 0.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX, 2e9] {
+            assert!(s.set_point_scale(Some(bad)).is_err(), "{bad}");
+            assert_eq!(s.point_scale(), Some(1000.0), "{bad}");
+        }
+        s.set_point_scale(Some(1.0)).unwrap();
+        s.set_point_scale(Some(1e9)).unwrap();
+        s.set_point_scale(None).unwrap();
+        assert_eq!(s.point_scale(), None);
+    }
+
+    #[test]
+    fn a_point_the_map_cannot_show_leaves_the_view_and_says_so() {
+        let mut s = Session::new(crate::sample::world_project());
+        s.view_size = (1000.0, 700.0);
+        s.set_point_scale(Some(1000.0)).unwrap();
+        let before = s.map().camera;
+        s.zoom_to_point(Coord::new(10.0, 89.0), &Extent::new(9.99, 88.99, 10.01, 89.01));
+        assert_eq!(s.map().camera, before);
+        assert!(s.notices.iter().any(|n| n.text.contains("beyond what the map's projection shows")), "{:?}", s.notices);
+    }
+
+    #[test]
+    fn a_globe_keeps_the_neighbourhood() {
+        let mut s = Session::new(crate::sample::world_project());
+        s.view_size = (1000.0, 700.0);
+        s.run("map.projection", &json!({"type": "globe"})).unwrap();
+        s.set_point_scale(Some(1000.0)).unwrap();
+        assert!(s.zoom_to_point(Coord::new(10.0, 20.0), &Extent::new(9.9, 19.9, 10.1, 20.1)));
+        let mut automatic = Session::new(crate::sample::world_project());
+        automatic.view_size = (1000.0, 700.0);
+        automatic.run("map.projection", &json!({"type": "globe"})).unwrap();
+        automatic.zoom_to(&Extent::new(9.9, 19.9, 10.1, 20.1));
+        assert_eq!(s.map().camera, automatic.map().camera);
+    }
+
+    #[test]
+    fn a_scale_the_camera_cannot_reach_is_said() {
+        let mut s = Session::new(crate::sample::world_project());
+        s.view_size = (1000.0, 700.0);
+        s.set_point_scale(Some(1000.0)).unwrap();
+        s.zoom_to_point(Coord::new(10.0, 20.0), &Extent::new(9.9, 19.9, 10.1, 20.1));
+        assert!(!s.notices.iter().any(|n| n.text.contains("can't zoom")), "{:?}", s.notices);
+        s.set_point_scale(Some(1e9)).unwrap();
+        s.zoom_to_point(Coord::new(10.0, 20.0), &Extent::new(9.9, 19.9, 10.1, 20.1));
+        assert!(s.notices.iter().any(|n| n.text.starts_with("The map can't zoom to 1:1000000000; it zoomed to 1:")), "{:?}", s.notices);
+    }
+
+    #[test]
+    fn a_place_without_an_extent_goes_to_the_point_scale() {
+        use crate::render::rustgis_tiles::geocode::Place;
+        let place = |bbox| Place { name: "Here".into(), lon: 10.0, lat: 20.0, bbox };
+        let mut s = Session::new(crate::sample::world_project());
+        s.view_size = (1000.0, 700.0);
+        s.set_point_scale(Some(1000.0)).unwrap();
+        crate::cmd::geocode::go_to_place(&mut s, &place(None));
+        assert!((s.map().scale() - 1000.0).abs() < 0.5, "1:{}", s.map().scale());
+        crate::cmd::geocode::go_to_place(&mut s, &place(Some([9.0, 19.0, 11.0, 21.0])));
+        assert!(s.map().scale() > 10_000.0, "1:{}", s.map().scale());
     }
 }
