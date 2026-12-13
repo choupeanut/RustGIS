@@ -978,7 +978,11 @@ impl GpkgSource {
                 // the row, so it is refused before SQLite holds it. The cap is not divided among
                 // the row's cells nor by the database's text encoding: a value that fits the
                 // budget reads as it did before, and the check after the row still measures the
-                // whole row (#4017).
+                // whole row (#4017). The cap is per value: a row of several unmeasured values,
+                // each under it, can hold up to that many times the room before the check after
+                // the row refuses it. Dividing the cap among them would refuse files that load
+                // today, which the maintainers ruled out; before the cap, any single value of
+                // any length was held.
                 conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, cell_cap(room)).map_err(err)?;
             }
             let r = match rows.next() {
@@ -2386,6 +2390,38 @@ mod tests {
             assert_eq!(loaded.features.len(), read.features.len(), "{kind}");
             assert!(report.messages.is_empty(), "{kind}: {:?}", report.messages);
         }
+    }
+
+    /// Several values under the cap in one row are each held, and the row is then refused by the
+    /// check after it, with the whole-read error: the cap bounds one value, not the row.
+    #[test]
+    fn a_row_of_several_values_under_the_cap_is_refused_after_the_row() {
+        use super::FeatureSource;
+        let (_dir, path, _) = unmeasured_fixture("view", None);
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false).unwrap();
+        let cell = 3usize << 20;
+        writer
+            .execute_batch(&format!(
+                "CREATE VIEW several AS SELECT fid AS rowid, geom, zeroblob({cell}) AS a, zeroblob({cell}) AS b, zeroblob({cell}) AS c FROM points;
+                 INSERT INTO gpkg_contents(table_name, data_type, identifier, srs_id) VALUES ('several', 'features', 'several', 4326);
+                 INSERT INTO gpkg_geometry_columns VALUES ('several', 'geom', 'POINT', 4326, 0, 0);"
+            ))
+            .unwrap();
+        drop(writer);
+        let budget = 8usize << 20;
+        let asked_all = std::cell::Cell::new(false);
+        let check = |bytes: usize| {
+            asked_all.set(asked_all.get() || bytes == usize::MAX);
+            if bytes > budget { Err(crate::DataError::Format("row budget".into())) } else { Ok(()) }
+        };
+        let source = super::GpkgSource::open(&path, Some("several")).unwrap();
+        let error = source
+            .visit_whole_rows_with_workspace(&check, &|| budget, &mut |_, _| panic!("a row past the budget was returned"))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.to_string(), crate::DataError::Format("row budget".into()).to_string());
+        assert!(!asked_all.get(), "each value is under the cap, so SQLite holds them and the check after the row refuses");
     }
 
     #[test]
