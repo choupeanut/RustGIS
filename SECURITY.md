@@ -55,7 +55,7 @@ command handle (and the web addresses a host `pick` returns) is limited to addin
 address as data and opening a project by its address. Under `?embed` the object is ignored
 altogether (`pick`, `save` and `onReady`), so nothing a page defines there can add a web address
 or open a project: the embedding page's messages stay the only way in, and a notice says when
-the page defined it.
+the page's `rustgisHost` has any of them as a function.
 
 ## What counts as a security problem
 

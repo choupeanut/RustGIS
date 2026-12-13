@@ -315,7 +315,7 @@ deployment of the Docker image) can supply the file picker and the save for the 
 server. Define `window.rustgisHost` in a script on the page itself, before the app's module
 starts. The members are optional and are read each time they are used; the app is unchanged
 when the object, or a member, is missing. Under `?embed` the whole object is ignored (`pick`,
-`save` and `onReady`), and a notice says so when the page defined it.
+`save` and `onReady`), and a notice says so when the page's `rustgisHost` has any of them as a function.
 
 ```html
 <script>

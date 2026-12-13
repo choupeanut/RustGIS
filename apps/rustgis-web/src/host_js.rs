@@ -122,8 +122,23 @@ pub fn call_pick(purpose: &str, many: bool) -> Option<Result<JsValue, JsValue>> 
     Some(pick.call1(&host_page, &options))
 }
 
-/// One entry of the host's answer, and the bytes it gave.
-fn read_entry(item: &JsValue) -> (Raw, Option<js_sys::Uint8Array>) {
+/// `length` of a typed array or buffer the host gave, read through `Reflect` (a getter that throws, in
+/// a subclass or a Proxy, is an error here, not an exception through this frame).
+fn length_of(value: &JsValue) -> Option<usize> {
+    let length = js_sys::Reflect::get(value, &"length".into()).ok()?.as_f64()?;
+    (length.is_finite() && length >= 0.0).then_some(length as usize)
+}
+
+/// A `Uint8Array` over the host's `ArrayBuffer`, made with `Reflect::construct` so a Proxy that passed
+/// the `instanceof` check and throws is an error.
+fn view_of(buffer: &JsValue) -> Option<js_sys::Uint8Array> {
+    let constructor = js_sys::Reflect::get(&js_sys::global(), &"Uint8Array".into()).ok()?.dyn_into::<js_sys::Function>().ok()?;
+    let view = js_sys::Reflect::construct(&constructor, &js_sys::Array::of1(buffer)).ok()?;
+    view.dyn_into::<js_sys::Uint8Array>().ok()
+}
+
+/// One entry of the host's answer, and the bytes it gave (with their length).
+fn read_entry(item: &JsValue) -> (Raw, Option<(js_sys::Uint8Array, usize)>) {
     let name = get(item, "name").and_then(|n| text(&n, host::MAX_NAME_INPUT));
     let url = get(item, "url").map(|u| text(&u, host::MAX_URL_BYTES as u32).unwrap_or_default());
     let (bytes, view) = match get(item, "bytes") {
@@ -131,11 +146,13 @@ fn read_entry(item: &JsValue) -> (Raw, Option<js_sys::Uint8Array>) {
         Some(value) => {
             let view = if let Some(array) = value.dyn_ref::<js_sys::Uint8Array>() {
                 Some(array.clone())
+            } else if value.is_instance_of::<js_sys::ArrayBuffer>() {
+                view_of(&value)
             } else {
-                value.dyn_ref::<js_sys::ArrayBuffer>().map(|buffer| js_sys::Uint8Array::new(buffer.as_ref()))
+                None
             };
-            match view {
-                Some(view) => (Bytes::Len(view.length() as usize), Some(view)),
+            match view.and_then(|view| length_of(&view).map(|length| (view, length))) {
+                Some((view, length)) => (Bytes::Len(length), Some((view, length))),
                 None => (Bytes::Bad, None),
             }
         }
@@ -207,9 +224,12 @@ pub async fn take_pick(
     }
     // The same size refusals as the browser's own picker, made before any bytes are copied into a
     // file: read_together makes them again on what is left.
-    let picked: Vec<(String, js_sys::Uint8Array)> =
-        plan.files.into_iter().filter_map(|(index, name)| views.get_mut(index)?.take().map(|view| (name, view))).collect();
-    let metadata: Vec<(String, f64)> = picked.iter().map(|(name, view)| (name.clone(), f64::from(view.length()))).collect();
+    let picked: Vec<(String, js_sys::Uint8Array, usize)> = plan
+        .files
+        .into_iter()
+        .filter_map(|(index, name)| views.get_mut(index)?.take().map(|(view, length)| (name, view, length)))
+        .collect();
+    let metadata: Vec<(String, f64)> = picked.iter().map(|(name, _, length)| (name.clone(), *length as f64)).collect();
     let markers = if mark.is_empty() || mark == rustgis_ui_egui::SHAPEFILE_PICK {
         crate::picker::cst_markers(metadata.iter().map(|(name, _)| name.clone()))
     } else {
@@ -221,7 +241,7 @@ pub async fn take_pick(
         note(notes, error, true);
     }
     let mut files = Vec::new();
-    for ((name, view), refused) in picked.into_iter().zip(refused) {
+    for ((name, view, _), refused) in picked.into_iter().zip(refused) {
         if refused {
             continue;
         }

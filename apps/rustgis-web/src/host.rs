@@ -309,10 +309,10 @@ pub(crate) const fn members_allowed(embedded: bool) -> bool {
     !embedded
 }
 
-/// What is said under `?embed` when the page defined `window.rustgisHost` anyway (`defined`): it is
-/// ignored. Nothing is said when it defined nothing, or outside `?embed`.
-pub(crate) fn ignored_under_embed(embedded: bool, defined: bool) -> Option<String> {
-    (!members_allowed(embedded) && defined)
+/// What is said under `?embed` when the page's `window.rustgisHost` has a function member
+/// (`present`) anyway: it is ignored. Nothing is said when it has none, or outside `?embed`.
+pub(crate) fn ignored_under_embed(embedded: bool, present: bool) -> Option<String> {
+    (!members_allowed(embedded) && present)
         .then(|| tl!("?embed ignores window.rustgisHost; the embedding page sends messages instead").to_string())
 }
 
@@ -485,14 +485,14 @@ mod tests {
     }
 
     #[test]
-    fn the_host_page_is_ignored_under_embed_and_it_says_so_once_it_is_defined() {
+    fn the_host_page_is_ignored_under_embed_and_it_says_so_when_it_has_a_function() {
         // The one gate every member (pick, save, onReady) goes through: an embedding page's messages are
         // the way in there, and a host pick's web addresses would run `ui.addUrl` outside `UI_EMBED`.
         assert!(members_allowed(false));
         assert!(!members_allowed(true));
         let said = "?embed ignores window.rustgisHost; the embedding page sends messages instead";
         assert_eq!(ignored_under_embed(true, true).as_deref(), Some(said));
-        // Nothing to say when the page defined nothing, and nothing is ignored outside ?embed.
+        // Nothing to say when no member is a function, and nothing is ignored outside ?embed.
         assert_eq!(ignored_under_embed(true, false), None);
         assert_eq!(ignored_under_embed(false, true), None);
         assert_eq!(ignored_under_embed(false, false), None);
@@ -544,27 +544,24 @@ mod tests {
         }
         assert!(data.iter().all(|e| *e == e.to_ascii_lowercase() && !e.starts_with('.')));
         assert_eq!(host_extensions("toolfile:tif,tiff"), ["tif", "tiff"]);
-        // Every picker whose browser dialog filters gives the host the dialog's own list.
-        for (purpose, word) in [
-            ("shortcuts", "shortcuts"),
-            ("script", "script"),
-            ("shapefile", "shapefile"),
-            ("qgisProject", "qgisProject"),
-            ("ramp", "ramp"),
-            ("layout", "layout"),
-            ("plugin", "plugin"),
-            ("text:3", "text"),
-            ("dxf:2", "dxf"),
-            ("picture", "picture"),
-            ("assistantPicture", "assistantPicture"),
-            ("marker:9", "marker"),
+        // Every picker whose browser dialog filters gives the host that dialog's list, pinned here as
+        // literals so a wrong arm in `picker::fixed_extensions` shows.
+        for (purpose, list) in [
+            ("shortcuts", &["json", "rgisshortcuts"][..]),
+            ("script", &["txt"]),
+            ("shapefile", &["shp", "dbf", "shx", "prj", "cpg", "cst", "zip"]),
+            ("qgisProject", &["qgs", "qgz"]),
+            ("ramp", &["rgisramp", "xml", "qml", "txt", "clr", "cpt"]),
+            ("layout", &["rgislayout"]),
+            ("plugin", &["rgplugin"]),
+            ("text:3", &["csv", "tsv", "txt", "dat", "gz", "xlsx", "xlsm", "xlsb", "xls", "ods"]),
+            ("dxf:2", &["dxf"]),
+            ("picture", &["png", "jpg", "jpeg"]),
+            ("assistantPicture", &["png", "jpg", "jpeg", "webp"]),
+            ("marker:9", &["png", "jpg", "jpeg", "svg"]),
         ] {
-            let list: Vec<String> = crate::picker::fixed_extensions(word).unwrap().iter().map(|e| e.to_string()).collect();
-            assert!(!list.is_empty(), "{purpose}");
             assert_eq!(host_extensions(purpose), list, "{purpose}");
         }
-        assert_eq!(host_extensions("script"), ["txt"]);
-        assert_eq!(host_extensions("dxf:2"), ["dxf"]);
         // A purpose the app has no filter for gives none.
         assert!(host_extensions("something new").is_empty());
         assert!(host_extensions("toolfile:").is_empty());
