@@ -4,13 +4,21 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast as _, JsValue};
 use wasm_bindgen_futures::JsFuture;
 
+use rustgis_ui_egui::i18n;
+
 use crate::host::{self, Bytes, HostCommand, HostQueue, Raw};
 use crate::parts::Notes;
+
+/// Whether this visit is inside another page (`?embed`), set once by [`set_embedded`].
+static EMBEDDED: AtomicBool = AtomicBool::new(false);
+/// The most UTF-16 units of a reason read from the host page; a longer one is cut before it is copied.
+const REASON_INPUT: u32 = 4 * host::MAX_REASON_CHARS as u32;
 
 /// Host commands waiting for the next frame.
 pub type Queue = Rc<RefCell<HostQueue>>;
@@ -28,8 +36,24 @@ fn note(notes: &Notes, text: String, error: bool) {
     notes.lock().unwrap_or_else(|e| e.into_inner()).push((text, error));
 }
 
-/// `window.rustgisHost` and its member `name`, when that is a function.
+/// Says whether this visit is inside another page (`?embed`), where the host page is ignored
+/// ([`host::members_allowed`]). Called before anything else here.
+pub fn set_embedded(embedded: bool) {
+    EMBEDDED.store(embedded, Ordering::Relaxed);
+}
+
+/// `window.rustgisHost` and its member `name`, when that is a function and the host page may be
+/// used. The one gate every call into the host page passes.
 fn member(name: &str) -> Option<(JsValue, js_sys::Function)> {
+    if !host::members_allowed(EMBEDDED.load(Ordering::Relaxed)) {
+        return None;
+    }
+    lookup(name)
+}
+
+/// `window.rustgisHost` and its member `name`, when that is a function, whether or not the page
+/// may be used.
+fn lookup(name: &str) -> Option<(JsValue, js_sys::Function)> {
     let window = web_sys::window()?;
     let host = js_sys::Reflect::get(&window, &"rustgisHost".into()).ok()?;
     if !host.is_object() {
@@ -44,6 +68,23 @@ fn get(object: &JsValue, key: &str) -> Option<JsValue> {
     js_sys::Reflect::get(object, &key.into()).ok().filter(|v| !v.is_undefined() && !v.is_null())
 }
 
+/// `value` as text: `None` when it isn't a string, and an empty string, without a copy, when it is
+/// longer than `max` UTF-16 units (never fewer than its bytes), which the callers refuse as they do
+/// an empty one.
+fn text(value: &JsValue, max: u32) -> Option<String> {
+    let string = value.dyn_ref::<js_sys::JsString>()?;
+    if string.length() > max {
+        return Some(String::new());
+    }
+    Some(string.as_string().unwrap_or_default())
+}
+
+/// The start of `value` as text, `None` when it isn't a string: at most [`REASON_INPUT`] units are copied.
+fn head(value: &JsValue) -> Option<String> {
+    let string = value.dyn_ref::<js_sys::JsString>()?;
+    string.substring(0, REASON_INPUT).as_string()
+}
+
 fn set(object: &js_sys::Object, key: &str, value: &JsValue) {
     // A plain object we made: setting a member can't fail.
     let _ = js_sys::Reflect::set(object, &key.into(), value);
@@ -51,7 +92,7 @@ fn set(object: &js_sys::Object, key: &str, value: &JsValue) {
 
 /// What a thrown or rejected value says: an `Error`'s message, else the value as text.
 fn reason(error: &JsValue) -> String {
-    let text = get(error, "message").and_then(|m| m.as_string()).or_else(|| error.as_string()).unwrap_or_default();
+    let text = get(error, "message").and_then(|m| head(&m)).or_else(|| head(error)).unwrap_or_default();
     host::short(&text)
 }
 
@@ -83,8 +124,8 @@ pub fn call_pick(purpose: &str, many: bool) -> Option<Result<JsValue, JsValue>> 
 
 /// One entry of the host's answer, and the bytes it gave.
 fn read_entry(item: &JsValue) -> (Raw, Option<js_sys::Uint8Array>) {
-    let name = get(item, "name").and_then(|n| n.as_string());
-    let url = get(item, "url").map(|u| u.as_string().unwrap_or_default());
+    let name = get(item, "name").and_then(|n| text(&n, host::MAX_NAME_INPUT));
+    let url = get(item, "url").map(|u| text(&u, host::MAX_URL_BYTES as u32).unwrap_or_default());
     let (bytes, view) = match get(item, "bytes") {
         None => (Bytes::Missing, None),
         Some(value) => {
@@ -129,15 +170,24 @@ pub async fn take_pick(
     if answer.is_null() || answer.is_undefined() {
         return Taken::Fallthrough;
     }
-    if !js_sys::Array::is_array(&answer) {
+    // Read through `Reflect`, which reports a throwing getter or Proxy trap as an error: a call that
+    // throws unwinds through this frame instead.
+    let total = if answer.dyn_ref::<js_sys::Array>().is_some() {
+        js_sys::Reflect::get(&answer, &"length".into()).ok().and_then(|n| n.as_f64()).filter(|n| n.is_finite() && *n >= 0.0)
+    } else {
+        None
+    };
+    let Some(total) = total.map(|n| n as usize) else {
         note(notes, host::bad_answer(), true);
         return Taken::Files(Vec::new());
-    }
-    let list: js_sys::Array = answer.unchecked_into();
-    let total = list.length() as usize;
+    };
     let (mut raws, mut views) = (Vec::new(), Vec::new());
     for index in 0..total.min(host::MAX_ENTRIES) {
-        let (raw, view) = read_entry(&list.get(index as u32));
+        let Ok(item) = js_sys::Reflect::get(&answer, &JsValue::from_f64(index as f64)) else {
+            note(notes, host::bad_answer(), true);
+            return Taken::Files(Vec::new());
+        };
+        let (raw, view) = read_entry(&item);
         raws.push(raw);
         views.push(view);
     }
@@ -179,7 +229,7 @@ pub async fn take_pick(
         parts.push(&view);
         match web_sys::File::new_with_u8_array_sequence(&parts, &name) {
             Ok(file) => files.push(file),
-            Err(error) => note(notes, format!("{name}: {}", reason(&error)), true),
+            Err(error) => note(notes, i18n::fmt("{name}: {reason}", &[("name", &name), ("reason", &reason(&error))]), true),
         }
     }
     Taken::Files(files)
@@ -202,21 +252,22 @@ pub async fn saved(call: JsValue) -> Result<Option<bool>, String> {
 }
 
 /// Gives the host page's `onReady` its command handle, once the app has started, and returns what
-/// to say. Never under `?embed`.
-pub fn ready(embedded: bool, queue: &Queue, ctx: &egui::Context) -> Vec<(String, bool)> {
+/// to say. Under `?embed` nothing of the host page is used: it is said to be ignored when the page
+/// defined any of it.
+pub fn ready(queue: &Queue, ctx: &egui::Context, notes: &Notes) -> Vec<(String, bool)> {
+    if EMBEDDED.load(Ordering::Relaxed) {
+        let defined = ["pick", "save", "onReady"].into_iter().any(|name| lookup(name).is_some());
+        return host::ignored_under_embed(true, defined).map(|said| (said, false)).into_iter().collect();
+    }
     let Some((host_page, on_ready)) = member("onReady") else {
         return Vec::new();
     };
-    if !host::command_handle_allowed(embedded) {
-        return vec![(host::embed_refusal(), false)];
-    }
     let api = js_sys::Object::new();
     let method = |name: &'static str, make: fn(&str, Option<&str>) -> Option<HostCommand>| {
         let (queue, ctx) = (queue.clone(), ctx.clone());
         let closure = Closure::<dyn FnMut(JsValue, JsValue) -> Result<(), JsValue>>::new(move |url: JsValue, name_arg: JsValue| {
-            let command = url
-                .as_string()
-                .and_then(|url| make(&url, name_arg.as_string().as_deref()))
+            let command = text(&url, host::MAX_URL_BYTES as u32)
+                .and_then(|url| make(&url, text(&name_arg, host::MAX_NAME_INPUT).as_deref()))
                 .ok_or_else(|| js_sys::Error::new(&format!("{name} needs a url (text, at most {} bytes)", host::MAX_URL_BYTES)))?;
             queue
                 .borrow_mut()
@@ -232,7 +283,19 @@ pub fn ready(embedded: bool, queue: &Queue, ctx: &egui::Context) -> Vec<(String,
     method("addUrl", |url, name| HostCommand::add_url(url, name));
     method("openProjectUrl", |url, _| HostCommand::open_project(url));
     match on_ready.call1(&host_page, &api) {
-        Ok(_) => Vec::new(),
+        Ok(returned) => {
+            // An `async` onReady that fails rejects instead of throwing.
+            if returned.is_object() && get(&returned, "then").is_some_and(|then| then.is_function()) {
+                let (notes, ctx) = (notes.clone(), ctx.clone());
+                wasm_bindgen_futures::spawn_local(async move {
+                    if let Err(error) = JsFuture::from(js_sys::Promise::resolve(&returned)).await {
+                        note(&notes, host::ready_failed(&reason(&error)), true);
+                        ctx.request_repaint();
+                    }
+                });
+            }
+            Vec::new()
+        }
         Err(error) => vec![(host::ready_failed(&reason(&error)), true)],
     }
 }

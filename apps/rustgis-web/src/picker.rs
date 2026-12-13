@@ -100,6 +100,39 @@ pub(crate) fn data_extensions() -> Vec<&'static str> {
         .collect()
 }
 
+/// A Shapefile's parts, picked together or zipped.
+pub(crate) const SHAPEFILE_EXTS: &[&str] = &["shp", "dbf", "shx", "prj", "cpg", "cst", "zip"];
+pub(crate) const SHORTCUT_EXTS: &[&str] = &["json", "rgisshortcuts"];
+pub(crate) const SCRIPT_EXTS: &[&str] = &["txt"];
+pub(crate) const QGIS_PROJECT_EXTS: &[&str] = &["qgs", "qgz"];
+pub(crate) const RAMP_EXTS: &[&str] = &["rgisramp", "xml", "qml", "txt", "clr", "cpt"];
+pub(crate) const LAYOUT_EXTS: &[&str] = &["rgislayout"];
+pub(crate) const PLUGIN_EXTS: &[&str] = &["rgplugin"];
+pub(crate) const DELIMITED_EXTS: &[&str] = &["csv", "tsv", "txt", "dat", "gz", "xlsx", "xlsm", "xlsb", "xls", "ods"];
+pub(crate) const DXF_EXTS: &[&str] = &["dxf"];
+pub(crate) const PICTURE_EXTS: &[&str] = &["png", "jpg", "jpeg"];
+
+/// The fixed extension list of a picker's dialog, by the word `host::host_purpose` gives its
+/// purpose: what the browser's dialog and the host page's own picker are both given, so the two
+/// can't differ. `None` for those with another source (`data`, `toolfile`, `filter_extensions`).
+pub(crate) fn fixed_extensions(word: &str) -> Option<&'static [&'static str]> {
+    match word {
+        "shapefile" => Some(SHAPEFILE_EXTS),
+        "shortcuts" => Some(SHORTCUT_EXTS),
+        "script" => Some(SCRIPT_EXTS),
+        "qgisProject" => Some(QGIS_PROJECT_EXTS),
+        "ramp" => Some(RAMP_EXTS),
+        "layout" => Some(LAYOUT_EXTS),
+        "plugin" => Some(PLUGIN_EXTS),
+        "text" => Some(DELIMITED_EXTS),
+        "dxf" => Some(DXF_EXTS),
+        "picture" => Some(PICTURE_EXTS),
+        "assistantPicture" => Some(rustgis_ui_egui::rustgis_assistant::attach::EXTENSIONS),
+        "marker" => Some(rustgis_ui_egui::MARKER_EXTENSIONS),
+        _ => None,
+    }
+}
+
 /// Returns the static extension filter list for a named picker `purpose`, when it uses one.
 pub(crate) fn filter_extensions(purpose: &str) -> Option<&'static [&'static str]> {
     match purpose {

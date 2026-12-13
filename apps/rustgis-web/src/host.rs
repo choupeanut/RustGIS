@@ -5,7 +5,8 @@
 //! module starts, with any of: `pick({purpose, extensions, multiple})` (Open and Add Data),
 //! `save({name, bytes})` (Save, Save As and every export) and `onReady(api)` (a handle to add a web
 //! address or open a project by its address). The members are read at each call; a missing one
-//! leaves the browser's own dialog and download as they are. The contract is in
+//! leaves the browser's own dialog and download as they are, and under `?embed` all are ignored
+//! ([`members_allowed`]). The contract is in
 //! `docs/installation.md`.
 
 use std::collections::VecDeque;
@@ -14,19 +15,23 @@ use rustgis_ui_egui::{i18n, tl};
 use serde_json::{Value, json};
 
 /// The most entries of a host's answer to `pick` that are looked at.
-pub const MAX_ENTRIES: usize = 256;
+pub(crate) const MAX_ENTRIES: usize = 256;
 /// The longest web address taken from the host page.
-pub const MAX_URL_BYTES: usize = 8 * 1024;
+pub(crate) const MAX_URL_BYTES: usize = 8 * 1024;
+/// The most UTF-16 units of a name read from the host page before it is copied: a path may lead
+/// to the file name, which is what is kept.
+#[cfg(target_arch = "wasm32")]
+pub(crate) const MAX_NAME_INPUT: u32 = 4096;
 /// The longest file name taken from the host page.
-pub const MAX_NAME_BYTES: usize = 255;
+pub(crate) const MAX_NAME_BYTES: usize = 255;
 /// The most host commands waiting for the next frame.
-pub const MAX_QUEUE: usize = 64;
+pub(crate) const MAX_QUEUE: usize = 64;
 /// The longest reason from the host page put into a notice.
-pub const MAX_REASON_CHARS: usize = 200;
+pub(crate) const MAX_REASON_CHARS: usize = 200;
 
 /// What the host page gave for one picked file; its bytes never enter this module.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Bytes {
+pub(crate) enum Bytes {
     /// No `bytes` member.
     Missing,
     /// A `Uint8Array` or an `ArrayBuffer` of this many bytes.
@@ -37,7 +42,7 @@ pub enum Bytes {
 
 /// One entry of the host's answer to `pick`: `{name, bytes}` or `{name, url}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Raw {
+pub(crate) struct Raw {
     pub name: Option<String>,
     pub bytes: Bytes,
     /// A `url` that isn't text is given as an empty one.
@@ -47,7 +52,7 @@ pub struct Raw {
 /// A command the host page asked for: one of two fixed `ui.*` commands, with none of the
 /// parameters that would widen what they do. Neither is in `embed::UI_EMBED`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HostCommand {
+pub(crate) enum HostCommand {
     /// `ui.addUrl`: data by its web address.
     AddUrl { url: String, name: Option<String> },
     /// `ui.openUrl`: a project by its web address.
@@ -56,24 +61,24 @@ pub enum HostCommand {
 
 impl HostCommand {
     /// `ui.addUrl` on `url`, when it is a usable address.
-    pub fn add_url(url: &str, name: Option<&str>) -> Option<HostCommand> {
+    pub(crate) fn add_url(url: &str, name: Option<&str>) -> Option<HostCommand> {
         Some(HostCommand::AddUrl { url: clean_url(url)?, name: name.and_then(clean_name) })
     }
 
     /// `ui.openUrl` on `url`, when it is a usable address.
-    pub fn open_project(url: &str) -> Option<HostCommand> {
+    pub(crate) fn open_project(url: &str) -> Option<HostCommand> {
         Some(HostCommand::OpenProject { url: clean_url(url)? })
     }
 
     /// The web address.
-    pub fn url(&self) -> &str {
+    pub(crate) fn url(&self) -> &str {
         match self {
             HostCommand::AddUrl { url, .. } | HostCommand::OpenProject { url } => url,
         }
     }
 
     /// The command to run and its parameters.
-    pub fn command(&self) -> (&'static str, Value) {
+    pub(crate) fn command(&self) -> (&'static str, Value) {
         match self {
             HostCommand::AddUrl { url, name } => {
                 let mut params = json!({"url": url, "zoom": true});
@@ -87,7 +92,7 @@ impl HostCommand {
     }
 
     /// The same command with its address made absolute by `resolve` (the page's, for a relative one).
-    pub fn resolved(self, resolve: impl Fn(&str) -> String) -> HostCommand {
+    pub(crate) fn resolved(self, resolve: impl Fn(&str) -> String) -> HostCommand {
         match self {
             HostCommand::AddUrl { url, name } => HostCommand::AddUrl { url: resolve(&url), name },
             HostCommand::OpenProject { url } => HostCommand::OpenProject { url: resolve(&url) },
@@ -97,13 +102,13 @@ impl HostCommand {
 
 /// Host commands waiting for the next frame, oldest first.
 #[derive(Default)]
-pub struct HostQueue {
+pub(crate) struct HostQueue {
     waiting: VecDeque<HostCommand>,
 }
 
 impl HostQueue {
     /// Queues a command; the command is given back when [`MAX_QUEUE`] are already waiting.
-    pub fn push(&mut self, command: HostCommand) -> Result<(), HostCommand> {
+    pub(crate) fn push(&mut self, command: HostCommand) -> Result<(), HostCommand> {
         if self.waiting.len() >= MAX_QUEUE {
             return Err(command);
         }
@@ -112,14 +117,14 @@ impl HostQueue {
     }
 
     /// Everything waiting, oldest first.
-    pub fn take(&mut self) -> Vec<HostCommand> {
+    pub(crate) fn take(&mut self) -> Vec<HostCommand> {
         self.waiting.drain(..).collect()
     }
 }
 
 /// What to do with a host's answer to `pick`.
 #[derive(Debug, Default, PartialEq)]
-pub struct Plan {
+pub(crate) struct Plan {
     /// Entries (their index in the answer, and their cleaned name) to read as files.
     pub files: Vec<(usize, String)>,
     /// Web addresses to add or open.
@@ -130,7 +135,7 @@ pub struct Plan {
 
 /// The app's purpose for a pick in the words the host page is given: the id after `dxf:`,
 /// `text:` and `marker:` is the app's own, and a tool file's extensions come out separately.
-pub fn host_purpose(purpose: &str) -> (&str, Vec<String>) {
+pub(crate) fn host_purpose(purpose: &str) -> (&str, Vec<String>) {
     if let Some(exts) = purpose.strip_prefix(rustgis_ui_egui::TOOL_FILE_PURPOSE) {
         let exts = exts.split(',').map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase()).filter(|e| !e.is_empty());
         return ("toolfile", exts.collect());
@@ -145,12 +150,15 @@ pub fn host_purpose(purpose: &str) -> (&str, Vec<String>) {
 
 /// The extensions the browser's dialog would offer for `purpose`, lowercase and without dots, for
 /// the host's own picker; empty where the app has no list (the host shows every file).
-pub fn host_extensions(purpose: &str) -> Vec<String> {
+pub(crate) fn host_extensions(purpose: &str) -> Vec<String> {
     let (word, tool) = host_purpose(purpose);
     let list: Vec<&str> = match word {
         "toolfile" => return tool,
         "data" => crate::picker::data_extensions(),
-        other => crate::picker::filter_extensions(other).map(<[_]>::to_vec).unwrap_or_default(),
+        other => crate::picker::fixed_extensions(other)
+            .or_else(|| crate::picker::filter_extensions(other))
+            .map(<[_]>::to_vec)
+            .unwrap_or_default(),
     };
     list.into_iter().map(str::to_ascii_lowercase).collect()
 }
@@ -164,7 +172,7 @@ fn clean_name(name: &str) -> Option<String> {
 
 /// A web address from the host page: trimmed, not empty, not longer than [`MAX_URL_BYTES`], no
 /// control characters.
-pub fn clean_url(url: &str) -> Option<String> {
+pub(crate) fn clean_url(url: &str) -> Option<String> {
     let url = url.trim();
     let usable = !url.is_empty() && url.len() <= MAX_URL_BYTES && !url.chars().any(char::is_control);
     usable.then(|| url.to_string())
@@ -172,7 +180,7 @@ pub fn clean_url(url: &str) -> Option<String> {
 
 /// Sorts a host's answer to `pick` for `purpose` (as [`host_purpose`] names it). `raw` holds the
 /// entries read, `total` how many the answer has.
-pub fn plan(raw: &[Raw], total: usize, purpose: &str, multiple: bool) -> Plan {
+pub(crate) fn plan(raw: &[Raw], total: usize, purpose: &str, multiple: bool) -> Plan {
     enum Item {
         File(usize, String),
         Url(HostCommand),
@@ -218,13 +226,12 @@ pub fn plan(raw: &[Raw], total: usize, purpose: &str, multiple: bool) -> Plan {
     }
     let over = total.saturating_sub(taken);
     if over > 0 {
-        notes.push((
-            i18n::fmt(
-                "{n} files from the host page were left out: at most {max} are taken at once",
-                &[("n", &over.to_string()), ("max", &MAX_ENTRIES.to_string())],
-            ),
-            false,
-        ));
+        let template = if over == 1 {
+            "{n} file from the host page was left out: at most {max} are taken at once"
+        } else {
+            "{n} files from the host page were left out: at most {max} are taken at once"
+        };
+        notes.push((i18n::fmt(template, &[("n", &over.to_string()), ("max", &MAX_ENTRIES.to_string())]), false));
     }
     let mut plan = Plan { notes, ..Plan::default() };
     for item in usable {
@@ -237,7 +244,7 @@ pub fn plan(raw: &[Raw], total: usize, purpose: &str, multiple: bool) -> Plan {
 }
 
 /// A reason from the host page for a notice: its first [`MAX_REASON_CHARS`] characters.
-pub fn short(reason: &str) -> String {
+pub(crate) fn short(reason: &str) -> String {
     let reason = reason.trim();
     if reason.is_empty() {
         return tl!("unknown error").to_string();
@@ -248,31 +255,33 @@ pub fn short(reason: &str) -> String {
 }
 
 /// The host's `pick` was refused or threw.
-pub fn pick_failed(reason: &str) -> String {
+pub(crate) fn pick_failed(reason: &str) -> String {
     i18n::fmt("The host page couldn't pick files: {reason}", &[("reason", &short(reason))])
 }
 
 /// The host's answer to `pick` is neither a list nor `null`.
-pub fn bad_answer() -> String {
+pub(crate) fn bad_answer() -> String {
     tl!("The host page's answer to pick must be a list of files, or null").to_string()
 }
 
 /// Web addresses from the host page that found [`MAX_QUEUE`] commands already waiting.
-pub fn queue_full(n: usize) -> String {
-    i18n::fmt(
-        "{n} web addresses from the host page were left out: {max} are already waiting",
-        &[("n", &n.to_string()), ("max", &MAX_QUEUE.to_string())],
-    )
+pub(crate) fn queue_full(n: usize) -> String {
+    let template = if n == 1 {
+        "{n} web address from the host page was left out: {max} are already waiting"
+    } else {
+        "{n} web addresses from the host page were left out: {max} are already waiting"
+    };
+    i18n::fmt(template, &[("n", &n.to_string()), ("max", &MAX_QUEUE.to_string())])
 }
 
 /// The host's `save` was refused or threw.
-pub fn save_failed(name: &str, reason: &str) -> String {
+pub(crate) fn save_failed(name: &str, reason: &str) -> String {
     i18n::fmt("The host page couldn't save {name}: {reason}", &[("name", name), ("reason", &short(reason))])
 }
 
 /// What follows the host's `save`.
 #[derive(Debug, PartialEq, Eq)]
-pub enum SaveStep {
+pub(crate) enum SaveStep {
     /// The host stored the file; this is said.
     Stored(String),
     /// The host left it to the browser: download it.
@@ -283,7 +292,7 @@ pub enum SaveStep {
 
 /// Reads the host's answer to `save`: its value when `true` or `false` (`None` for anything else),
 /// or the reason it was refused. Only `true` means stored.
-pub fn save_step(answer: Result<Option<bool>, String>, name: &str) -> SaveStep {
+pub(crate) fn save_step(answer: Result<Option<bool>, String>, name: &str) -> SaveStep {
     match answer {
         Ok(Some(true)) => SaveStep::Stored(i18n::fmt("Saved by the host page: {name}", &[("name", name)])),
         Ok(_) => SaveStep::Fallthrough,
@@ -291,19 +300,24 @@ pub fn save_step(answer: Result<Option<bool>, String>, name: &str) -> SaveStep {
     }
 }
 
-/// Whether the host page may be given a command handle: never inside another page (`?embed`),
-/// whose messages are the way in there.
-pub const fn command_handle_allowed(embedded: bool) -> bool {
+/// Whether the host page's `window.rustgisHost` is used at all: never inside another page
+/// (`?embed`), whose messages are the way in there. A host pick's web addresses would run
+/// `ui.addUrl`, which `embed::UI_EMBED` and the startup links refuse an embedding page, and the
+/// page that frames the app is not the page that hosts it. Every member (`pick`, `save`,
+/// `onReady`) goes through this one gate (`host_js::member`).
+pub(crate) const fn members_allowed(embedded: bool) -> bool {
     !embedded
 }
 
-/// Said instead of calling `onReady` under `?embed`.
-pub fn embed_refusal() -> String {
-    tl!("?embed gives rustgisHost.onReady no command handle; the embedding page sends messages instead").to_string()
+/// What is said under `?embed` when the page defined `window.rustgisHost` anyway (`defined`): it is
+/// ignored. Nothing is said when it defined nothing, or outside `?embed`.
+pub(crate) fn ignored_under_embed(embedded: bool, defined: bool) -> Option<String> {
+    (!members_allowed(embedded) && defined)
+        .then(|| tl!("?embed ignores window.rustgisHost; the embedding page sends messages instead").to_string())
 }
 
 /// The host's `onReady` threw.
-pub fn ready_failed(reason: &str) -> String {
+pub(crate) fn ready_failed(reason: &str) -> String {
     i18n::fmt("rustgisHost.onReady failed: {reason}", &[("reason", &short(reason))])
 }
 
@@ -425,7 +439,7 @@ mod tests {
         assert_eq!(over.files.len(), MAX_ENTRIES);
         assert_eq!(texts(&over), ["5 files from the host page were left out: at most 256 are taken at once"]);
         let unread = plan(&raw[..MAX_ENTRIES], MAX_ENTRIES + 1, "data", true);
-        assert_eq!(texts(&unread), ["1 files from the host page were left out: at most 256 are taken at once"]);
+        assert_eq!(texts(&unread), ["1 file from the host page was left out: at most 256 are taken at once"]);
     }
 
     #[test]
@@ -467,13 +481,21 @@ mod tests {
         assert!(queue.take().is_empty());
         assert!(queue.push(command(0)).is_ok(), "room again once taken");
         assert_eq!(queue_full(3), "3 web addresses from the host page were left out: 64 are already waiting");
+        assert_eq!(queue_full(1), "1 web address from the host page was left out: 64 are already waiting");
     }
 
     #[test]
-    fn the_command_handle_is_refused_under_embed() {
-        assert!(command_handle_allowed(false));
-        assert!(!command_handle_allowed(true));
-        assert_eq!(embed_refusal(), "?embed gives rustgisHost.onReady no command handle; the embedding page sends messages instead");
+    fn the_host_page_is_ignored_under_embed_and_it_says_so_once_it_is_defined() {
+        // The one gate every member (pick, save, onReady) goes through: an embedding page's messages are
+        // the way in there, and a host pick's web addresses would run `ui.addUrl` outside `UI_EMBED`.
+        assert!(members_allowed(false));
+        assert!(!members_allowed(true));
+        let said = "?embed ignores window.rustgisHost; the embedding page sends messages instead";
+        assert_eq!(ignored_under_embed(true, true).as_deref(), Some(said));
+        // Nothing to say when the page defined nothing, and nothing is ignored outside ?embed.
+        assert_eq!(ignored_under_embed(true, false), None);
+        assert_eq!(ignored_under_embed(false, true), None);
+        assert_eq!(ignored_under_embed(false, false), None);
         assert_eq!(ready_failed("boom"), "rustgisHost.onReady failed: boom");
     }
 
@@ -522,7 +544,29 @@ mod tests {
         }
         assert!(data.iter().all(|e| *e == e.to_ascii_lowercase() && !e.starts_with('.')));
         assert_eq!(host_extensions("toolfile:tif,tiff"), ["tif", "tiff"]);
-        assert!(host_extensions("script").is_empty());
-        assert!(host_extensions("dxf:2").is_empty());
+        // Every picker whose browser dialog filters gives the host the dialog's own list.
+        for (purpose, word) in [
+            ("shortcuts", "shortcuts"),
+            ("script", "script"),
+            ("shapefile", "shapefile"),
+            ("qgisProject", "qgisProject"),
+            ("ramp", "ramp"),
+            ("layout", "layout"),
+            ("plugin", "plugin"),
+            ("text:3", "text"),
+            ("dxf:2", "dxf"),
+            ("picture", "picture"),
+            ("assistantPicture", "assistantPicture"),
+            ("marker:9", "marker"),
+        ] {
+            let list: Vec<String> = crate::picker::fixed_extensions(word).unwrap().iter().map(|e| e.to_string()).collect();
+            assert!(!list.is_empty(), "{purpose}");
+            assert_eq!(host_extensions(purpose), list, "{purpose}");
+        }
+        assert_eq!(host_extensions("script"), ["txt"]);
+        assert_eq!(host_extensions("dxf:2"), ["dxf"]);
+        // A purpose the app has no filter for gives none.
+        assert!(host_extensions("something new").is_empty());
+        assert!(host_extensions("toolfile:").is_empty());
     }
 }

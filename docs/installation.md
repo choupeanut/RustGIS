@@ -314,7 +314,8 @@ A page that hosts your own copy of the web app (a JupyterHub or HPC portal, an i
 deployment of the Docker image) can supply the file picker and the save for the files on its
 server. Define `window.rustgisHost` in a script on the page itself, before the app's module
 starts. The members are optional and are read each time they are used; the app is unchanged
-when the object, or a member, is missing, and nothing here is in `?embed`.
+when the object, or a member, is missing. Under `?embed` the whole object is ignored (`pick`,
+`save` and `onReady`), and a notice says so when the page defined it.
 
 ```html
 <script>
@@ -340,8 +341,8 @@ when the object, or a member, is missing, and nothing here is in `?embed`.
 - `pick` is given the app's own word for what is asked (`data`, `project`, `shapefile`, `item`,
   `geolibre`, `qgisProject`, `ramp`, `layout`, `plugin`, `shortcuts`, `script`, `picture`,
   `assistantPicture`, `dxf`, `text`, `marker` or `toolfile`; answer `null` for one you don't
-  know), the file extensions the app would offer (lowercase, no dots; empty where it has no
-  list), and whether several files may be picked. It answers a list of `{name, bytes}` (a
+  know), the file extensions the app's own dialog offers for it (lowercase, no dots; empty when
+  that dialog has no filter), and whether several files may be picked. It answers a list of `{name, bytes}` (a
   `Uint8Array` or an `ArrayBuffer`, held to the limits of the browser's own picker) and
   `{name, url}` entries, `null` to fall through to the browser's dialog, or `[]` for the host
   having cancelled. A `url` entry is added as data (Add Data's *From URL* path, so GeoTIFF,
@@ -356,8 +357,7 @@ when the object, or a member, is missing, and nothing here is in `?embed`.
 - `onReady(api)` is called once. `api.addUrl(url, name)` adds data by its web address and
   `api.openProjectUrl(url)` opens a project by its address, as `?data=` and `?project=` do, but
   into the running map; both queue the command for the next frame and throw when the address is
-  not usable or 64 are already waiting. It is not called under `?embed`, which says so in a
-  notice: the embedding page sends messages instead.
+  not usable or 64 are already waiting.
 - Dropping files on the page, the other file dialogs and the phone apps don't use it.
 
 Only script on the page's own origin can define the object, so it gives a page that frames

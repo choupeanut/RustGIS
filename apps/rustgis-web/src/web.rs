@@ -65,6 +65,8 @@ pub fn start() {
         let dirty = Rc::new(Cell::new(false));
         // Inside another page (`?embed`) the page holds the work, so leaving it doesn't ask.
         let embedded = flag(&query(), "embed");
+        // Inside another page the host page's `window.rustgisHost` is ignored (see `host.rs`).
+        crate::host_js::set_embedded(embedded);
         let preview = shared_preview();
         if !embedded && let Err(e) = guard_unload(dirty.clone()) {
             log::error!("no unsaved-changes guard: {e}");
@@ -230,8 +232,8 @@ pub fn start() {
                             false,
                         );
                     }
-                    // The host page's `onReady` gets its command handle (never under `?embed`).
-                    for (text, error) in crate::host_js::ready(embedded, &host_queue, &cc.egui_ctx) {
+                    // The host page's `onReady` gets its command handle; under `?embed` the host page is ignored.
+                    for (text, error) in crate::host_js::ready(&host_queue, &cc.egui_ctx, &notes) {
                         app.session.notify(text, error);
                     }
                     let embed = if embedded {
@@ -1456,11 +1458,11 @@ fn services(
                 let exts: Vec<&str> = exts.split(',').filter(|e| !e.is_empty()).collect();
                 if exts.is_empty() { rfd::AsyncFileDialog::new() } else { rfd::AsyncFileDialog::new().add_filter(exts.join(", "), &exts) }
             } else if purpose == "shortcuts" {
-                rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("Keyboard shortcuts"), &["json", "rgisshortcuts"])
+                rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("Keyboard shortcuts"), crate::picker::SHORTCUT_EXTS)
             } else if purpose == "script" {
-                rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("Script"), &["txt"])
+                rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("Script"), crate::picker::SCRIPT_EXTS)
             } else if purpose == "shapefile" {
-                rfd::AsyncFileDialog::new().add_filter("Shapefile", &["shp", "dbf", "shx", "prj", "cpg", "cst", "zip"])
+                rfd::AsyncFileDialog::new().add_filter("Shapefile", crate::picker::SHAPEFILE_EXTS)
             } else if let Some(exts) = crate::picker::filter_extensions(purpose) {
                 let label = if purpose == "project" {
                     rustgis_ui_egui::tl!("Projects and JSON data (RustGIS, QGIS, GeoLibre)")
@@ -1471,27 +1473,24 @@ fn services(
                 };
                 rfd::AsyncFileDialog::new().add_filter(label, exts)
             } else if purpose == "qgisProject" {
-                rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("QGIS project"), &["qgs", "qgz"])
+                rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("QGIS project"), crate::picker::QGIS_PROJECT_EXTS)
             } else if purpose == "ramp" {
-                rfd::AsyncFileDialog::new().add_filter("Colour ramps", &["rgisramp", "xml", "qml", "txt", "clr", "cpt"])
+                rfd::AsyncFileDialog::new().add_filter("Colour ramps", crate::picker::RAMP_EXTS)
             } else if purpose == "layout" {
-                rfd::AsyncFileDialog::new().add_filter("RustGIS layout", &["rgislayout"])
+                rfd::AsyncFileDialog::new().add_filter("RustGIS layout", crate::picker::LAYOUT_EXTS)
             } else if purpose == "plugin" {
-                rfd::AsyncFileDialog::new().add_filter("RustGIS plugin", &["rgplugin"])
+                rfd::AsyncFileDialog::new().add_filter("RustGIS plugin", crate::picker::PLUGIN_EXTS)
             } else if delimited.is_some() {
-                rfd::AsyncFileDialog::new().add_filter(
-                    "Delimited text and spreadsheets",
-                    &["csv", "tsv", "txt", "dat", "gz", "xlsx", "xlsm", "xlsb", "xls", "ods"],
-                )
+                rfd::AsyncFileDialog::new().add_filter("Delimited text and spreadsheets", crate::picker::DELIMITED_EXTS)
             } else if dxf.is_some() {
-                rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("DXF drawing"), &["dxf"])
+                rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("DXF drawing"), crate::picker::DXF_EXTS)
             } else if purpose == "assistantPicture" {
                 rfd::AsyncFileDialog::new()
                     .add_filter(rustgis_ui_egui::tl!("Pictures"), rustgis_ui_egui::rustgis_assistant::attach::EXTENSIONS)
             } else if marker.is_some() {
                 rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("Pictures"), rustgis_ui_egui::MARKER_EXTENSIONS)
             } else if purpose == "picture" {
-                rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("Pictures"), &["png", "jpg", "jpeg"])
+                rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("Pictures"), crate::picker::PICTURE_EXTS)
             } else {
                 rfd::AsyncFileDialog::new().add_filter("Vector and raster data", &crate::picker::data_extensions())
             };

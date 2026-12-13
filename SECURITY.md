@@ -51,8 +51,11 @@ UI messages.
 A self-hosting page can supply the web app's file Open and Save through `window.rustgisHost`
 ([how](docs/installation.md#let-the-hosting-page-open-and-save-files)). Only script in the
 app's own origin can define it, so it grants an embedding page of another origin nothing. Its
-command handle is limited to adding a web address as data and opening a project by its
-address, and is never given under `?embed`.
+command handle (and the web addresses a host `pick` returns) is limited to adding a web
+address as data and opening a project by its address. Under `?embed` the object is ignored
+altogether (`pick`, `save` and `onReady`), so nothing a page defines there can add a web address
+or open a project: the embedding page's messages stay the only way in, and a notice says when
+the page defined it.
 
 ## What counts as a security problem
 
