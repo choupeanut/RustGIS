@@ -1,6 +1,6 @@
 ---
 name: raster-analysis
-description: Analyse rasters: spectral indices (NDVI, NDWI, NBR), change between two dates, slope and hillshade, and statistics per polygon. Use for "NDVI of this scene", "water or burn index", "change between 2020 and 2024", "mean per district".
+description: Analyze rasters: spectral indices (NDVI, NDWI, NBR), change between two dates, slope and hillshade, and statistics per polygon. Use for "NDVI of this scene", "water or burn index", "change between 2020 and 2024", "mean per district".
 ---
 
 # Raster analysis
@@ -11,13 +11,15 @@ Based on the RustGIS user guide, Analysis › Imagery (`read_doc` `{"page": "use
    details). A satellite scene: `stac.collections` lists a catalog's collections, `stac.search` `{"collections": ID,
    "bbox": [west, south, east, north], "datetime": "2024-06-01/2024-06-30", "maxCloud": 20, "limit": 5}` finds scenes,
    and `stac.addIndex` `{"item": ITEM, "index": "ndwi", "bbox": [west, south, east, north]}` reads one index of a
-   scene (ITEM is one entry of the search's items, given whole). Both use the network, so the user is asked first.
-   For a series of dates use `cube.reduce` or `cube.trend`, described in `user-guide/analysis.md` under Trend analysis
+   scene (ITEM is one entry of the search's items, given whole). All three use the network, so the user is asked first.
+   Without `cellSize` it reads only about 2,048 cells across the `bbox`, so the result is a reduced-resolution view:
+   for two dates to compare, give both the same `bbox` and `cellSize`, or they land on different grids.
+   Tiles of one grid (the same coordinate system and cell size) join with `raster.mosaic` `{"inputs": [A, B]}`, which
+   refuses others. For a series of dates use `cube.reduce` or `cube.trend`, described in `user-guide/analysis.md` under Trend analysis
    and Summarising a data cube over time; `stac.addCube` only draws the dates on the time slider.
-2. **One grid.** Rasters are compared cell by cell, so put them on one grid first. `raster.mosaic` `{"inputs": [A, B]}`
-   joins tiles that already share a coordinate system and cell size, and refuses others. `raster.change` puts the
-   second raster's cells onto the first's by nearest neighbour and doesn't say so: when the two differ in coordinate
-   system or cell size, first put the later one on the earlier one's grid with `raster.project` `{"layer": LATER,
+2. **One grid.** Rasters are compared cell by cell, so put them on one grid first. `raster.change` puts the second
+   raster's cells onto the first's by nearest neighbour and doesn't say so: when the two differ in coordinate system or
+   cell size, or their cells don't line up or cover different areas, first put the later one on the earlier one's grid with `raster.project` `{"layer": LATER,
    "grid": EARLIER, "resampling": "bilinear", "name": N}` (`"nearest"` or `"mode"` for classes, `"average"` going to
    coarser cells).
 3. **Compute.** Each command adds a new layer and leaves its input as it was.
@@ -33,19 +35,21 @@ Based on the RustGIS user guide, Analysis › Imagery (`read_doc` `{"page": "use
      as a drop in `nbr`; `ratio` is after over before and `percent` the change as a percentage of before, and both
      leave a cell where before is 0 without a value. A cell either raster draws see-through has no value.
    - `raster.function` `{"layer": L, "function": "slope", "units": "degrees"}`: `slope`, `aspect` and `hillshade` of
-     an elevation raster; `bandMath` takes `"expression": "(b4-b3)/(b4+b3)"` over one raster's bands; `remap` and
+     an elevation raster, in the unit of its cell size: metres on a geographic one (`zFactor` converts, 0.3048 for feet),
+     and slopes come out too low on a Web Mercator one, so project that first; `bandMath` takes `"expression": "(b4-b3)/(b4+b3)"` over one raster's bands; `remap` and
      `threshold` make classes.
 4. **By zone.** `gp.zonalStats` `{"raster": R, "polygons": Z, "stats": ["mean", "count"], "output": N}` adds a copy of the
    polygons with a field per statistic (`stats` defaults to mean, min, max, sum, count and stddev; `bands` to band 1).
    The polygons need not be in the raster's coordinate system. Only the selected polygons are used when the layer has a
    selection: clear it first with `select.clear` unless the user meant it. A cell counts when its centre is inside the
-   polygon, and a polygon with a count of 0 has empty statistics: it lies off the raster, over cells without a value, or
-   its geometry is invalid. For the area of each land-cover class in each zone use the `tabulateArea` tool
+   polygon, and a polygon with a count of 0 has empty statistics: it lies off the raster, over cells without a value, is smaller
+   than a cell (no cell centre inside), or its geometry is invalid. For the area of each land-cover class in each zone use the `tabulateArea` tool
    (`describe_tool`, then `run_tool`): the mean of class codes means nothing.
 5. **Check and report.** `raster.info` on each result gives its coordinate system, cell size, no-data value and, for each
    band, the minimum, maximum, mean and the number of cells with a value. Only `ci` and `gemi` say how many cells they
    left without a value, so take the count of the others and of `raster.change` from `raster.info` (cells with a value
-   against width times height). Report the coordinate system, the value range and that count before styling: an index
+   against width times height; a large file read in place is described by the overview it holds, which the answer marks
+   as an overview of the file, so the count is of that). Report the coordinate system, the value range and that count before styling: an index
    that should stay between -1 and 1 (`ndvi`, `ndwi`, `nbr`, `ndbi`) and doesn't, or a result with no cells, usually
    means a wrong band number or an unscaled file. Style the result with `raster.symbology` (`search_commands` shows
    its parameters).
