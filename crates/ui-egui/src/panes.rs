@@ -8911,9 +8911,30 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                     // egui adds an arrow key's step after it clamps to the range: kept in it here,
                     // so a step past an end sends the end, not a value the command refuses.
                     // Leaving the box commits its text, which it clamps to the range: on a saved value past an end
-                    // that lands on the end without an edit, and isn't sent. (Typing that very end, and Enter, is
-                    // the same to the box; dragging the slider or any other value sets it.)
-                    let left_as_it_was = r.lost_focus() && !r.drag_stopped() && x == v.clamp(*range.start(), *range.end());
+                    // that lands on the end without an edit, and isn't sent. Whether anything was typed while the
+                    // box had focus tells that apart from typing that very end, which is sent.
+                    let typed_key = egui::Id::unique(("relief_typed", l.id, which));
+                    if r.gained_focus() {
+                        ui.data_mut(|d| d.remove::<bool>(typed_key));
+                    }
+                    if (r.has_focus() || r.lost_focus())
+                        && ui.input(|i| {
+                            i.events.iter().any(|e| {
+                                matches!(
+                                    e,
+                                    egui::Event::Text(_)
+                                        | egui::Event::Paste(_)
+                                        | egui::Event::Cut
+                                        | egui::Event::Key { key: egui::Key::Backspace | egui::Key::Delete, pressed: true, .. }
+                                )
+                            })
+                        })
+                    {
+                        ui.data_mut(|d| d.insert_temp(typed_key, true));
+                    }
+                    let typed = r.lost_focus() && ui.data_mut(|d| d.remove_temp::<bool>(typed_key)).unwrap_or(false);
+                    let left_as_it_was =
+                        r.lost_focus() && !typed && !r.drag_stopped() && x == v.clamp(*range.start(), *range.end());
                     let edited = x != v && !left_as_it_was;
                     let x = x.clamp(*range.start(), *range.end());
                     if settled && edited && x != v {
@@ -13731,6 +13752,15 @@ pub(crate) mod tests {
         focus(&mut h, "Altitude");
         assert_eq!(relief_of(&h, id).0, 2000.0, "left as it was");
         assert_eq!(h.state().session.can_undo(), undo, "no step made");
+        // Typing the very end the value would be clamped to is an edit, and sets it.
+        focus(&mut h, "Z factor");
+        let all = egui::Modifiers { command: true, ctrl: true, ..egui::Modifiers::NONE };
+        h.event(egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: all });
+        h.event(egui::Event::Text("1000".into()));
+        h.run_steps(2);
+        focus(&mut h, "Altitude");
+        assert_eq!(relief_of(&h, id).0, 1000.0, "the end typed is sent");
+        assert!(h.state().session.can_undo(), "as one step");
     }
 
     /// The Z factor slider is logarithmic and reaches 0.001 and 1000, sending them as they are,
