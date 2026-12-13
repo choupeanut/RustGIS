@@ -152,12 +152,10 @@ fn the_apps_download_of_a_grads_address_is_added_from_its_bytes() {
     let url = format!("{base}/r/S1.ctl");
     let pack = fetch(url.clone(), 1 << 20).unwrap();
     assert!(rustgis_data::raster::grads::is_pack(&pack));
-    // The data file is what the descriptor leaves of the budget: 20 bytes are fewer than its 24.
+    // The data file is what the descriptor and the pair's framing leave of the budget: 4 bytes
+    // are fewer than its 24, which it is known to need before it is asked for.
     let tight = fetch(url.clone(), RAIN.len() + 20).unwrap_err();
-    assert!(
-        tight.contains("its data file S1.bin couldn't be fetched") && tight.contains("what the .ctl left of the download limit"),
-        "{tight}"
-    );
+    assert!(tight.contains("its data file S1.bin is at least 24 bytes, more than the download limit leaves"), "{tight}");
     let gone = fetch(format!("{base}/x/S1.ctl"), 1 << 20).unwrap_err();
     assert!(gone.contains("/x/S1.ctl") && gone.contains("404"), "{gone}");
     let long = fetch(format!("{base}/l/S1.ctl"), 1 << 30).unwrap_err();
@@ -178,6 +176,8 @@ fn the_apps_download_of_a_grads_address_is_added_from_its_bytes() {
     let (name, ..) = crate::cmd::raster::download_page(&url, &p, &pack).expect("a pair is read off the frame");
     assert_eq!(name, "S1.ctl");
     let page = crate::cmd::raster::read_download_shared_page(&name, std::sync::Arc::new(pack.clone()), None, true, false, None).unwrap();
+    // The GeoTIFF the project keeps is written there too, so the frame only adds it.
+    assert!(matches!(page, crate::cmd::raster::DownloadRead::Written(..)));
     let id = s.download_started();
     assert!(s.download_landed_page(id, pack.clone(), page));
     let r = s.run("layer.addDownload", &json!({"id": id, "url": url})).unwrap();
@@ -241,4 +241,144 @@ fn a_grads_address_says_the_variables_and_times_it_leaves_out() {
         "{notices:?}"
     );
     assert_eq!(said(&s, mark, "TDEF gives"), 0, "{notices:?}");
+}
+
+/// Serves `files` by exact path and query, answering each path of `moved` with a 302 to its target.
+fn serve_moved(files: Vec<(String, Vec<u8>)>, moved: Vec<(String, String)>) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = asked.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut s) = stream else { continue };
+            let mut buf = [0u8; 4096];
+            let read = s.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..read]);
+            let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+            log.lock().unwrap().push(path.clone());
+            if let Some((_, to)) = moved.iter().find(|(p, _)| *p == path) {
+                let _ = write!(s, "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            } else if let Some((_, body)) = files.iter().find(|(p, _)| *p == path) {
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = s.write_all(body);
+            } else {
+                let _ = write!(s, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        }
+    });
+    (base, asked)
+}
+
+/// The data file is looked for beside the descriptor that answered: after a redirect, in the
+/// folder it was moved to, not the one the address named (which may hold another grid of the same name).
+#[test]
+fn a_moved_grads_descriptor_has_its_data_file_beside_where_it_answered() {
+    let other: Vec<u8> = [9u16; 12].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let (base, asked) = serve_moved(
+        vec![
+            ("/runs/1/S1.ctl".into(), RAIN.as_bytes().to_vec()),
+            ("/runs/1/S1.bin".into(), cells()),
+            ("/catalog/S1.bin".into(), other),
+            ("/only/S1.bin".into(), cells()),
+            ("/new/S1.ctl".into(), RAIN.as_bytes().to_vec()),
+            ("/new/S1.bin".into(), cells()),
+        ],
+        vec![("/catalog/S1.ctl".into(), "/runs/1/S1.ctl".into()), ("/old/S1.ctl".into(), "/new/S1.ctl".into())],
+    );
+    let grid_at = |s: &Session, r: &Value| {
+        let l = s.map().layer(r["layer"].as_u64().unwrap() as u32).unwrap();
+        l.raster.as_ref().unwrap().data.as_ref().unwrap().value(0, 1, 0)
+    };
+    for path in ["/catalog", "/old"] {
+        let mut s = Session::new(Project::default());
+        let r = s.run("layer.addUrl", &json!({"url": format!("{base}{path}/S1.ctl")})).unwrap();
+        assert_eq!(grid_at(&s, &r), Some(603.0), "{path}");
+    }
+    assert!(!asked.lock().unwrap().iter().any(|p| p == "/catalog/S1.bin" || p == "/old/S1.bin"), "{:?}", asked.lock().unwrap());
+
+    // The app's download goes the same way.
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::cmd::layer::download_data(&format!("{base}/catalog/S1.ctl"), 1 << 20, Box::new(move |r| drop(tx.send(r))));
+    let pack = rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the download landed").unwrap();
+    let r = rustgis_data::raster::grads::read_pack(&pack, "S1", 1 << 20).unwrap();
+    assert_eq!(r.value(0, 1, 0), Some(603.0));
+    assert!(!asked.lock().unwrap().iter().any(|p| p == "/catalog/S1.bin"), "{:?}", asked.lock().unwrap());
+}
+
+/// A data file that isn't there, answered by a web page with a 200, is refused, not read as a grid
+/// (a 1 × 1 float grid is four bytes, which any page holds).
+#[test]
+fn a_web_page_in_place_of_the_data_file_is_refused() {
+    let ctl = "DSET ^P.bin\nUNDEF -9999\nXDEF 1 LINEAR 10 1\nYDEF 1 LINEAR 40 1\nZDEF 1 LINEAR 1 1\nTDEF 1 LINEAR 00Z01Jan2026 1dy\n\
+        VARS 1\nt 0 99 temperature\nENDVARS\n";
+    let (base, _) = serve_files(vec![
+        ("/p/P.ctl".into(), ctl.as_bytes().to_vec()),
+        ("/p/P.bin".into(), b"<html>missing</html>".to_vec()),
+        ("/q/P.ctl".into(), ctl.as_bytes().to_vec()),
+        ("/q/P.bin".into(), b"  \r\n<!DOCTYPE HTML><title>x</title>".to_vec()),
+        ("/b/P.ctl".into(), ctl.as_bytes().to_vec()),
+        // A real grid whose first byte is `<` is not a page.
+        ("/b/P.bin".into(), b"<\x00\x80\x3f".to_vec()),
+    ]);
+    let mut s = Session::new(Project::default());
+    for path in ["/p", "/q"] {
+        let e = s.run("layer.addUrl", &json!({"url": format!("{base}{path}/P.ctl")})).unwrap_err().to_string();
+        assert!(e.contains("its data file P.bin couldn't be fetched: a web page answered"), "{path}: {e}");
+    }
+    assert!(s.map().layers.is_empty());
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::cmd::layer::download_data(&format!("{base}/p/P.ctl"), 1 << 20, Box::new(move |r| drop(tx.send(r))));
+    let e = rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the download ended").unwrap_err();
+    assert!(e.contains("its data file P.bin couldn't be fetched: a web page answered"), "{e}");
+    s.run("layer.addUrl", &json!({"url": format!("{base}/b/P.ctl")})).unwrap();
+}
+
+/// The held pair's 16 framing bytes count against the download's limit: a pair that fits with its
+/// framing is landed, one byte less is refused, and nothing larger than the limit is handed over.
+#[test]
+fn the_held_pairs_framing_counts_against_the_download_limit() {
+    // One and a half times of cells: the half is left past the first time, which is read.
+    let mut data = cells();
+    data.extend_from_slice(&[0; 12]);
+    let (base, _) = serve_files(vec![("/r/S1.ctl".into(), RAIN.as_bytes().to_vec()), ("/r/S1.bin".into(), data.clone())]);
+    let fetch = |max: usize| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::cmd::layer::download_data(&format!("{base}/r/S1.ctl"), max, Box::new(move |r| drop(tx.send(r))));
+        rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the download landed")
+    };
+    let exact = RAIN.len() + data.len() + rustgis_data::raster::grads::PACK_FRAMING;
+    let pack = fetch(exact).unwrap();
+    assert_eq!(pack.len(), exact);
+    let e = fetch(exact - 1).unwrap_err();
+    assert!(e.contains("its data file S1.bin couldn't be fetched") && e.contains("what the .ctl left of the download limit"), "{e}");
+}
+
+/// A data file that could never be big enough (its header and one time past what the download may
+/// hold) is not asked for, and a header that overflows is refused from the descriptor alone.
+#[test]
+fn a_data_file_that_cannot_be_big_enough_is_not_asked_for() {
+    let headed = |n: &str| RAIN.replace("OPTIONS yrev", &format!("OPTIONS yrev\nFILEHEADER {n}"));
+    let (base, asked) = serve_files(vec![
+        ("/h/S1.ctl".into(), headed("18446744073709551615").into_bytes()),
+        ("/h/S1.bin".into(), cells()),
+        ("/m/S1.ctl".into(), headed("536870912").into_bytes()),
+        ("/m/S1.bin".into(), cells()),
+    ]);
+    let fetch = |path: &str, max: usize| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::cmd::layer::download_data(&format!("{base}{path}"), max, Box::new(move |r| drop(tx.send(r))));
+        rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the download ended").unwrap_err()
+    };
+    let mut s = Session::new(Project::default());
+    let e = s.run("layer.addUrl", &json!({"url": format!("{base}/h/S1.ctl")})).unwrap_err().to_string();
+    assert!(e.contains("its sizes overflow"), "{e}");
+    let e = s.run("layer.addUrl", &json!({"url": format!("{base}/m/S1.ctl")})).unwrap_err().to_string();
+    assert!(e.contains("its data file S1.bin is at least 536870936 bytes") && e.contains("more than the download limit leaves"), "{e}");
+    let e = fetch("/h/S1.ctl", 1 << 30);
+    assert!(e.contains("its sizes overflow"), "{e}");
+    let e = fetch("/m/S1.ctl", 1 << 20);
+    assert!(e.contains("its data file S1.bin is at least 536870936 bytes"), "{e}");
+    assert!(asked.lock().unwrap().iter().all(|p| p.ends_with(".ctl")), "{:?}", asked.lock().unwrap());
 }

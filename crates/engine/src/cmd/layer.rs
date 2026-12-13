@@ -7301,12 +7301,14 @@ fn is_grads_address(url: &str) -> bool {
     rustgis_data::raster::grads::is_descriptor_name(&url_file_name_parts(url).0)
 }
 
-/// What a GrADS descriptor fetched by address (`ctl`, from `url`) asks for next: its data file's
-/// address and name, once it is read and its grid is checked against what a raster holds, so a
-/// grid too large to read is refused before its data file is asked for. A request restricted to
-/// public addresses checks the data file's address too, as the descriptor's (named in the descriptor's
-/// text, it can't be known before).
-fn grads_data_file(url: &str, ctl: &[u8], public: bool) -> Result<(String, String), String> {
+/// What a GrADS descriptor fetched by address (`ctl`) asks for next: its data file's address and
+/// name, once it is read and its grid is checked against what a raster holds, so a grid too large
+/// to read is refused before its data file is asked for. `url` is where the descriptor answered
+/// (after any redirect, without an anonymous-read mark): the data file is beside it. A data file
+/// that couldn't fit in `room` bytes (its header and one time, at least) isn't asked for either.
+/// A request restricted to public addresses checks the data file's address too, as the
+/// descriptor's (named in the descriptor's text, it can't be known before).
+fn grads_data_file(url: &str, ctl: &[u8], public: bool, room: usize) -> Result<(String, String), String> {
     use rustgis_data::raster::grads::Descriptor;
     if is_web_page(ctl) {
         return Err(grads_failed(url, "a web page answered, not a .ctl".into()));
@@ -7314,6 +7316,15 @@ fn grads_data_file(url: &str, ctl: &[u8], public: bool) -> Result<(String, Strin
     let d = Descriptor::parse_bytes(ctl).map_err(|e| grads_failed(url, e.to_string()))?;
     d.check_size(rustgis_data::raster::max_samples()).map_err(|e| grads_failed(url, e.to_string()))?;
     let data = d.data_file_url(url).map_err(|e| grads_failed(url, e.to_string()))?;
+    if let Some(least) = d.min_data_bytes().filter(|least| usize::try_from(*least).map_or(true, |l| l > room)) {
+        let name = &d.data_file;
+        return Err(grads_failed(
+            &data,
+            format!(
+                "GrADS descriptor: its data file {name} is at least {least} bytes, more than the download limit leaves for it ({room})"
+            ),
+        ));
+    }
     // Defence in depth: the data address is the descriptor's own address with one file name in
     // place of another (host, port and query kept), so it is as reachable as the descriptor,
     // which a public-restricted request has already had checked before it was fetched.
@@ -7321,6 +7332,21 @@ fn grads_data_file(url: &str, ctl: &[u8], public: bool) -> Result<(String, Strin
         crate::render::rustgis_tiles::address::check(&data, Some(url)).map_err(|e| grads_failed(&data, e))?;
     }
     Ok((data, d.data_file))
+}
+
+/// Whether a data file's bytes are a web page (an error page answered with a 200), not a grid:
+/// one that starts, past blanks, with an HTML document's opening. A grid's first byte may be `<`,
+/// so only a page's own tags count.
+fn is_html_page(b: &[u8]) -> bool {
+    let b = b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(b);
+    let start = b.iter().position(|c| !c.is_ascii_whitespace()).unwrap_or(b.len());
+    let head: Vec<u8> = b[start..].iter().take(14).map(u8::to_ascii_lowercase).collect();
+    [&b"<!doctype html"[..], b"<html", b"<head", b"<body"].iter().any(|tag| head.starts_with(tag))
+}
+
+/// A data file that is a web page, said as its failure.
+fn grads_data_page(data_url: &str, name: &str) -> String {
+    grads_data_failed(data_url, name, "a web page answered, not a data file".into())
 }
 
 /// A GrADS descriptor's data file that failed to come, named by its address.
@@ -7347,59 +7373,67 @@ fn grads_failed(url: &str, e: String) -> String {
 /// budget together. The data file is downloaded whole.
 #[cfg(not(target_arch = "wasm32"))]
 fn download_grads_blocking_with(url: &str, public: bool, anonymous: bool) -> Result<Vec<u8>, String> {
-    use crate::render::rustgis_tiles::cache;
+    use crate::render::rustgis_tiles::{address::Reach, cache};
+    use rustgis_data::raster::grads::{MAX_DESCRIPTOR_BYTES, PACK_FRAMING, pack};
     // One wait for both together, as for one download.
     let until = std::time::Instant::now() + cache::BLOCKING_TIMEOUT;
-    let within = |u: &str, max: usize| {
+    let within = |u: &str, max: usize, ceiling: Reach| {
         let fetch_u = crate::service_logins::fetch_url(anonymous, u);
         match until.saturating_duration_since(std::time::Instant::now()) {
             w if w.is_zero() => Err(cache::large_file_hint("timed out".into())),
-            w if public => cache::download_public_within(&fetch_u, max, w).map_err(cache::large_file_hint),
-            w => cache::download_blocking_within(&fetch_u, max, w).map_err(cache::large_file_hint),
+            w => cache::download_blocking_with_origin_within(&fetch_u, max, w, &[], ceiling).map_err(cache::large_file_hint),
         }
     };
-    let ctl = within(url, rustgis_data::raster::grads::MAX_DESCRIPTOR_BYTES as usize).map_err(|e| grads_failed(url, e))?;
-    let (data_url, name) = grads_data_file(url, &ctl, public)?;
-    let data = within(&data_url, cache::MAX_DOWNLOAD.saturating_sub(ctl.len())).map_err(|e| grads_data_failed(&data_url, &name, e))?;
+    let ceiling = if public { Reach::Public } else { Reach::Local };
+    let ctl = within(url, MAX_DESCRIPTOR_BYTES as usize, ceiling).map_err(|e| grads_failed(url, e))?;
+    // The data file is beside the descriptor where it answered (it may have been moved), and
+    // reaches no further than it did.
+    let here = ctl.origin.clone().without_anonymous();
+    let room = cache::MAX_DOWNLOAD.saturating_sub(ctl.bytes.len() + PACK_FRAMING);
+    let (data_url, name) = grads_data_file(here.url(), &ctl.bytes, public, room)?;
+    let data = within(&data_url, room, here.reach()).map_err(|e| grads_data_failed(&data_url, &name, e))?.bytes;
+    if is_html_page(&data) {
+        return Err(grads_data_page(&data_url, &name));
+    }
     cache::check_still(&cache::current_still())?;
-    rustgis_data::raster::grads::pack(data, &ctl).map_err(|e| grads_failed(url, e.to_string()))
+    pack(data, &ctl.bytes).map_err(|e| grads_failed(url, e.to_string()))
 }
 
 /// [`download_grads_blocking_with`] as callbacks, off the frame (the desktop app and the browser):
 /// `done` gets the descriptor and its data file held as one, within `max` bytes together.
 fn download_grads(url: &str, public: bool, max: usize, done: crate::render::rustgis_tiles::cache::Done) {
-    use crate::render::rustgis_tiles::cache;
+    use crate::render::rustgis_tiles::{address::Reach, cache};
+    use rustgis_data::raster::grads::{MAX_DESCRIPTOR_BYTES, PACK_FRAMING, pack};
     let url = url.to_string();
     let first = url.clone();
-    let on_ctl: cache::Done = Box::new(move |r| {
+    // An address given as read anonymously (marked so) asks for its data file the same way.
+    let anonymous = crate::render::rustgis_tiles::s3::split_anonymous(&url).1;
+    let on_ctl: cache::FetchedDone = Box::new(move |r| {
         let ctl = match r {
             Ok(ctl) => ctl,
             Err(e) => return done(Err(grads_failed(&url, e))),
         };
-        let (data_url, name) = match grads_data_file(&url, &ctl, public) {
+        // The data file is beside the descriptor where it answered (it may have been moved), and
+        // reaches no further than it did.
+        let here = ctl.origin.clone().without_anonymous();
+        let room = max.saturating_sub(ctl.bytes.len() + PACK_FRAMING);
+        let (data_url, name) = match grads_data_file(here.url(), &ctl.bytes, public, room) {
             Ok(next) => next,
             Err(e) => return done(Err(e)),
         };
-        let left = max.saturating_sub(ctl.len());
-        let from = data_url.clone();
-        let on_data: cache::Done = Box::new(move |r| {
+        let from = crate::service_logins::fetch_url(anonymous, &data_url);
+        let on_data: cache::FetchedDone = Box::new(move |r| {
             done(match r {
-                Ok(data) => rustgis_data::raster::grads::pack(data, &ctl).map_err(|e| grads_failed(&url, e.to_string())),
+                Ok(data) if is_html_page(&data.bytes) => Err(grads_data_page(&data_url, &name)),
+                Ok(data) => pack(data.bytes, &ctl.bytes).map_err(|e| grads_failed(&url, e.to_string())),
                 Err(e) => Err(grads_data_failed(&data_url, &name, e)),
             })
         });
-        if public {
-            cache::download_public_limited(&from, left, on_data);
-        } else {
-            cache::download_limited(&from, left, on_data);
-        }
+        cache::download_limited_reaching_with_origin(&from, room, None, here.reach(), on_data);
     });
-    let limit = usize::try_from(rustgis_data::raster::grads::MAX_DESCRIPTOR_BYTES).unwrap_or(usize::MAX).min(max);
-    if public {
-        cache::download_public_limited(&first, limit, on_ctl);
-    } else {
-        cache::download_limited(&first, limit, on_ctl);
-    }
+    let limit = usize::try_from(MAX_DESCRIPTOR_BYTES).unwrap_or(usize::MAX).min(max);
+    let ceiling = if public { Reach::Public } else { Reach::Local };
+    cache::download_limited_reaching_with_origin(&first, limit, None, ceiling, on_ctl);
 }
 
 /// Downloads a file the user named by its address off the frame, as `cache::download_limited`

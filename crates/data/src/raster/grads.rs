@@ -256,7 +256,7 @@ impl Descriptor {
     pub fn data_file_url(&self, ctl_url: &str) -> Result<String> {
         let name = &self.data_file;
         if name.is_empty()
-            || name.starts_with('.')
+            || !name.starts_with(|c: char| c.is_ascii_alphanumeric())
             || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '~'))
         {
             return Err(bad(format!(
@@ -296,8 +296,14 @@ impl Descriptor {
         let too_large = || bad("its sizes overflow");
         self.grid_bytes().ok_or_else(too_large)?;
         self.grid_span().ok_or_else(too_large)?;
-        self.time_span().ok_or_else(too_large)?;
+        self.min_data_bytes().ok_or_else(too_large)?;
         Ok(())
+    }
+
+    /// The fewest bytes a data file can have to be read: its header and one whole time, as
+    /// [`read`] asks. `None` when that can't be added up in 64 bits.
+    pub fn min_data_bytes(&self) -> Option<u64> {
+        self.time_span()?.checked_add(self.file_header)
     }
 
     /// Reads a descriptor's text. Anything it can't follow is refused by its keyword.
@@ -525,6 +531,9 @@ pub fn read_file(path: &Path) -> Result<Raster> {
 /// The end of a descriptor and its data file fetched by address and held together ([`pack`]).
 const PACK_MAGIC: &[u8; 8] = b"RGGRADS1";
 
+/// The bytes [`pack`] adds past the data file and the descriptor: the descriptor's length and the mark.
+pub const PACK_FRAMING: usize = 8 + PACK_MAGIC.len();
+
 /// A descriptor and the data file it names, fetched by address, held as one file: the data file,
 /// then the descriptor's bytes, then the descriptor's length (8 bytes, little-endian) and a mark.
 /// The data file keeps its place at the start, so [`read_pack`] reads it where it lies, with no
@@ -535,7 +544,7 @@ pub fn pack(mut data: Vec<u8>, descriptor: &[u8]) -> Result<Vec<u8>> {
     if descriptor.len() as u64 > MAX_DESCRIPTOR_BYTES {
         return Err(bad(format!("it is more than the {MAX_DESCRIPTOR_BYTES} bytes read")));
     }
-    data.try_reserve_exact(descriptor.len() + 8 + PACK_MAGIC.len()).map_err(|_| bad("its data file and it are more than memory allows"))?;
+    data.try_reserve_exact(descriptor.len() + PACK_FRAMING).map_err(|_| bad("its data file and it are more than memory allows"))?;
     data.extend_from_slice(descriptor);
     data.extend_from_slice(&(descriptor.len() as u64).to_le_bytes());
     data.extend_from_slice(PACK_MAGIC);
@@ -933,6 +942,8 @@ mod tests {
     fn the_data_file_is_fetched_beside_the_descriptor() {
         let d = Descriptor::parse(RAIN).unwrap();
         let url = |u: &str| d.data_file_url(u).map_err(|e| e.to_string());
+        let named = Descriptor::parse(&RAIN.replace("S11166352_202612060120.bin", "rain_1.bin")).unwrap();
+        assert_eq!(named.data_file_url("https://x.org/a/r.ctl").as_deref().ok(), Some("https://x.org/a/rain_1.bin"));
         assert_eq!(
             url("https://ftp.example.br/goes/S11166352_202612060120.ctl?token=1#x").as_deref(),
             Ok("https://ftp.example.br/goes/S11166352_202612060120.bin?token=1#x")
@@ -944,7 +955,9 @@ mod tests {
             assert!(e.ends_with("its address has no folder to fetch the data file from"), "{bad_address}: {e}");
         }
         // A name from the file that would reach past its folder, host, query or encoding.
-        for name in ["a?x=1.bin", "a#b.bin", "é.bin", "a@b.bin", ".hidden.bin"] {
+        for name in
+            ["a?x=1.bin", "a#b.bin", "é.bin", "a@b.bin", ".hidden.bin", "^_rain.bin", "_rain.bin", "-rain.bin", "~rain.bin", "+rain.bin"]
+        {
             let d = Descriptor::parse(&RAIN.replace("S11166352_202612060120.bin", name)).unwrap();
             let e = d.data_file_url("https://x.org/a.ctl").unwrap_err().to_string();
             assert!(e.contains(&format!("its data file name {name} can't be fetched by address")), "{name}: {e}");
@@ -959,6 +972,15 @@ mod tests {
         assert!(e.ends_with("the grid is 1048576 × 3 cells, more than the 1048576 RustGIS holds in one raster"), "{e}");
         assert!(Descriptor::parse(RAIN).unwrap().check_size(1 << 20).is_ok());
         assert!(Descriptor::parse(RAIN).unwrap().check_size(11).is_err());
+        // The data file's least size (its header and one time) is known from the descriptor too,
+        // and one that can't be added up is refused, so it is never asked for.
+        let rain = Descriptor::parse(RAIN).unwrap();
+        assert_eq!(rain.min_data_bytes(), Some(24));
+        let headed = Descriptor::parse(&format!("FILEHEADER 100\n{RAIN}")).unwrap();
+        assert_eq!((headed.min_data_bytes(), headed.check_size(1 << 20).is_ok()), (Some(124), true));
+        let huge = Descriptor::parse(&format!("FILEHEADER {}\n{RAIN}", u64::MAX)).unwrap();
+        assert_eq!(huge.min_data_bytes(), None);
+        assert!(huge.check_size(1 << 20).unwrap_err().to_string().contains("its sizes overflow"));
         let off = Descriptor::parse(&RAIN.replace("-44.95", "-95")).unwrap();
         assert!(off.check_size(1 << 20).unwrap_err().to_string().contains("off the globe"));
     }

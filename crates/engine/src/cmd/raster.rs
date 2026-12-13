@@ -1265,6 +1265,9 @@ pub fn download_page(url: &str, p: &Value, bytes: &[u8]) -> Option<(String, Opti
 /// ([`read_download_rows`], #3539), `None` for a GeoParquet read in place.
 pub enum DownloadRead {
     Page(Raster),
+    /// A GrADS descriptor's grid with the GeoTIFF written of it, both made off the frame, so the
+    /// frame only adds them ([`add_grads_pack`]).
+    Written(Raster, Vec<u8>),
     Layers(raster::PdfLayers),
     Rows(Option<Box<rustgis_data::Result<(rustgis_data::Dataset, rustgis_data::ReadReport)>>>),
     #[cfg(not(target_arch = "wasm32"))]
@@ -1309,7 +1312,7 @@ pub fn read_download_shared_page(
     }
     // A GrADS descriptor and its data file, fetched by address and held as one.
     if raster::grads::is_descriptor_name(name) {
-        return read_grads_pack(name, &bytes).map(DownloadRead::Page);
+        return read_grads_pack(name, &bytes).and_then(|r| written_grads(name, r)).map(|(r, tiff)| DownloadRead::Written(r, tiff));
     }
     raster::read_shared_page_with_crs(name, bytes, page, place, crs).map(DownloadRead::Page).map_err(|e| format!("{name}: {e}"))
 }
@@ -1321,15 +1324,25 @@ pub(crate) fn read_grads_pack(name: &str, pack: &[u8]) -> Result<Raster, String>
     raster::grads::read_pack(pack, stem, raster::max_samples()).map_err(|e| format!("{name}: {e}"))
 }
 
+/// A GrADS grid `r` of the descriptor `name` with the GeoTIFF the project keeps of it (the cells
+/// are all it keeps). Off the frame where the app reads the download there, so the frame doesn't
+/// write it.
+fn written_grads(name: &str, r: Raster) -> Result<(Raster, Vec<u8>), String> {
+    let tiff = rustgis_data::raster::geotiff::write_all(&r).map_err(|e| format!("{name}: {e}"))?;
+    Ok((r, tiff))
+}
+
 /// Adds the grid of a GrADS descriptor and its data file fetched by address (`pack`; `drawn` when
-/// the app read it off the frame), named `name`. It is kept in the project as a GeoTIFF written of
-/// the cells: the descriptor and its data file aren't kept, and an older release reads it as any
-/// GeoTIFF. The read and the write hold the pack, the grid and the file one after another (the pack
-/// is let go before the file is written), and the write doesn't look at Cancel.
+/// the app read it and wrote its GeoTIFF off the frame), named `name`. It is kept in the project
+/// as a GeoTIFF written of the cells: the descriptor and its data file aren't kept, and an older
+/// release reads it as any GeoTIFF. Where the app didn't read it off the frame, the read and the
+/// write run here: the pack is let go once the grid is read, before the file is written. Where it
+/// did, the app's own copies of the pack (the download's, the session's) are held until the layer
+/// is added. The write doesn't look at Cancel.
 fn add_grads_pack(s: &mut Session, p: &Value, name: &str, pack: Vec<u8>, zoom: Option<bool>, drawn: Option<DownloadRead>) -> CmdResult {
-    let mut r = match drawn {
-        Some(DownloadRead::Page(r)) => r,
-        _ => read_grads_pack(name, &pack)?,
+    let (mut r, tiff) = match drawn {
+        Some(DownloadRead::Written(r, tiff)) => (r, tiff),
+        _ => written_grads(name, read_grads_pack(name, &pack)?)?,
     };
     drop(pack);
     // What a "layer" or "crs" given means for it, said as it is for the descriptor by path.
@@ -1337,7 +1350,6 @@ fn add_grads_pack(s: &mut Session, p: &Value, name: &str, pack: Vec<u8>, zoom: O
     r.lost.push(String::from(
         "the grid read is kept in the project as a GeoTIFF; the .ctl and its data file aren't kept, so they aren't fetched again",
     ));
-    let tiff = rustgis_data::raster::geotiff::write_all(&r).map_err(|e| format!("{name}: {e}"))?;
     let title = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| r.name.clone());
     let stem = r.name.clone();
     add_file_raster(s, &title, RasterLayer::from_written(r, format!("{stem}.tif"), tiff), zoom, None)
@@ -2093,7 +2105,7 @@ pub(crate) fn add_named_bytes_read(
             Some(DownloadRead::Page(r)) => Some(r),
             #[cfg(not(target_arch = "wasm32"))]
             Some(DownloadRead::Cloud(_)) => None,
-            Some(DownloadRead::Rows(_)) | None => None,
+            Some(DownloadRead::Rows(_) | DownloadRead::Written(..)) | None => None,
         };
         let mut r = match drawn {
             Some(r) => r,
