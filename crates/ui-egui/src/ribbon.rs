@@ -4316,7 +4316,7 @@ fn threads_menu(app: &mut RustGisApp, ui: &mut Ui) {
 fn point_scale_menu(app: &mut RustGisApp, ui: &mut Ui) {
     let setting = app.session.point_scale();
     let label = format!("{}\n{}", tl!("Point Scale"), setting.map_or_else(|| tl!("Automatic").to_string(), |s| scale_label(Some(s))));
-    let tip = "The scale the map zooms to when it goes to one point: a search result, a typed coordinate, Zoom To Selection or Zoom To Layer on a single point, or a place with no extent. Automatic shows the point's neighbourhood. Kept for the next start; not saved with a project.";
+    let tip = "The scale the map zooms to when it goes to one point: a search result (a feature or a layer that is one point, or a typed coordinate), Zoom To Selection or Zoom To Layer on a single point, Zoom To in a feature's pop-up, or a place with no extent. Automatic shows the point's neighbourhood. Kept for the next start; not saved with a project.";
     big_form_menu(ui, app, "settings", &label, tip, move |ui, app| {
         let draft = ui.scope_id().with("point scale");
         // Sets the scale (`null`: Automatic); an answer that is an error is said, and the menu stays.

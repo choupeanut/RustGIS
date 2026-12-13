@@ -41,7 +41,11 @@ fn value(scale: Option<f64>) -> String {
 /// Reads the preference at start (from [`RustGisApp::with_services`]). A value that isn't a
 /// setting (edited by hand) or is another version's means Automatic, and says so.
 pub(crate) fn load(app: &mut RustGisApp) {
-    let Some(saved) = app.services.load_pref.as_ref().and_then(|load| load(PREF)) else { return };
+    // No saved value (never set, or removed since) is Automatic.
+    let Some(saved) = app.services.load_pref.as_ref().and_then(|load| load(PREF)) else {
+        let _ = app.session.set_point_scale(None);
+        return;
+    };
     match parse(&saved) {
         Saved::Read(scale) => {
             let _ = app.session.set_point_scale(scale);
@@ -118,5 +122,9 @@ mod tests {
         app.reload_prefs(&[PREF.to_string()]);
         assert_eq!(app.session.point_scale(), Some(2500.0));
         assert!(rustgis_engine::prefs::DROPPED_WHEN_OVERTAKEN.contains(&PREF));
+        // The key removed meanwhile: Automatic, not the scale the window held.
+        *stored.lock().unwrap() = None;
+        app.reload_prefs(&[PREF.to_string()]);
+        assert_eq!(app.session.point_scale(), None);
     }
 }
