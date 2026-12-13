@@ -4756,8 +4756,7 @@ fn built_in_skills_name_only_real_commands_tools_and_parameters() {
 }
 
 /// The raster-analysis skill names the raster commands in the order of the work, and says what they do
-/// today: `raster.change` resamples without a notice, and only `ci` and `gemi` count the cells they leave
-/// without a value (#4461).
+/// today: only `ci` and `gemi` count the cells they leave without a value (#4461).
 #[test]
 fn raster_analysis_skill_teaches_the_commands_in_order() {
     let built = crate::skills::built_in();
@@ -4780,7 +4779,6 @@ fn raster_analysis_skill_teaches_the_commands_in_order() {
         assert!(found.is_some(), "{command} is missing or out of order");
         at += found.unwrap_or(0);
     }
-    assert!(skill.body.contains("doesn't say so"));
     assert!(skill.body.contains("Only `ci` and `gemi` say how many cells"));
     assert_eq!(skill_problems(&sample(), skill), Vec::<String>::new());
 }
