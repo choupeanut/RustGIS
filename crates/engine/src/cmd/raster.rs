@@ -1341,10 +1341,17 @@ fn written_grads(name: &str, r: Raster) -> Result<(Raster, Vec<u8>), String> {
 /// is added. The write doesn't look at Cancel.
 fn add_grads_pack(s: &mut Session, p: &Value, name: &str, pack: Vec<u8>, zoom: Option<bool>, drawn: Option<DownloadRead>) -> CmdResult {
     let (mut r, tiff) = match drawn {
-        Some(DownloadRead::Written(r, tiff)) => (r, tiff),
-        _ => written_grads(name, read_grads_pack(name, &pack)?)?,
+        Some(DownloadRead::Written(r, tiff)) => {
+            drop(pack);
+            (r, tiff)
+        }
+        // The pack is let go once the grid is read, before the GeoTIFF is written.
+        _ => {
+            let r = read_grads_pack(name, &pack)?;
+            drop(pack);
+            written_grads(name, r)?
+        }
     };
-    drop(pack);
     // What a "layer" or "crs" given means for it, said as it is for the descriptor by path.
     r.lost.extend(raster::elevation_ignores(name, ps(p, "layer"), ps(p, "crs")));
     r.lost.push(String::from(
