@@ -32,9 +32,12 @@ pub struct WorkspaceState {
     pub profile_layer: String,
     pub profile_lines: String,
     pub profile: Option<Value>,
-    /// The place of the profile sample the pointer is over on the Profile pane's chart, and the
-    /// frame it was set in: the map marks it while that frame is this one or the last (#2329).
-    pub profile_cursor: Option<(rustgis_engine::geom::Coord, u64)>,
+    /// The place of the profile sample the pointer is over on the Profile pane's chart, which the
+    /// map marks (#2329). The pane sets it each time it is drawn and [`end_frame`] clears it when no
+    /// frame drew the pane, so it is never kept past the pane's closing.
+    pub profile_cursor: Option<rustgis_engine::geom::Coord>,
+    /// The Profile pane was drawn in this frame ([`end_frame`] reads and clears it).
+    pub profile_drawn: bool,
     /// The Time Series pane's Zarr layer, and the series read at points (`zarr.series`), newest last.
     pub series_layer: String,
     pub series: Vec<Value>,
@@ -367,6 +370,25 @@ pub fn jobs(app: &mut RustGisApp, ui: &mut Ui, _t: &Tokens) {
 
 /// Elevation profiles, drawn as a chart.
 pub fn profile(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
+    let before = app.ws.profile_cursor.take();
+    app.ws.profile_drawn = true;
+    profile_pane(app, ui, t);
+    if app.ws.profile_cursor != before {
+        // The map is in the root viewport, and this pane can be in a window of its own.
+        ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+    }
+}
+
+/// The end of a frame of the app's window, once every pane and window has been drawn: the marker
+/// the Profile pane asked of the map goes unless the pane was drawn in this frame (it closed). The
+/// map, drawn before a pane window, can show it for one frame more, so the next frame is asked for.
+pub fn end_frame(app: &mut RustGisApp, ctx: &egui::Context) {
+    if !std::mem::take(&mut app.ws.profile_drawn) && app.ws.profile_cursor.take().is_some() {
+        ctx.request_repaint();
+    }
+}
+
+fn profile_pane(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     message(app, ui);
     let map = app.session.map();
     let rasters: Vec<String> = map.layers.iter().filter(|l| l.is_raster()).map(|l| l.name.clone()).collect();
@@ -442,14 +464,12 @@ pub fn profile(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 .and_then(|v| v.as_array().and_then(|a| a.first().cloned()));
         }
     });
-    let Some(p) = app.ws.profile.clone() else {
-        app.ws.profile_cursor = None;
-        return;
-    };
-    let samples = profile_samples(&p);
-    let pts: Vec<(f64, f64)> = samples.iter().filter_map(|s| Some((s.distance, s.elevation?))).collect();
+    let Some(p) = app.ws.profile.clone() else { return };
+    let pts: Vec<(f64, f64)> = p["samples"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|s| Some((s["distance"].as_f64()?, s["elevation"].as_f64()?))).collect())
+        .unwrap_or_default();
     if pts.len() < 2 {
-        app.ws.profile_cursor = None;
         return;
     }
     let (lo, hi) = (p["min"].as_f64().unwrap_or(0.0), p["max"].as_f64().unwrap_or(1.0).max(p["min"].as_f64().unwrap_or(0.0) + 1.0));
@@ -457,30 +477,38 @@ pub fn profile(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     // A degenerate profile still needs a plotting span; its reported length stays unchanged.
     let plot_len = if len > 0.0 { len } else { 1.0 };
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 150.0), Sense::hover());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, tl!("Elevation profile")));
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 4.0, t.canvas);
     let to = |(d, z): (f64, f64)| {
         pos2(
             rect.min.x + PROFILE_MARGIN + (d / plot_len) as f32 * (rect.width() - 2.0 * PROFILE_MARGIN),
-            rect.max.y - 16.0 - ((z - lo) / (hi - lo)) as f32 * (rect.height() - 30.0),
+            rect.max.y - PROFILE_BASE - ((z - lo) / (hi - lo)) as f32 * (rect.height() - 30.0),
         )
     };
     let line: Vec<egui::Pos2> = pts.iter().map(|p| to(*p)).collect();
-    painter.add(egui::Shape::mesh(area_under(&line, rect.max.y - 16.0, t.accent.gamma_multiply(0.18))));
+    painter.add(egui::Shape::mesh(area_under(&line, rect.max.y - PROFILE_BASE, t.accent.gamma_multiply(0.18))));
     painter.add(egui::Shape::line(line, egui::Stroke::new(2.0, t.accent)));
     // The pointer over the chart: the sample nearest it, read out and, where it has a place, marked
     // on the map (#2329).
-    let hovered = resp.hover_pos().filter(|at| at.x.is_finite() && rect.width() > 2.0 * PROFILE_MARGIN).and_then(|at| {
-        nearest_sample(&samples, f64::from((at.x - rect.min.x - PROFILE_MARGIN) / (rect.width() - 2.0 * PROFILE_MARGIN)) * plot_len)
+    let imperial = app.ui.measurement_imperial;
+    let fmt = |v: f64| crate::measure_units::elevation(v, imperial);
+    let hover_at = resp
+        .hover_pos()
+        .filter(|_| rect.width() > 2.0 * PROFILE_MARGIN)
+        .map(|at| f64::from((at.x - rect.min.x - PROFILE_MARGIN) / (rect.width() - 2.0 * PROFILE_MARGIN)) * plot_len);
+    let samples = if hover_at.is_some() { profile_samples(&p) } else { Vec::new() };
+    let hovered = hover_at.and_then(|d| nearest_sample(&samples, d));
+    app.ws.profile_cursor = hovered.and_then(|s| s.at);
+    let readout = hovered.map(|s| {
+        let elevation = s.elevation.map_or_else(|| tl!("no data").to_string(), fmt);
+        let distance = crate::measure_units::distance(s.distance, imperial);
+        crate::i18n::fmt("Distance {distance} · elevation {elevation}", &[("distance", &distance), ("elevation", &elevation)])
     });
-    let cursor = hovered.and_then(|s| s.at);
-    if app.ws.profile_cursor.map(|c| c.0) != cursor {
-        // The map is in the root viewport, and this pane can be in a window of its own.
-        ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
-    }
-    app.ws.profile_cursor = cursor.map(|c| (c, ui.ctx().cumulative_frame_nr()));
-    let fmt = |v: f64| crate::measure_units::elevation(v, app.ui.measurement_imperial);
+    // The readout is the chart's value for a screen reader as well.
+    resp.widget_info(|| egui::WidgetInfo {
+        current_text_value: readout.clone(),
+        ..egui::WidgetInfo::labeled(egui::Role::Image, true, tl!("Elevation profile"))
+    });
     painter.text(rect.left_top() + vec2(6.0, 4.0), egui::Align2::LEFT_TOP, fmt(hi), regular(10.0), t.text_dim);
     painter.text(rect.left_bottom() + vec2(6.0, -4.0), egui::Align2::LEFT_BOTTOM, fmt(lo), regular(10.0), t.text_dim);
     painter.text(
@@ -490,23 +518,16 @@ pub fn profile(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         regular(10.0),
         t.text_dim,
     );
-    if let Some(s) = hovered {
+    if let (Some(s), Some(readout)) = (hovered, readout) {
         let x = to((s.distance, lo)).x;
-        painter.line_segment([pos2(x, rect.min.y + 16.0), pos2(x, rect.max.y - 16.0)], egui::Stroke::new(1.0, t.text_dim));
-        if let Some(z) = s.elevation {
-            painter.circle_filled(to((s.distance, z)), 3.5, t.accent);
-        }
-        let elevation = s.elevation.map_or_else(|| tl!("no data").to_string(), fmt);
-        painter.text(
-            pos2(rect.center().x, rect.min.y + 4.0),
-            egui::Align2::CENTER_TOP,
-            crate::i18n::fmt(
-                "Distance {distance} · elevation {elevation}",
-                &[("distance", &crate::measure_units::distance(s.distance, app.ui.measurement_imperial)), ("elevation", &elevation)],
-            ),
-            regular(10.0),
-            t.text,
+        painter.line_segment(
+            [pos2(x, rect.min.y + PROFILE_GUIDE_TOP), pos2(x, rect.max.y - PROFILE_BASE)],
+            egui::Stroke::new(1.0, t.text_dim),
         );
+        if let Some(z) = s.elevation {
+            painter.circle_filled(to((s.distance, z)), PROFILE_DOT_RADIUS, t.accent);
+        }
+        painter.text(pos2(rect.center().x, rect.min.y + PROFILE_TEXT_INSET), egui::Align2::CENTER_TOP, readout, regular(10.0), t.text);
     }
     ui.label(
         egui::RichText::new(crate::i18n::fmt(
@@ -647,6 +668,16 @@ fn series_progress(app: &mut RustGisApp, ui: &mut Ui) -> bool {
 
 /// The room left and right of the Profile pane's chart, in points.
 const PROFILE_MARGIN: f32 = 6.0;
+/// The room under the chart's baseline for the distance, and above it for the hover guide.
+const PROFILE_BASE: f32 = 16.0;
+const PROFILE_GUIDE_TOP: f32 = 16.0;
+/// How far the readout stands from the chart's top, and the size of the dot on the curve.
+const PROFILE_TEXT_INSET: f32 = 4.0;
+const PROFILE_DOT_RADIUS: f32 = 3.5;
+/// The ring the map draws at the hovered sample: its radius, its white halo's and its centre dot's.
+const CURSOR_RING_RADIUS: f32 = 8.0;
+const CURSOR_HALO_RADIUS: f32 = CURSOR_RING_RADIUS + 1.5;
+const CURSOR_DOT_RADIUS: f32 = 2.5;
 
 /// One sample of a profile (`profile.*`): its distance along the path, its elevation (none where
 /// the raster has no data) and its place, when it gives a finite longitude and latitude.
@@ -669,13 +700,19 @@ fn profile_samples(profile: &Value) -> Vec<ProfileSample> {
         .collect()
 }
 
-/// The sample nearest `distance` along the path (the earlier one at a tie); none for a distance
-/// that isn't a number or no samples.
+/// The sample nearest `distance` along the path, which the samples follow in order (the profile
+/// commands give them so); the earlier one at a tie. None for a distance that isn't a number or no
+/// samples.
 fn nearest_sample(samples: &[ProfileSample], distance: f64) -> Option<&ProfileSample> {
     if distance.is_nan() {
         return None;
     }
-    samples.iter().min_by(|a, b| (a.distance - distance).abs().total_cmp(&(b.distance - distance).abs()))
+    let after = samples.partition_point(|s| s.distance < distance);
+    let before = after.checked_sub(1).and_then(|i| samples.get(i));
+    match (before, samples.get(after)) {
+        (Some(b), Some(a)) => Some(if distance - b.distance <= a.distance - distance { b } else { a }),
+        (b, a) => b.or(a),
+    }
 }
 
 /// The marker on the map for the profile sample the pointer is over on the Profile pane's chart.
@@ -685,15 +722,10 @@ pub fn paint_cursor(
     t: &Tokens,
     to_screen: impl Fn(rustgis_engine::geom::Coord) -> Option<egui::Pos2>,
 ) {
-    let Some((at, frame)) = app.ws.profile_cursor else { return };
-    // Set in this frame or the last: a pane that closed or a pointer that left stops it.
-    if frame.saturating_add(1) < p.ctx().cumulative_frame_nr() {
-        return;
-    }
-    let Some(sp) = to_screen(at) else { return };
-    p.circle_filled(sp, 2.5, t.accent);
-    p.circle_stroke(sp, 9.5, egui::Stroke::new(1.0, Color32::WHITE));
-    p.circle_stroke(sp, 8.0, egui::Stroke::new(2.0, t.accent));
+    let Some(sp) = app.ws.profile_cursor.and_then(to_screen) else { return };
+    p.circle_filled(sp, CURSOR_DOT_RADIUS, t.accent);
+    p.circle_stroke(sp, CURSOR_HALO_RADIUS, egui::Stroke::new(1.0, Color32::WHITE));
+    p.circle_stroke(sp, CURSOR_RING_RADIUS, egui::Stroke::new(2.0, t.accent));
 }
 
 /// The area between a profile's line and its base, as one quad (two triangles) per segment: a

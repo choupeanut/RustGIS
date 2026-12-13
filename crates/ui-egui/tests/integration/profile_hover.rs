@@ -113,3 +113,37 @@ fn a_profile_without_places_reads_but_marks_nothing() {
     assert!(painted_text(&h).iter().any(|s| s == "Distance 500 m · elevation 35 m"));
     assert!(painted_rings(&h).iter().all(|(_, r)| (*r - 8.0).abs() > 0.01), "{:?}", painted_rings(&h));
 }
+
+fn steps(h: &mut egui_kittest::Harness<'_, RustGisApp>) {
+    for _ in 0..4 {
+        h.step();
+    }
+}
+
+#[test]
+fn closing_the_pane_while_hovering_takes_the_ring_off_the_map() {
+    let mut h = harness(three_places());
+    hover_chart(&mut h);
+    assert!(marked_at(&h, 1.0, 1.0));
+    // A shortcut closes the pane while the pointer rests where the chart was.
+    h.state_mut().run("ui.pane.profile", json!({})).unwrap();
+    steps(&mut h);
+    assert!(h.state().ws.profile_cursor.is_none());
+    assert!(!marked_at(&h, 1.0, 1.0), "the ring stayed after the pane closed");
+    assert!(!painted_text(&h).iter().any(|s| s.starts_with("Distance ")));
+}
+
+/// The window is drawn after the map in a frame, so the map marks what the last frame's window set.
+#[test]
+fn a_profile_in_a_window_of_its_own_marks_the_map_and_the_ring_goes_with_the_pointer() {
+    let mut h = harness(three_places());
+    h.state_mut().run("ui.pane.window", json!({"pane": "Profile", "detached": true})).unwrap();
+    steps(&mut h);
+    hover_chart(&mut h);
+    steps(&mut h);
+    assert!(marked_at(&h, 1.0, 1.0), "no ring while the window is hovered: {:?}", painted_rings(&h));
+    h.event(egui::Event::PointerMoved(egui::pos2(300.0, 20.0)));
+    steps(&mut h);
+    assert!(h.state().ws.profile_cursor.is_none());
+    assert!(!marked_at(&h, 1.0, 1.0), "the ring stayed after the pointer left the window");
+}
