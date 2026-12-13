@@ -878,16 +878,12 @@ impl GpkgSource {
         }
         let mut sql = format!("SELECT {} FROM {}", self.select_list(), quote(&self.table));
         let mut row_bound = 0;
-        // A stored record fits in the database's logical pages. Account for SQLite's per-field
-        // buffers, and for UTF-16 text and its UTF-8 conversion overlapping.
-        let copies = if workspace.is_none() {
-            1usize
-        } else {
-            let encoding = conn.pragma_query_value(None, "encoding", |row| row.get::<_, String>(0)).map_err(err)?;
-            if encoding.eq_ignore_ascii_case("utf-8") { 1 } else { 3 }
-        };
         let budget = if guarded {
             use std::fmt::Write;
+            let encoding = conn.pragma_query_value(None, "encoding", |row| row.get::<_, String>(0)).map_err(err)?;
+            // A stored record fits in the database's logical pages. Account for SQLite's
+            // per-field buffers, and for UTF-16 text and its UTF-8 conversion overlapping.
+            let copies = if encoding.eq_ignore_ascii_case("utf-8") { 1usize } else { 3 };
             row_bound = page_bytes.saturating_mul(copies).saturating_add(width.saturating_add(2).saturating_mul(64));
             // SQLite reads the length of stored text and blobs from the record header.
             // A cheap upper bound usually fits. Near the limit use the exact charge so
@@ -978,13 +974,12 @@ impl GpkgSource {
             }
             if let Some(capped) = &capped {
                 let room = room_for_row(capped, usize::try_from(SQLITE_LENGTH_MAX).unwrap_or(usize::MAX))?;
-                // Every cell of the row may be as long as the limit, so each gets its share of
-                // the allowance: the row can't take more than is left. The cost is that a value
-                // longer than that share is refused even when it alone would fit: about 25 MiB
-                // of 768 MiB for 30 columns. The refusal names the way out, as any past the
-                // budget does (filter or clip first, or raise the cap).
-                let cap = cell_cap(room, copies, width.saturating_add(2));
-                conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, cap).map_err(err)?;
+                // One value longer than all the room left for the row would fail the check after
+                // the row, so it is refused before SQLite holds it. The cap is not divided among
+                // the row's cells nor by the database's text encoding: a value that fits the
+                // budget reads as it did before, and the check after the row still measures the
+                // whole row (#4017).
+                conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, cell_cap(room)).map_err(err)?;
             }
             let r = match rows.next() {
                 Ok(Some(r)) => r,
@@ -1130,11 +1125,11 @@ impl SqliteRowBudget {
 /// SQLite's own greatest `SQLITE_LIMIT_LENGTH`: no cell is capped above it.
 const SQLITE_LENGTH_MAX: i32 = i32::MAX;
 
-/// The longest value SQLite may hold for one of a row's `cells` when `room` bytes are left for
-/// the row, `copies` of a text value being held at once (3 for a UTF-16 database, which SQLite
-/// converts). Never negative, as SQLite ignores a negative limit.
-fn cell_cap(room: usize, copies: usize, cells: usize) -> i32 {
-    i32::try_from(room / copies.max(1).saturating_mul(cells.max(1))).unwrap_or(SQLITE_LENGTH_MAX)
+/// The longest value SQLite may hold when `room` bytes are left for the row: all of it, as one
+/// value past it can't pass the check after the row. Never negative, as SQLite ignores a negative
+/// limit.
+fn cell_cap(room: usize) -> i32 {
+    i32::try_from(room).unwrap_or(SQLITE_LENGTH_MAX)
 }
 
 /// How to fetch rows of `table` in a scan's order ([`RowOrder`]). Only "no such row" answers a
@@ -2242,7 +2237,7 @@ mod tests {
         use super::FeatureSource;
         // (kind, the budget, the value's size)
         let mut late = Vec::new();
-        for (kind, budget, cell) in [("view", 4usize << 20, 64usize << 20), ("generated", 4 << 20, 64 << 20), ("real", 40 << 20, 30 << 20)]
+        for (kind, budget, cell) in [("view", 4usize << 20, 64usize << 20), ("generated", 4 << 20, 64 << 20), ("real", 40 << 20, 64 << 20)]
         {
             let (_dir, path, layer) = unmeasured_fixture(kind, Some(cell));
             let source = super::GpkgSource::open(&path, Some(layer)).unwrap();
@@ -2294,15 +2289,14 @@ mod tests {
     #[test]
     fn a_value_of_the_cap_s_length_is_held() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
-        let cap = super::cell_cap(3 << 20, 1, 2);
+        let cap = super::cell_cap(3 << 20);
         conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, cap).unwrap();
         let length = |n: i32| conn.query_row(&format!("SELECT length(zeroblob({n}))"), [], |row| row.get::<_, i64>(0));
         assert_eq!(length(cap).unwrap(), i64::from(cap));
         assert!(length(cap + 1).is_err());
     }
 
-    /// A GeoPackage copied into a UTF-16 database, which SQLite converts to UTF-8 as it reads:
-    /// the read takes three copies of a value into account, so the cap is a third of a UTF-8 one.
+    /// A GeoPackage copied into a UTF-16 database, which SQLite converts to UTF-8 as it reads.
     fn as_utf16(source: &std::path::Path) -> std::path::PathBuf {
         use rusqlite::types::Value as Cell;
         let path = source.with_file_name("utf16.gpkg");
@@ -2338,22 +2332,45 @@ mod tests {
         path
     }
 
-    /// A value under the cap is read; the same one is refused when the database is UTF-16, whose
-    /// cap is a third as long.
+    /// A GDAL-style layer: one line of about 30 MiB and 30 REAL columns, which keep it off the
+    /// guarded path. With a 256 MiB budget it loads as it did before the cap, in a UTF-8 database
+    /// and in a UTF-16 one alike: the cap is the room left for the row, not a share of it per
+    /// cell or per text copy (#4017).
     #[test]
-    fn a_value_under_the_cap_is_read_and_a_utf16_database_caps_it_lower() {
+    fn a_large_geometry_beside_real_columns_loads_in_utf8_and_utf16() {
         use super::FeatureSource;
-        // About 3.7 MiB of the 4 MiB is left for the row: 1.8 MiB a cell in UTF-8, 0.6 MiB in UTF-16.
-        let (_dir, path, layer) = unmeasured_fixture("view", Some(1 << 20));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wide.gpkg");
+        let line: Vec<rustgis_geom::Coord> = (0..2_000_000).map(|i| rustgis_geom::Coord::new(f64::from(i) * 1e-6, 1.0)).collect();
+        let mut lines = crate::Dataset::new("wide", crate::GeometryType::Polyline, Vec::new());
+        lines.push_next(Some(crate::Geometry::Line(vec![line])), Vec::new());
+        super::write(&lines, &path).unwrap();
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false).unwrap();
+        let geometry_bytes: i64 = writer.query_row("SELECT length(geom) FROM wide", [], |row| row.get(0)).unwrap();
+        assert!(geometry_bytes > 30 << 20, "{geometry_bytes}");
+        let mut sql = String::new();
+        for k in 0..30 {
+            sql.push_str(&format!("ALTER TABLE wide ADD COLUMN r{k} REAL; UPDATE wide SET r{k} = {k}.5;"));
+        }
+        writer.execute_batch(&sql).unwrap();
+        drop(writer);
         let utf16 = as_utf16(&path);
-        let check = |bytes: usize| if bytes > 4 << 20 { Err(crate::DataError::Format("row budget".into())) } else { Ok(()) };
-        let read = |path: &std::path::Path| {
-            let source = super::GpkgSource::open(path, Some(layer)).unwrap();
-            source.visit_whole_rows_with_workspace(&check, &|| 4 << 20, &mut |_, _| Ok(())).unwrap()
-        };
-        assert!(read(&path).is_ok());
-        let refused = read(&utf16).unwrap_err();
-        assert_eq!(refused.to_string(), crate::DataError::Format("row budget".into()).to_string());
+        let budget = 256usize << 20;
+        let check = |bytes: usize| if bytes > budget { Err(crate::DataError::Format("row budget".into())) } else { Ok(()) };
+        for file in [&path, &utf16] {
+            let source = super::GpkgSource::open(file, Some("wide")).unwrap();
+            assert_eq!(source.info().fields.len(), 30);
+            let mut rows = 0;
+            source
+                .visit_whole_rows_with_workspace(&check, &|| budget, &mut |_, _| {
+                    rows += 1;
+                    Ok(())
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(rows, 1, "{}", file.display());
+        }
     }
 
     /// Ordinary values on those layers read as they do without a budget, with nothing said.
@@ -2373,11 +2390,9 @@ mod tests {
 
     #[test]
     fn cell_cap_follows_the_allowance_left() {
-        assert_eq!(super::cell_cap(0, 1, 5), 0);
-        assert_eq!(super::cell_cap(usize::MAX, 1, 1), i32::MAX);
-        assert_eq!(super::cell_cap(1 << 20, 3, 4), (1 << 20) / 12);
-        // Neither a row without cells nor a copy count of 0 divides by zero.
-        assert_eq!(super::cell_cap(100, 0, 0), 100);
+        assert_eq!(super::cell_cap(0), 0);
+        assert_eq!(super::cell_cap(1 << 20), 1 << 20);
+        assert_eq!(super::cell_cap(usize::MAX), i32::MAX);
     }
 
     #[test]
