@@ -286,7 +286,7 @@ pub(crate) enum SaveStep {
     Stored(String),
     /// The host left it to the browser: download it.
     Fallthrough,
-    /// The host failed; this is said (and the file is not downloaded).
+    /// The host failed; this is said, and the file is downloaded instead.
     Failed(String),
 }
 

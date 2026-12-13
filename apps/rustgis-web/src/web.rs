@@ -1521,10 +1521,14 @@ fn services(
         })),
         open_options: None,
         // The host page's `save`, when it has one, may answer later: the file is then downloaded
-        // after all if it says no, and an error is a notice (`finish_save`).
+        // after all if it says no or fails, and a failure is an error notice (`finish_save`).
         download: Some(Box::new(move |name: &str, bytes: std::sync::Arc<Vec<u8>>| match crate::host_js::start_save(name, &bytes) {
             None => download(name, &bytes),
-            Some(Err(e)) => Err(e),
+            Some(Err(e)) => {
+                save_notes.lock().unwrap_or_else(|e| e.into_inner()).push((e, true));
+                save_ctx.request_repaint();
+                download(name, &bytes)
+            }
             Some(Ok(call)) => {
                 wasm_bindgen_futures::spawn_local(finish_save(call, name.to_string(), bytes, save_notes.clone(), save_ctx.clone()));
                 Ok(())
@@ -1555,17 +1559,26 @@ fn services(
 }
 
 /// Finishes a save the host page took: said when it stored the file, downloaded when it left the
-/// file to the browser, an error notice when it failed.
+/// file to the browser. When its promise rejects, the delivery was already reported as offered, so
+/// the file is downloaded after all (never lost) and the host's failure is an error notice.
 async fn finish_save(call: wasm_bindgen::JsValue, name: String, bytes: std::sync::Arc<Vec<u8>>, notes: Notes, ctx: egui::Context) {
-    let say = match crate::host::save_step(crate::host_js::saved(call).await, &name) {
-        crate::host::SaveStep::Stored(text) => (text, false),
-        crate::host::SaveStep::Fallthrough => match download(&name, &bytes) {
-            Ok(()) => return,
-            Err(e) => (e, true),
-        },
-        crate::host::SaveStep::Failed(text) => (text, true),
-    };
-    notes.lock().unwrap_or_else(|e| e.into_inner()).push(say);
+    let mut say = Vec::new();
+    let step = crate::host::save_step(crate::host_js::saved(call).await, &name);
+    match step {
+        crate::host::SaveStep::Stored(text) => say.push((text, false)),
+        crate::host::SaveStep::Fallthrough | crate::host::SaveStep::Failed(_) => {
+            if let crate::host::SaveStep::Failed(text) = step {
+                say.push((text, true));
+            }
+            if let Err(e) = download(&name, &bytes) {
+                say.push((e, true));
+            }
+        }
+    }
+    if say.is_empty() {
+        return;
+    }
+    notes.lock().unwrap_or_else(|e| e.into_inner()).extend(say);
     ctx.request_repaint();
 }
 

@@ -352,8 +352,8 @@ when the object, or a member, is missing. Under `?embed` the whole object is ign
   in a notice. If you answer `null` after the browser stopped counting the click as
   the user's, the app shows its own file panel instead of the browser's chooser.
 - `save` answers `true` when it stored the file and anything else to have the browser download
-  it as usual. If it throws or its promise rejects, an error notice says so and the file is not
-  downloaded. The project still counts as unsaved afterwards, as it does after a download.
+  it as usual. If it throws or its promise rejects, an error notice says so and the browser
+  downloads the file instead, so it is never lost. The project still counts as unsaved afterwards, as it does after a download.
 - `onReady(api)` is called once. `api.addUrl(url, name)` adds data by its web address and
   `api.openProjectUrl(url)` opens a project by its address, as `?data=` and `?project=` do, but
   into the running map; both queue the command for the next frame and throw when the address is
