@@ -18,21 +18,6 @@ use rustgis_ui_egui::{FindChords, Inbox, RustGisApp, Services, Slot};
 use crate::parts::Notes;
 use wasm_bindgen::JsCast as _;
 
-fn data_extensions() -> Vec<&'static str> {
-    use rustgis_ui_egui::rustgis_engine::data::{formats::by_extension, io::READ_EXTENSIONS, raster::ELEVATION_EXTENSIONS};
-
-    // Loose Shapefiles can be picked together with their companion files.
-    let parts =
-        by_extension("shp").into_iter().flat_map(|format| format.companions.iter().copied()).filter(|ext| !READ_EXTENSIONS.contains(ext));
-    READ_EXTENSIONS
-        .iter()
-        .copied()
-        .chain(parts)
-        // Styles picked beside their data, geotagged photos, tile packages and rasters.
-        .chain(["qml", "jpg", "jpeg", "mbtiles", "tif", "tiff", "asc", "grb", "grib", "grb2", "grib2"])
-        .chain(ELEVATION_EXTENSIONS)
-        .collect()
-}
 const CANVAS_ID: &str = "rustgis_canvas";
 const LOADING_ID: &str = "rustgis_loading";
 
@@ -102,6 +87,7 @@ pub fn start() {
                     let inbox: Inbox = Inbox::default();
                     let font_inbox: Inbox = Inbox::default();
                     let notes = Notes::default();
+                    let host_queue = crate::host_js::Queue::default();
                     let q = query();
                     let allow_links = crate::embed::startup_links_allowed(embedded);
                     let project = if allow_links { params(&q, "project", 1).into_iter().next() } else { None };
@@ -112,6 +98,7 @@ pub fn start() {
                         cc.egui_ctx.clone(),
                         embedded,
                         preview,
+                        host_queue.clone(),
                     ));
                     app.embedded = embedded;
                     // Settings › Start-up, unless `?blank`, `?projection=EPSG:3010` (a preset id,
@@ -243,6 +230,10 @@ pub fn start() {
                             false,
                         );
                     }
+                    // The host page's `onReady` gets its command handle (never under `?embed`).
+                    for (text, error) in crate::host_js::ready(embedded, &host_queue, &cc.egui_ctx) {
+                        app.session.notify(text, error);
+                    }
                     let embed = if embedded {
                         match Embed::listen(cc.egui_ctx.clone()) {
                             Ok(e) => Some(e),
@@ -254,7 +245,7 @@ pub fn start() {
                     } else {
                         None
                     };
-                    Ok(Box::new(WebShell { app, inbox, notes, dirty, embed, taken, taken_print: None }))
+                    Ok(Box::new(WebShell { app, inbox, notes, dirty, embed, host_queue, taken, taken_print: None }))
                 }),
             )
             .await;
@@ -318,6 +309,8 @@ struct WebShell {
     notes: Notes,
     dirty: Rc<Cell<bool>>,
     embed: Option<Embed>,
+    /// Commands the host page asked for (`window.rustgisHost`, see `host.rs`), run on the next frame.
+    host_queue: crate::host_js::Queue,
     /// The app's Ctrl (⌘) shortcuts, kept current for [`keep_app_shortcuts`].
     taken: TakenKeys,
     /// [`RustGisApp::shortcuts_fingerprint`] and [`RustGisApp::script_find_keys`] when `taken`
@@ -471,6 +464,13 @@ impl eframe::App for WebShell {
         let notes = std::mem::take(&mut *self.notes.lock().unwrap_or_else(|e| e.into_inner()));
         for (text, error) in notes {
             self.app.session.notify(text, error);
+        }
+        let asked = self.host_queue.borrow_mut().take();
+        for command in asked {
+            let (id, params) = command.command();
+            if let Err(e) = self.app.run(id, params) {
+                self.app.session.notify(message_with_address(command.url(), &e), true);
+            }
         }
         if let Some(embed) = &mut self.embed {
             embed.exchange(&mut self.app, ctx);
@@ -1293,7 +1293,15 @@ pub(crate) async fn delay(ms: i32) -> Result<(), String> {
 /// `?embed` and a pull request preview never touch browser storage: embedded, preferences aren't
 /// kept (the page that embeds the app holds the work) and plugin settings last for the visit; in a
 /// preview, both last for the visit.
-fn services(inbox: Inbox, font_inbox: Inbox, notes: Notes, ctx: egui::Context, embedded: bool, preview: bool) -> Services {
+fn services(
+    inbox: Inbox,
+    font_inbox: Inbox,
+    notes: Notes,
+    ctx: egui::Context,
+    embedded: bool,
+    preview: bool,
+    host_queue: crate::host_js::Queue,
+) -> Services {
     rustgis_ui_egui::rustgis_engine::cooperative::install(|resume| {
         wasm_bindgen_futures::spawn_local(async move {
             let result = delay(0).await.map_err(|_| "the browser could not schedule the next part of the read".to_string());
@@ -1360,6 +1368,7 @@ fn services(inbox: Inbox, font_inbox: Inbox, notes: Notes, ctx: egui::Context, e
     let arcgis_ctx = ctx.clone();
     let copernicus_ctx = ctx.clone();
     let clipboard_ctx = ctx.clone();
+    let (save_notes, save_ctx) = (notes.clone(), ctx.clone());
     Services {
         save_project: None,
         // The browser's camera isn't asked yet (a phone's shell asks its own).
@@ -1484,13 +1493,27 @@ fn services(inbox: Inbox, font_inbox: Inbox, notes: Notes, ctx: egui::Context, e
             } else if purpose == "picture" {
                 rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("Pictures"), &["png", "jpg", "jpeg"])
             } else {
-                rfd::AsyncFileDialog::new().add_filter("Vector and raster data", &data_extensions())
+                rfd::AsyncFileDialog::new().add_filter("Vector and raster data", &crate::picker::data_extensions())
             };
             // Data may come several files at once (photos gather in one layer), as may the
             // assistant's pictures.
             let many = matches!(purpose, "data" | "shapefile" | "assistantPicture");
             let data_upload = matches!(purpose, "data" | "shapefile" | "project") || dxf.is_some() || delimited.is_some();
+            // The host page's own picker, when it has one, is asked now (it may need this click's user
+            // activation); `null` from it leaves the pick to the browser's dialog below.
+            let host_pick = crate::host_js::call_pick(purpose, many);
+            let (host_purpose, host_queue) = (purpose.to_string(), host_queue.clone());
             wasm_bindgen_futures::spawn_local(async move {
+                if let Some(call) = host_pick {
+                    match crate::host_js::take_pick(call, &host_purpose, many, &mark, data_upload, &notes, &host_queue).await {
+                        crate::host_js::Taken::Files(files) => {
+                            read_together(files, &mark, data_upload, &inbox, notes).await;
+                            ctx.request_repaint();
+                            return;
+                        }
+                        crate::host_js::Taken::Fallthrough => {}
+                    }
+                }
                 let files: Vec<rfd::FileHandle> =
                     if many { dialog.pick_files().await.unwrap_or_default() } else { dialog.pick_file().await.into_iter().collect() };
                 read_together(files.iter().map(|f| f.inner().clone()).collect(), &mark, data_upload, &inbox, notes).await;
@@ -1498,7 +1521,16 @@ fn services(inbox: Inbox, font_inbox: Inbox, notes: Notes, ctx: egui::Context, e
             });
         })),
         open_options: None,
-        download: Some(Box::new(|name: &str, bytes: std::sync::Arc<Vec<u8>>| download(name, &bytes))),
+        // The host page's `save`, when it has one, may answer later: the file is then downloaded
+        // after all if it says no, and an error is a notice (`finish_save`).
+        download: Some(Box::new(move |name: &str, bytes: std::sync::Arc<Vec<u8>>| match crate::host_js::start_save(name, &bytes) {
+            None => download(name, &bytes),
+            Some(Err(e)) => Err(e),
+            Some(Ok(call)) => {
+                wasm_bindgen_futures::spawn_local(finish_save(call, name.to_string(), bytes, save_notes.clone(), save_ctx.clone()));
+                Ok(())
+            }
+        })),
         inbox: Some(inbox),
         geolibre_manifests: Some(Box::new(move |slot| crate::geolibre::manifests(slot, gl_list_ctx.clone()))),
         geolibre_run: Some(Box::new(move |job, slot| crate::geolibre::run(job, slot, gl_run_ctx.clone()))),
@@ -1521,6 +1553,21 @@ fn services(inbox: Inbox, font_inbox: Inbox, notes: Notes, ctx: egui::Context, e
             });
         })),
     }
+}
+
+/// Finishes a save the host page took: said when it stored the file, downloaded when it left the
+/// file to the browser, an error notice when it failed.
+async fn finish_save(call: wasm_bindgen::JsValue, name: String, bytes: std::sync::Arc<Vec<u8>>, notes: Notes, ctx: egui::Context) {
+    let say = match crate::host::save_step(crate::host_js::saved(call).await, &name) {
+        crate::host::SaveStep::Stored(text) => (text, false),
+        crate::host::SaveStep::Fallthrough => match download(&name, &bytes) {
+            Ok(()) => return,
+            Err(e) => (e, true),
+        },
+        crate::host::SaveStep::Failed(text) => (text, true),
+    };
+    notes.lock().unwrap_or_else(|e| e.into_inner()).push(say);
+    ctx.request_repaint();
 }
 
 /// Saves bytes through a temporary `<a download>` link.

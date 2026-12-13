@@ -82,6 +82,24 @@ pub(crate) fn discard_failed_cst_markers(read: &mut Vec<(String, Vec<u8>)>, mark
     });
 }
 
+/// The extensions the browser's Add Data dialog offers: the formats read, a Shapefile's loose parts,
+/// styles, geotagged photos, tile packages, rasters and elevation models.
+pub(crate) fn data_extensions() -> Vec<&'static str> {
+    use rustgis_engine::data::{formats::by_extension, io::READ_EXTENSIONS, raster::ELEVATION_EXTENSIONS};
+
+    // Loose Shapefiles can be picked together with their companion files.
+    let parts =
+        by_extension("shp").into_iter().flat_map(|format| format.companions.iter().copied()).filter(|ext| !READ_EXTENSIONS.contains(ext));
+    READ_EXTENSIONS
+        .iter()
+        .copied()
+        .chain(parts)
+        // Styles picked beside their data, geotagged photos, tile packages and rasters.
+        .chain(["qml", "jpg", "jpeg", "mbtiles", "tif", "tiff", "asc", "grb", "grib", "grb2", "grib2"])
+        .chain(ELEVATION_EXTENSIONS)
+        .collect()
+}
+
 /// Returns the static extension filter list for a named picker `purpose`, when it uses one.
 pub(crate) fn filter_extensions(purpose: &str) -> Option<&'static [&'static str]> {
     match purpose {
