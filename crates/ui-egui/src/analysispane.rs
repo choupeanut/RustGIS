@@ -790,6 +790,18 @@ fn function_step(w: &Workflow) -> Result<Value, String> {
     Ok(step)
 }
 
+/// Adds the Function Editor's step to its chain, which clears an error said before; one that is
+/// refused is said and leaves the chain as it was.
+fn add_step(w: &mut Workflow) {
+    match function_step(w) {
+        Ok(step) => {
+            w.chain.push(step.to_string());
+            w.error = None;
+        }
+        Err(e) => w.error = Some(e),
+    }
+}
+
 /// The Suitability Modeler's two weights (empty: the command's 1), the box that isn't a number named.
 fn suitability_weights(w: &Workflow) -> Result<[Option<Value>; 2], String> {
     Ok([number_param(&w.number, tl_raw!("First weight"))?, number_param(&w.number2, tl_raw!("Second weight"))?])
@@ -1096,10 +1108,7 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             } else {
                 ui.horizontal(|ui| {
                     if ui.button(tl!("Add Step")).clicked() {
-                        match function_step(&app.workflow) {
-                            Ok(step) => app.workflow.chain.push(step.to_string()),
-                            Err(e) => app.workflow.error = Some(e),
-                        }
+                        add_step(&mut app.workflow);
                     }
                     if ui.button(tl!("Clear")).clicked() {
                         app.workflow.chain.clear();
@@ -3468,6 +3477,24 @@ mod tests {
         assert_eq!(step("threshold", "0.5").map(|s| s["value"].clone()), Ok(json!(0.5)));
         assert_eq!(step("threshold", "").map(|s| s.get("value").cloned()), Ok(None));
         assert_eq!(step("hillshade", "abc").map(|s| s.get("value").cloned()), Ok(None));
+    }
+
+    /// Add Step says why a step is refused and leaves the chain as it was; a step that is added after
+    /// that clears the error (#4583).
+    #[test]
+    fn add_step_clears_the_error_it_said_before() {
+        let mut w = Workflow { function: "threshold".into(), number: "abc".into(), ..Default::default() };
+        add_step(&mut w);
+        assert_eq!(w.error.as_deref(), Some("Value: 'abc' isn't a number"));
+        assert!(w.chain.is_empty());
+        w.number = "0.5".into();
+        add_step(&mut w);
+        assert_eq!(w.error, None);
+        assert_eq!(w.chain.len(), 1);
+        w.number = "x".into();
+        add_step(&mut w);
+        assert_eq!(w.error.as_deref(), Some("Value: 'x' isn't a number"));
+        assert_eq!(w.chain.len(), 1, "a refused step leaves the chain as it was");
     }
 
     /// The Resample box sends the factor as typed, as the command line would (#4238): 2.6 and
