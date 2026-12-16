@@ -409,15 +409,7 @@ fn a_project_saved_with_an_exaggeration_past_the_limit_opens_clamped_with_one_no
     assert_eq!(top, top_at_max, "the same geometry as one saved at the limit");
 
     // The notice is translatable: its key keeps the placeholders and the text is made from them.
-    let (mut s, _) = blocked();
-    let mut project = s.project.clone();
-    if let Some(t) = project.maps.first_mut().and_then(|m| m.view.terrain.as_mut()) {
-        t.exaggeration = 45.0;
-    }
-    let mark = s.notice_mark();
-    crate::cmd::project::reset_to(&mut s, project).unwrap();
-    let notices = s.notices_since(mark);
-    let n = notices.iter().find(|n| n.text.contains("exaggeration")).unwrap();
+    let n = s.notices.iter().find(|n| n.text.contains("exaggeration")).unwrap();
     let translated = n.translated(|key, args| {
         assert!(key.contains("above the most") && key.contains("{asked}") && key.contains("{max}") && key.contains("{drawn}"), "{key}");
         args.iter().fold(key.to_string(), |text, (name, value)| text.replace(&format!("{{{name}}}"), value))
@@ -494,4 +486,38 @@ fn the_saved_fixture_with_an_exaggeration_past_the_limit_opens_at_the_limit_and_
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(said[0].text.contains("45") && said[0].text.contains("drawn at 20"), "{}", said[0].text);
     assert_eq!(s.map().view.terrain.as_ref().map(|t| t.exaggeration), Some(rustgis_map::view::MAX_EXAGGERATION));
+}
+
+#[test]
+fn a_map_imported_with_an_exaggeration_past_the_limit_is_clamped_and_said() {
+    use rustgis_map::view::{Terrain, TerrainEncoding, TerrainSource};
+    let (mut s, _) = blocked();
+    let mut map = s.project.maps[0].clone();
+    map.name = "Imported".into();
+    map.layers.clear();
+    let tiles = |exaggeration| Terrain {
+        source: TerrainSource::Tiles { url: "https://e.com/{z}/{x}/{y}.png".into(), encoding: TerrainEncoding::Terrarium },
+        exaggeration,
+        block: None,
+        water: None,
+    };
+    map.view.terrain = Some(tiles(45.0));
+    let mark = s.notice_mark();
+    s.run("map.import", &json!({"text": serde_json::to_string(&map).unwrap()})).unwrap();
+    let said: Vec<_> = s.notices_since(mark).iter().filter(|n| n.text.contains("exaggeration")).map(|n| n.text.clone()).collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("45") && said[0].contains("drawn at 20"), "{}", said[0]);
+    let held = |s: &crate::Session, name: &str| {
+        s.project.maps.iter().find(|m| m.name == name).and_then(|m| m.view.terrain.as_ref()).map(|t| t.exaggeration)
+    };
+    assert_eq!(held(&s, "Imported"), Some(rustgis_map::view::MAX_EXAGGERATION));
+    assert_eq!(held(&s, &s.project.maps[0].name), Some(2.0), "the maps already open are left as they were");
+
+    // In range: nothing said, nothing changed.
+    map.name = "Gentle".into();
+    map.view.terrain = Some(tiles(3.0));
+    let mark = s.notice_mark();
+    s.run("map.import", &json!({"text": serde_json::to_string(&map).unwrap()})).unwrap();
+    assert!(s.notices_since(mark).iter().all(|n| !n.text.contains("exaggeration")), "{:?}", s.notices_since(mark));
+    assert_eq!(held(&s, "Gentle"), Some(3.0));
 }
