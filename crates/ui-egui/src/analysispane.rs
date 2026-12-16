@@ -2270,8 +2270,8 @@ fn trend(app: &mut RustGisApp, ui: &mut Ui, rasters: &[String]) {
     match f.alpha.trim() {
         "" => {}
         a => match a.parse::<f64>() {
-            Ok(a) => p["alpha"] = json!(a),
-            Err(_) => bad = Some(tl!("The significance level is a number, such as 0.05").to_string()),
+            Ok(a) if a.is_finite() => p["alpha"] = json!(a),
+            _ => bad = Some(tl!("The significance level is a number, such as 0.05").to_string()),
         },
     }
     match f.min_valid.trim() {
@@ -5090,6 +5090,36 @@ mod tests {
             _ => None,
         });
         assert_eq!(copied, Some(pretty(&long)), "Copy keeps the long line whole");
+    }
+
+    /// A significance level that is no finite number (`NaN`, `inf`, `1e400`) is refused by the form,
+    /// not dropped for the default 0.05 (#4583).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn trend_refuses_a_significance_level_that_is_not_a_finite_number() {
+        for text in ["NaN", "inf", "1e400"] {
+            let mut app = RustGisApp::with_sample();
+            app.run("ui.pane.workflows", json!({"section": "trend"})).unwrap();
+            app.workflow.trend.test = "hamedRao".into();
+            app.workflow.trend.alpha = text.into();
+            let mut fonts = false;
+            let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 900.0)).build_ui_state(
+                move |ui, app: &mut RustGisApp| {
+                    if !fonts {
+                        crate::theme::install_fonts(ui.ctx(), &[], None);
+                        fonts = true;
+                        return;
+                    }
+                    app.logic(ui.ctx());
+                    app.ui(ui);
+                },
+                app,
+            );
+            h.run();
+            h.get_by_label("Run").click();
+            h.run();
+            assert_eq!(h.state().workflow.error.as_deref(), Some("The significance level is a number, such as 0.05"), "{text}");
+        }
     }
 
     /// Ready Trend completions land through the real app frame without replacing another
