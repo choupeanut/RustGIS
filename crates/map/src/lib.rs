@@ -2415,8 +2415,8 @@ impl Layer {
     /// ([`ground::Ground::in_own`]), or when it holds the whole layer ([`Layer::on_ground_whole`]),
     /// which needs no walk over its shapes, unless a row has none to walk (a row without a shape,
     /// or an empty one, is left out of a frame holding the layer as of any other, #4663). Otherwise,
-    /// one walk over the drawn rows' shapes, with nothing kept beyond the row mask, one byte a row as [`Layer::drawn_rows_with`] makes it and
-    /// the renderer's classing reads it. It
+    /// one walk over the drawn rows' shapes, with nothing kept beyond the row mask, one byte a row
+    /// as [`Layer::drawn_rows_with`] makes it and the renderer's classing reads it. It
     /// looks at Cancel every [`GROUND_CHECK_ROWS`] rows, as the page drawing that asks for it
     /// does (`rustgis_data::progress::check`, which a stopped drawing sets): cancelled, it stops
     /// and keeps the rows it hasn't looked at, for a drawing that is thrown away.
@@ -2440,9 +2440,10 @@ impl Layer {
     /// a shape, as the extent leaves a row without one out (#4663). A legend of it then needs no
     /// walk over its shapes, as one beside a frame that shows it all.
     pub fn on_ground_whole(&self, ground: &ground::Ground) -> bool {
-        // The extent leaves out a row with no shape, which no ground holds (#4663): such a layer is walked.
-        // The extent leaves out a row with no shape, which no ground holds (#4663): such a layer is walked.
-        self.extent_cache.placeless(&self.dataset, self.geometry_rev) == 0 && ground.holds_lonlat(&self.extent())
+        // The extent leaves out a row with no shape, which no ground holds (#4663): such a layer is
+        // walked. Looked at only for a frame that holds the extent, so a frame over part of the
+        // layer, the usual one of a map series, never asks for it.
+        ground.holds_lonlat(&self.extent()) && self.extent_cache.placeless(&self.dataset, self.geometry_rev) == 0
     }
 
     /// The legend rows of the classes `rows` (one entry per row, [`Layer::drawn_rows_on`]) hold at
@@ -5315,12 +5316,24 @@ impl ExtentCache {
     }
 
     /// How many of `ds`'s rows have no place to draw (#4663): no shape, or one with no
-    /// coordinates, which no frame's ground meets. Kept as the extent is, which skips them too,
-    /// so a legend beside a frame can tell that the extent holds every row.
+    /// coordinate that is a number, which no frame's ground meets. Kept as the extent is, which
+    /// skips them too, so a legend beside a frame can tell that the extent holds every row. One
+    /// walk over the rows per geometry, each looking only as far as its first place.
     fn placeless(&self, ds: &Dataset, rev: u64) -> usize {
         let mut kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let record = Self::fitted(&mut kept, ds, rev);
-        *record.placeless.get_or_insert_with(|| ds.features.rows().filter(|r| r.geometry().is_none_or(|g| g.extent().is_empty())).count())
+        *record.placeless.get_or_insert_with(|| ds.features.rows().filter(|r| r.geometry().is_none_or(|g| !has_place(g))).count())
+    }
+}
+
+/// Whether `g` has a place a frame's ground can meet: a coordinate that is a number, as
+/// [`Extent::expand`] takes it, found without boxing the shape (the first one ends the look).
+fn has_place(g: &Geometry) -> bool {
+    match g {
+        Geometry::Point(c) => c.is_finite(),
+        Geometry::MultiPoint(v) => v.iter().any(|c| c.is_finite()),
+        Geometry::Line(parts) => parts.iter().flatten().any(|c| c.is_finite()),
+        Geometry::Polygon(polys) => polys.iter().flatten().flatten().any(|c| c.is_finite()),
     }
 }
 
@@ -5446,8 +5459,8 @@ mod tests {
     }
 
     /// A row with no shape, or an empty one, isn't on a frame's ground whether the frame holds the
-    /// whole layer or part of it (#4663): a class only such rows have isn't listed, and they aren't
-    /// counted. Where there is no ground, they count as before.
+    /// whole layer or part of it (#4663), an empty shape or one with no coordinate a number too: a class
+    /// only such rows have isn't listed, and they aren't counted. Where there is no ground, they count as before.
     #[test]
     fn a_ground_holding_the_layer_leaves_out_rows_without_a_shape() {
         use super::*;
@@ -5455,9 +5468,11 @@ mod tests {
         for i in 0..10 {
             ds.push(Some(Geometry::Point(Coord::new(f64::from(i), 0.0))), vec![Value::Int(1)]);
         }
-        // Rows 10 and 11 have no place; their class, 2, is held by no shaped row.
+        // Rows 10 to 13 have no place; their class, 2, is held by no shaped row.
         ds.push(None, vec![Value::Int(2)]);
         ds.push(Some(Geometry::MultiPoint(Vec::new())), vec![Value::Int(2)]);
+        ds.push(Some(Geometry::Line(vec![Vec::new()])), vec![Value::Int(2)]);
+        ds.push(Some(Geometry::Point(Coord::new(f64::NAN, 0.0))), vec![Value::Int(2)]);
         let mut map = Map::new("m");
         let id = map.add_dataset(ds);
         let Some(l) = map.layers.iter_mut().find(|l| l.id == id) else { panic!("layer") };
@@ -5483,14 +5498,17 @@ mod tests {
                 .unwrap()
         };
         let env = rustgis_data::query::Env::default();
-        let (whole, part) = (rect(-1.0, 10.0), rect(-1.0, 9.5));
-        let shaped: Vec<bool> = (0..12).map(|r| r < 10).collect();
+        // A frame holding every shape, and one holding the first five points only.
+        let (whole, part) = (rect(-1.0, 10.0), rect(-1.0, 4.5));
+        let rows_to = |n: usize| (0..14).map(|r| r < n).collect::<Vec<bool>>();
         let labels = |l: &Layer, g: Option<&ground::Ground>| {
             l.shown_legend_on(1e6, &env, g).map(|v| v.into_iter().map(|e| e.label).collect::<Vec<_>>())
         };
-        // The same on a frame holding every shape as on one holding most of them.
-        assert_eq!(l.drawn_rows_on(1e6, &env, Some(&whole)), shaped);
-        assert_eq!(l.drawn_rows_on(1e6, &env, Some(&part)), shaped);
+        assert!(!l.on_ground_whole(&whole), "rows without a place hold it back from the fast path");
+        assert!(!l.on_ground_whole(&part));
+        // On a frame holding every shape, as on one holding part of them, a row without a place isn't kept.
+        assert_eq!(l.drawn_rows_on(1e6, &env, Some(&whole)), rows_to(10));
+        assert_eq!(l.drawn_rows_on(1e6, &env, Some(&part)), rows_to(5));
         assert_eq!(labels(l, Some(&whole)), Some(vec!["1".to_string()]));
         assert_eq!(labels(l, Some(&part)), Some(vec!["1".to_string()]));
         let mut count = LegendCount::default();
@@ -5499,12 +5517,15 @@ mod tests {
         // No ground: every row, as before.
         assert_eq!(labels(l, None), Some(vec!["1".to_string(), "2".to_string()]));
         assert!(l.drawn_rows_on(1e6, &env, None).iter().all(|k| *k));
-        // The count follows the rows: without the rows that have no shape, the whole layer is held
-        // again, and drawn as it is.
+        // The count follows the rows: without the rows that have no place, the whole layer is held
+        // again, and drawn as it is; with one added, warm as the count is, it isn't.
         l.dataset.features.truncate_rows(10);
         l.touch_geometry();
-        assert!(l.on_ground_whole(&whole));
+        assert!(l.on_ground_whole(&whole) && !l.on_ground_whole(&part));
         assert_eq!(l.drawn_rows_on(1e6, &env, Some(&whole)), vec![true; 10]);
+        l.dataset.push(None, vec![Value::Int(2)]);
+        assert!(!l.on_ground_whole(&whole));
+        assert_eq!(labels(l, Some(&whole)), Some(vec!["1".to_string()]));
         // Rows with no shape only: nothing to list.
         let mut none = Dataset::new("none", GeometryType::Point, Vec::new());
         none.push(None, Vec::new());
