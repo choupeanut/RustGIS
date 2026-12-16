@@ -155,7 +155,7 @@ pub(in crate::cmd::layout) fn tells_legend_fit(kind: &ElementKind, p: &Value) ->
 /// legend: a notice belongs to that command's run. As before #4495, it classes every row the
 /// frame's layers draw and reads a layer read in place whole; on the frame's ground it also
 /// tests each row's shape for a turned frame or one that cuts a layer (a frame holding a layer
-/// whole needs no test, [`rustgis_map::Layer::on_ground_whole`]). In a release build, on two
+/// whole, every row of which has a shape, needs no test, [`rustgis_map::Layer::on_ground_whole`]). In a release build, on two
 /// million points of three classes, the test added about 60 ms to the classing's 66 for a turned
 /// frame cutting the layer, and nothing for a frame holding it. A manual legend is measured in its own columns at its own size; a fitted one by the
 /// drawing's own fit ([`crate::render::layout::legend_fitted_mm`]), in the room its wrapped title leaves,
