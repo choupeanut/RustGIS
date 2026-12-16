@@ -399,7 +399,11 @@ fn a_project_saved_with_an_exaggeration_past_the_limit_opens_clamped_with_one_no
 
     let (s, said, extras, top) = reopened_at(45.0, "exaggeration-45.glb");
     assert_eq!(said.len(), 1, "{said:?}");
-    assert!(said[0].contains("45") && said[0].contains(&format!("0 to {max}")) && said[0].contains(&format!("drawn at {max}")), "{}", said[0]);
+    assert!(
+        said[0].contains("45") && said[0].contains(&format!("0 to {max}")) && said[0].contains(&format!("drawn at {max}")),
+        "{}",
+        said[0]
+    );
     assert_eq!(s.map().view.terrain.as_ref().map(|t| t.exaggeration), Some(max), "the map holds what is drawn");
     assert_eq!(extras, max, "the model says the stretch its heights have");
     assert_eq!(top, top_at_max, "the same geometry as one saved at the limit");
@@ -479,4 +483,15 @@ fn a_project_with_an_exaggeration_no_number_can_hold_is_refused_not_a_crash() {
     let hostile = text.replacen("\"exaggeration\":2.0", "\"exaggeration\":1e400", 1);
     assert_ne!(hostile, text, "the saved terrain has its exaggeration to replace");
     assert!(crate::Project::from_json(&hostile).is_err());
+}
+
+#[test]
+fn the_saved_fixture_with_an_exaggeration_past_the_limit_opens_at_the_limit_and_says_so() {
+    let text = include_str!("../../../../schema/fixtures/terrain_exaggeration_out_of_range.rgis");
+    let mut s = crate::Session::new(crate::Project::default());
+    crate::cmd::project::reset_to(&mut s, crate::Project::from_json(text).unwrap()).unwrap();
+    let said: Vec<_> = s.notices.iter().filter(|n| n.text.contains("exaggeration")).collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].text.contains("45") && said[0].text.contains("drawn at 20"), "{}", said[0].text);
+    assert_eq!(s.map().view.terrain.as_ref().map(|t| t.exaggeration), Some(rustgis_map::view::MAX_EXAGGERATION));
 }

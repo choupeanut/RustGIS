@@ -536,6 +536,7 @@ fn say_opened_raster_losses(s: &mut Session) {
 
 fn repair_and_report_opened_views(s: &mut Session, report_views: bool) {
     say_conversion_fallbacks(s);
+    clamp_opened_terrain_exaggeration(s);
     drop_invalid_terrain_blocks(s);
     if report_views {
         say_terrain_blocks(s);
@@ -551,6 +552,41 @@ fn say_project_read_notices(s: &mut Session) {
         s.say_read(notice);
     }
     s.say_unread_styles();
+}
+
+fn clamp_opened_terrain_exaggeration(s: &mut Session) {
+    // A terrain saved with an exaggeration outside what it takes (a hand edit, a script) is drawn at
+    // the nearest limit; the map holds what is drawn, so the exports agree with the picture (#4561).
+    // Said as `map.terrain` says it, and once, counted, for several maps. A saved value that is no
+    // number can't be read from the project text.
+    use rustgis_map::view::{MAX_EXAGGERATION, drawn_exaggeration};
+    let mut clamped: Vec<(String, f64, f64)> = Vec::new();
+    for m in s.project.maps.iter_mut() {
+        let Some(t) = m.view.terrain.as_mut() else { continue };
+        let drawn = drawn_exaggeration(t.exaggeration);
+        if t.exaggeration.is_finite() && t.exaggeration != drawn {
+            clamped.push((m.name.clone(), t.exaggeration, drawn));
+        }
+        t.exaggeration = drawn;
+    }
+    match clamped.as_slice() {
+        [] => {}
+        [(_, asked, drawn)] => s.notify_text(super::view::exaggeration_clamped(*asked, *drawn), false),
+        _ => {
+            let maps: Vec<String> = clamped.iter().map(|(map, asked, _)| format!("{map} ({asked})")).collect();
+            s.notify_text(
+                NoticeText::format(
+                    "Terrain: {count} maps have an exaggeration outside 0 to {max}, so each is drawn at the nearest limit: {maps}",
+                    [
+                        ("count", clamped.len().to_string().into()),
+                        ("max", MAX_EXAGGERATION.to_string().into()),
+                        ("maps", maps.join(", ").into()),
+                    ],
+                ),
+                false,
+            );
+        }
+    }
 }
 
 fn drop_invalid_terrain_blocks(s: &mut Session) {
