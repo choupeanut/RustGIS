@@ -557,9 +557,10 @@ fn say_project_read_notices(s: &mut Session) {
 /// A terrain saved with an exaggeration outside what it takes (a hand edit, a script) in the
 /// project's maps `range` is drawn at the nearest limit, and the map holds what is drawn, so the
 /// exports agree with the picture (#4561): as a project opens ([`reset`]) and as maps are imported
-/// (`map.import`). Said as `map.terrain` says it, and once, counted, for several maps. The field
+/// (`map.import`). Said as `map.terrain` says it, but as a loss (`changed.repaired`: the file's value is replaced, which `--strict`, Python and MCP see), and once, counted, for several maps. The field
 /// bring-back reads a package's layers only, not its map's terrain.
 pub(crate) fn clamp_opened_terrain_exaggeration(s: &mut Session, range: std::ops::Range<usize>) {
+    use rustgis_data::loss::LossCode;
     use rustgis_map::view::{MAX_EXAGGERATION, drawn_exaggeration};
     let mut clamped: Vec<(String, f64, f64)> = Vec::new();
     for m in s.project.maps.get_mut(range).unwrap_or_default() {
@@ -574,15 +575,15 @@ pub(crate) fn clamp_opened_terrain_exaggeration(s: &mut Session, range: std::ops
     }
     match clamped.as_slice() {
         [] => {}
-        [(_, asked, drawn)] => s.notify_text(super::view::exaggeration_clamped(*asked, *drawn), false),
+        [(_, asked, drawn)] => s.notify_loss(LossCode::ChangedRepaired, super::view::exaggeration_clamped(*asked, *drawn)),
         _ => {
             let maps = NoticeText::list_capped(clamped.iter().map(|(map, asked, _)| format!("{map} ({asked})").into()).collect());
-            s.notify_text(
+            s.notify_loss(
+                LossCode::ChangedRepaired,
                 NoticeText::format(
                     "Terrain: {count} maps have an exaggeration outside 0 to {max}, so each is drawn at the nearest limit: {maps}",
                     [("count", clamped.len().to_string().into()), ("max", MAX_EXAGGERATION.to_string().into()), ("maps", maps)],
                 ),
-                false,
             );
         }
     }

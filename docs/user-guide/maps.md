@@ -125,7 +125,7 @@ one, its box (the DEM's extent, or the current map view; over elevation tiles, o
 depth and the walls' colour. `map.terrain` sets it: `{"layer": "DEM"}`, or `{}` for the active raster layer when
 no terrain is on, or `{"tiles": "https://…/{z}/{x}/{y}.png", "encoding": "terrarium"}`, with `"exaggeration"`
 (0 to 20, default 1) to stretch the heights (a value outside it is drawn at the nearest limit, and said; a project
-saved with one opens the same way); `{"exaggeration": 2}` alone changes only that, and
+saved with one, or a map imported with one, opens the same way, with a `changed.repaired` loss notice); `{"exaggeration": 2}` alone changes only that, and
 `{"off": true}` flattens the map again. Terrain is saved with the project and shows in exported
 maps; a flat (untilted) view, the globe and other projections stay flat, extruded layers are
 not lifted onto the relief yet, and identify and selection still pick on the flat ground. Over elevation tiles, a
