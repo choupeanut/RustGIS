@@ -769,6 +769,77 @@ fn number_box(text: &str, what: &str) -> Result<Option<f64>, String> {
     }
 }
 
+/// [`number_box`]'s number as [`whole_or_typed`] sends it (a whole number as an integer, a seed
+/// past 2^53 not rounded through a float): none for an empty box.
+fn number_param(text: &str, what: &str) -> Result<Option<Value>, String> {
+    Ok(number_box(text, what)?.and_then(|_| whole_or_typed(text)))
+}
+
+/// A step of the Raster Functions pane: only the threshold reads its box, as a number (empty: the
+/// command's own "value is required").
+fn function_step(w: &Workflow) -> Result<Value, String> {
+    let mut step = json!({"function": w.function, "expression": w.text});
+    if w.function == "threshold"
+        && let Some(v) = number_param(&w.number, tl_raw!("Value"))?
+    {
+        step["value"] = v;
+    }
+    if w.function == "slope" {
+        step["units"] = json!(if w.slope_percent { "percent" } else { "degrees" });
+    }
+    Ok(step)
+}
+
+/// The Suitability Modeler's two weights (empty: the command's 1), the box that isn't a number named.
+fn suitability_weights(w: &Workflow) -> Result<[Option<Value>; 2], String> {
+    Ok([number_param(&w.number, tl_raw!("First weight"))?, number_param(&w.number2, tl_raw!("Second weight"))?])
+}
+
+/// The Geostatistical Wizard's parameters: cell size and power as typed (empty: the command's own).
+fn interpolate_params(w: &Workflow) -> Result<Value, String> {
+    let mut p = json!({"layer": w.layer, "field": w.field});
+    for (key, v) in [("cellSize", number_param(&w.number, tl_raw!("Cell size"))?), ("power", number_param(&w.number2, tl_raw!("Power"))?)] {
+        if let Some(v) = v {
+            p[key] = v;
+        }
+    }
+    if !w.crs.trim().is_empty() {
+        p["crs"] = json!(w.crs.trim());
+    }
+    Ok(p)
+}
+
+/// What's near `at`: the radius box is in kilometres (empty: 100, the command has no radius of its
+/// own), sent in metres; one that is a number but not a distance in metres (`1e306` km) is refused.
+fn neighborhood_params(w: &Workflow, at: rustgis_engine::geom::Coord) -> Result<Value, String> {
+    let km = number_box(&w.number, tl_raw!("Radius (km)"))?.unwrap_or(100.0);
+    let metres = Some(km * 1000.0)
+        .filter(|m| m.is_finite())
+        .ok_or_else(|| crate::i18n::fmt("{box}: '{text}' is too large", &[("box", tl_raw!("Radius (km)")), ("text", w.number.trim())]))?;
+    Ok(json!({"lon": at.x, "lat": at.y, "radius": metres, "select": true}))
+}
+
+/// The Simulation's parameters: points per polygon and seed as typed (empty: the command's 100 and 42).
+fn simulate_params(w: &Workflow) -> Result<Value, String> {
+    let mut p = json!({"layer": w.layer});
+    for (key, v) in [("count", number_param(&w.number, tl_raw!("Points each"))?), ("seed", number_param(&w.number2, tl_raw!("Seed"))?)] {
+        if let Some(v) = v {
+            p[key] = v;
+        }
+    }
+    Ok(p)
+}
+
+/// The Pixel Editor's parameters for the polygon `corners`: the value as typed (empty: the
+/// command's own, the layer's no-data).
+fn pixel_edit_params(w: &Workflow, corners: Vec<[f64; 2]>) -> Result<Value, String> {
+    let mut p = json!({"layer": w.layer, "polygon": corners});
+    if let Some(v) = number_param(&w.number, tl_raw!("Value"))? {
+        p["value"] = v;
+    }
+    Ok(p)
+}
+
 /// The Classify box's parameters: the number of classes as typed, so `raster.classify` refuses 2.6
 /// or `abc`; an empty box leaves it out, for the command's 5.
 fn classify_params(w: &Workflow) -> Value {
@@ -1012,26 +1083,23 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                         .labelled_by(label.id);
                 });
             }
-            let mut step = json!({"function": app.workflow.function, "expression": app.workflow.text});
-            // Only the threshold reads it, as typed: an empty box is the command's "value is required".
-            if app.workflow.function == "threshold"
-                && let Some(v) = typed(&app.workflow.number)
-            {
-                step["value"] = v;
-            }
-            if app.workflow.function == "slope" {
-                step["units"] = json!(if app.workflow.slope_percent { "percent" } else { "degrees" });
-            }
             if app.workflow.section == "rasterFunctions" {
                 if ui.button(tl!("Apply")).clicked() {
-                    let mut p = step;
-                    p["layer"] = json!(app.workflow.layer);
-                    run(app, "raster.function", p);
+                    match function_step(&app.workflow) {
+                        Ok(mut p) => {
+                            p["layer"] = json!(app.workflow.layer);
+                            run(app, "raster.function", p);
+                        }
+                        Err(e) => app.workflow.error = Some(e),
+                    }
                 }
             } else {
                 ui.horizontal(|ui| {
                     if ui.button(tl!("Add Step")).clicked() {
-                        app.workflow.chain.push(step.to_string());
+                        match function_step(&app.workflow) {
+                            Ok(step) => app.workflow.chain.push(step.to_string()),
+                            Err(e) => app.workflow.error = Some(e),
+                        }
                     }
                     if ui.button(tl!("Clear")).clicked() {
                         app.workflow.chain.clear();
@@ -1059,7 +1127,7 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     .labelled_by(input_label.id);
             });
             if ui.button(tl!("Run")).clicked() {
-                let crit = |app: &RustGisApp, n: &str, high: bool, w: Option<f64>| -> Value {
+                let crit = |app: &RustGisApp, n: &str, high: bool, w: Option<Value>| -> Value {
                     let st = app
                         .session
                         .map()
@@ -1081,18 +1149,17 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     let mut c = json!({"layer": n, "ranges": ranges});
                     // Empty: the command's weight of 1.
                     if let Some(w) = w {
-                        c["weight"] = json!(w);
+                        c["weight"] = w;
                     }
                     c
                 };
-                let weights = (number_box(&app.workflow.number, tl_raw!("Weights")), number_box(&app.workflow.number2, tl_raw!("Weights")));
-                match weights {
-                    (Ok(w1), Ok(w2)) => {
+                match suitability_weights(&app.workflow) {
+                    Ok([w1, w2]) => {
                         let c1 = crit(app, &app.workflow.layer, true, w1);
                         let c2 = crit(app, &app.workflow.layer2, false, w2);
                         run(app, "analysis.suitability", json!({"criteria": [c1, c2]}));
                     }
-                    (Err(e), _) | (_, Err(e)) => app.workflow.error = Some(e),
+                    Err(e) => app.workflow.error = Some(e),
                 }
             }
         }
@@ -1252,22 +1319,9 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 ui.add(egui::TextEdit::singleline(&mut app.workflow.number2).hint_text(tl!("power 2")).desired_width(60.0));
             });
             if ui.button(tl!("Run")).clicked() {
-                // Empty boxes leave the cell size and the power to the command.
-                match (number_box(&app.workflow.number, tl_raw!("Cell size")), number_box(&app.workflow.number2, tl_raw!("Power"))) {
-                    (Ok(cell), Ok(power)) => {
-                        let mut p = json!({"layer": app.workflow.layer, "field": app.workflow.field});
-                        if let Some(c) = cell {
-                            p["cellSize"] = json!(c);
-                        }
-                        if let Some(power) = power {
-                            p["power"] = json!(power);
-                        }
-                        if !app.workflow.crs.trim().is_empty() {
-                            p["crs"] = json!(app.workflow.crs.trim());
-                        }
-                        run(app, "analysis.interpolate", p);
-                    }
-                    (Err(e), _) | (_, Err(e)) => app.workflow.error = Some(e),
+                match interpolate_params(&app.workflow) {
+                    Ok(p) => run(app, "analysis.interpolate", p),
+                    Err(e) => app.workflow.error = Some(e),
                 }
             }
         }
@@ -1297,13 +1351,10 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             ui.add(egui::TextEdit::singleline(&mut app.workflow.number).hint_text(tl!("radius km")).desired_width(80.0));
             pick_button(app, ui, "near", 1, "Click a point on the map");
             if let Some(p) = picked(app, "near").and_then(|v| v.first().copied()) {
-                // An empty box is 100 km (the command has no radius of its own).
-                match number_box(&app.workflow.number, tl_raw!("Radius (km)")) {
-                    Ok(km) => run(
-                        app,
-                        "analysis.neighborhood",
-                        json!({"lon": p.x, "lat": p.y, "radius": km.unwrap_or(100.0) * 1000.0, "select": true}),
-                    ),
+                // The click that finished the pick is used up, as for any workflow: a refused radius is
+                // said, and the point is clicked again once the box is right.
+                match neighborhood_params(&app.workflow, p) {
+                    Ok(params) => run(app, "analysis.neighborhood", params),
                     Err(e) => app.workflow.error = Some(e),
                 }
             }
@@ -1316,18 +1367,9 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 ui.add(egui::TextEdit::singleline(&mut app.workflow.number2).hint_text(tl!("seed")).desired_width(60.0));
             });
             if ui.button(tl!("Run")).clicked() {
-                // Empty boxes leave the count and the seed to the command (100 and 42).
-                match (number_box(&app.workflow.number, tl_raw!("Points each")), number_box(&app.workflow.number2, tl_raw!("Seed"))) {
-                    (Ok(count), Ok(seed)) => {
-                        let mut p = json!({"layer": app.workflow.layer});
-                        for (key, v) in [("count", count), ("seed", seed)] {
-                            if let Some(v) = v {
-                                p[key] = json!(v);
-                            }
-                        }
-                        run(app, "analysis.simulate", p);
-                    }
-                    (Err(e), _) | (_, Err(e)) => app.workflow.error = Some(e),
+                match simulate_params(&app.workflow) {
+                    Ok(p) => run(app, "analysis.simulate", p),
+                    Err(e) => app.workflow.error = Some(e),
                 }
             }
         }
@@ -1679,17 +1721,15 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             pick_button(app, ui, "pixels", 100, "Click the polygon's corners");
             let n = app.workflow.pick.as_ref().filter(|p| p.purpose == "pixels").map_or(0, |p| p.points.len());
             if n >= 3 && ui.button(tl!("Apply")).clicked() {
-                // Empty: the command's own (the layer's no-data). Text that isn't a number is said
-                // before the corners are taken, so they stay for another try.
+                // Text that isn't a number is said before the corners are taken, so they stay for another try.
                 match number_box(&app.workflow.number, tl_raw!("Value")) {
-                    Ok(value) => {
+                    Ok(_) => {
                         let pts: Vec<[f64; 2]> =
                             app.workflow.pick.take().map(|p| p.points.iter().map(|c| [c.x, c.y]).collect()).unwrap_or_default();
-                        let mut params = json!({"layer": app.workflow.layer, "polygon": pts});
-                        if let Some(v) = value {
-                            params["value"] = json!(v);
+                        match pixel_edit_params(&app.workflow, pts) {
+                            Ok(p) => run(app, "raster.editPixels", p),
+                            Err(e) => app.workflow.error = Some(e),
                         }
-                        run(app, "raster.editPixels", params);
                     }
                     Err(e) => app.workflow.error = Some(e),
                 }
@@ -3384,6 +3424,50 @@ mod tests {
         assert_eq!(number_box("  ", "Power"), Ok(None));
         assert_eq!(number_box(" 2.5 ", "Power"), Ok(Some(2.5)));
         assert_eq!(number_box("-1", "Seed"), Ok(Some(-1.0)));
+    }
+
+    /// The boxes that send numbers to commands reading text as their default refuse text before anything
+    /// runs, name the box, and send what was typed (#4583).
+    #[test]
+    fn the_number_boxes_refuse_text_and_send_numbers_as_typed() {
+        use rustgis_engine::geom::Coord;
+        let boxes =
+            |a: &str, b: &str| Workflow { layer: "L".into(), field: "f".into(), number: a.into(), number2: b.into(), ..Default::default() };
+        // Suitability: each weight is named.
+        assert_eq!(suitability_weights(&boxes("abc", "")), Err("First weight: 'abc' isn't a number".into()));
+        assert_eq!(suitability_weights(&boxes("", "x")), Err("Second weight: 'x' isn't a number".into()));
+        assert_eq!(suitability_weights(&boxes("", " ")), Ok([None, None]));
+        assert_eq!(suitability_weights(&boxes("2", "0.5")), Ok([Some(json!(2)), Some(json!(0.5))]));
+        // Interpolation.
+        assert_eq!(interpolate_params(&boxes("1e400", "")), Err("Cell size: '1e400' isn't a number".into()));
+        assert_eq!(interpolate_params(&boxes("", "abc")), Err("Power: 'abc' isn't a number".into()));
+        assert_eq!(interpolate_params(&boxes("", "")), Ok(json!({"layer": "L", "field": "f"})));
+        assert_eq!(interpolate_params(&boxes("0.5", "3")), Ok(json!({"layer": "L", "field": "f", "cellSize": 0.5, "power": 3})));
+        // Neighbourhood: kilometres in the box, metres sent; empty is 100 km.
+        let at = Coord::new(1.0, 2.0);
+        let radius = |text: &str| neighborhood_params(&boxes(text, ""), at).map(|p| p["radius"].clone());
+        assert_eq!(radius("2"), Ok(json!(2000.0)));
+        assert_eq!(radius(""), Ok(json!(100_000.0)));
+        assert_eq!(radius("abc"), Err("Radius (km): 'abc' isn't a number".into()));
+        assert_eq!(radius("inf"), Err("Radius (km): 'inf' isn't a number".into()));
+        // 1e306 km is a number, but 1e309 m isn't one JSON holds (it would go as null).
+        assert_eq!(radius("1e306"), Err("Radius (km): '1e306' is too large".into()));
+        // Simulation.
+        assert_eq!(simulate_params(&boxes("abc", "")), Err("Points each: 'abc' isn't a number".into()));
+        assert_eq!(simulate_params(&boxes("5", "x")), Err("Seed: 'x' isn't a number".into()));
+        assert_eq!(simulate_params(&boxes("", "")), Ok(json!({"layer": "L"})));
+        assert_eq!(simulate_params(&boxes("5", "7")), Ok(json!({"layer": "L", "count": 5, "seed": 7})));
+        // Pixel Editor.
+        assert_eq!(pixel_edit_params(&boxes("abc", ""), vec![]), Err("Value: 'abc' isn't a number".into()));
+        assert_eq!(pixel_edit_params(&boxes("", ""), vec![[0.0, 1.0]]), Ok(json!({"layer": "L", "polygon": [[0.0, 1.0]]})));
+        assert_eq!(pixel_edit_params(&boxes("7", ""), vec![]), Ok(json!({"layer": "L", "polygon": [], "value": 7})));
+        // Raster function: only the threshold reads its box.
+        let step =
+            |function: &str, text: &str| function_step(&Workflow { function: function.into(), number: text.into(), ..Default::default() });
+        assert_eq!(step("threshold", "abc"), Err("Value: 'abc' isn't a number".into()));
+        assert_eq!(step("threshold", "0.5").map(|s| s["value"].clone()), Ok(json!(0.5)));
+        assert_eq!(step("threshold", "").map(|s| s.get("value").cloned()), Ok(None));
+        assert_eq!(step("hillshade", "abc").map(|s| s.get("value").cloned()), Ok(None));
     }
 
     /// The Resample box sends the factor as typed, as the command line would (#4238): 2.6 and
