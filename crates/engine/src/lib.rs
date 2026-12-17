@@ -5,6 +5,7 @@
 //! [`Session::run`]. Programmatic calls never open dialogs.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+pub mod attention;
 pub mod box_edit;
 pub mod circle_edit;
 pub mod cmd;
@@ -745,12 +746,33 @@ pub struct Notice {
     /// The Shaded Reliefs whose landing it says (`Session::reliefs_landing` entries): a command
     /// that withdraws it records them again, to be said at the next look (#3837).
     reliefs: Vec<(u64, u32)>,
+    /// The troubleshooting history's record of it, once it is said (not while it is held).
+    record: Option<u64>,
+    /// The top-level command whose run said it, as the history's record names it.
+    command: Option<String>,
 }
 
 impl Notice {
     /// The cause when this notice describes a classified data loss.
     pub fn loss(&self) -> Option<rustgis_data::loss::LossCode> {
         self.loss
+    }
+
+    /// Its entry in the troubleshooting history ([`rustgis_data::diagnostics::Record::id`]), where
+    /// the whole message stays: a short notification can lead there.
+    pub fn record(&self) -> Option<u64> {
+        self.record
+    }
+
+    /// The id of the top-level command whose run said it, if a command did.
+    pub fn command(&self) -> Option<&str> {
+        self.command.as_deref()
+    }
+
+    /// This read failure has its own cue in the Needs attention badge. Keep the notice for History
+    /// and command clients, while the desktop and browser skip its transient notification.
+    pub fn is_source_attention(&self) -> bool {
+        matches!(self.localized, Some(notice_text::NoticeText::SourceAttention(_)))
     }
 
     /// Deferred interface text, or `None` for an ordinary notice whose text is already final.
@@ -3724,7 +3746,7 @@ impl Session {
         for message in source_errors.notices(true) {
             // The layers stay without their data, so `--strict` stops on it like the other kinds.
             self.publish_text(
-                message,
+                notice_text::NoticeText::SourceAttention(Box::new(message)),
                 rustgis_data::diagnostics::Severity::Error,
                 Some(rustgis_data::loss::LossCode::DroppedUnreadableLayer),
             );
@@ -3734,6 +3756,8 @@ impl Session {
         let mut assumed_rgb = 0u32;
         // A file read whole off the window failed among them: not said to be read in place.
         let mut whole_failed = false;
+        // One that still draws its tiles has no Needs attention row, so its notice makes a toast.
+        let mut still_draws = false;
         // What the reads of a project's open observed as they landed, for its log entry.
         let mut landed_inputs = Vec::new();
         for m in &mut self.project.maps {
@@ -3747,6 +3771,7 @@ impl Session {
                 }
                 if let Some(e) = rl.error_unsaid() {
                     whole_failed |= !rl.reads_in_place();
+                    still_draws |= rl.drawing_grid().is_some();
                     failed.push((l.name.clone(), e));
                 }
                 let dropped_here = rl.dropped_unsaid();
@@ -3848,13 +3873,18 @@ impl Session {
         // Stashed, not added here: the open's own entry isn't written until its command ends.
         self.landed_open_inputs.extend(landed_inputs);
         let how = if whole_failed { "" } else { " in place" };
-        match &failed[..] {
-            [] => {}
-            [(one, e)] => self.notify(format!("{}: couldn't be read{how}: {e}", clip(one, 80)), true),
+        let said = match &failed[..] {
+            [] => None,
+            [(one, e)] => Some(format!("{}: couldn't be read{how}: {e}", clip(one, 80))),
             many => {
                 let names: Vec<String> = many.iter().map(|(n, _)| n.clone()).collect();
-                self.notify(format!("{} raster layers couldn't be read{how}: {}", many.len(), names_said(&names)), true);
+                Some(format!("{} raster layers couldn't be read{how}: {}", many.len(), names_said(&names)))
             }
+        };
+        match said {
+            Some(text) if still_draws => self.notify(text, true),
+            Some(text) => self.notify_source_attention(text.into()),
+            None => {}
         }
         match &held[..] {
             [] => {}
@@ -3871,6 +3901,10 @@ impl Session {
                 )
             }
         }
+    }
+
+    fn notify_source_attention(&mut self, text: notice_text::NoticeText) {
+        self.notify_text(notice_text::NoticeText::SourceAttention(Box::new(text)), true);
     }
 
     /// Says once a session that native HTTPS trusts the bundled Mozilla roots, as a Linux or BSD
@@ -4687,7 +4721,17 @@ impl Session {
         let error = severity == rustgis_data::diagnostics::Severity::Error;
         if let Some(held) = &mut self.held_notices {
             // Every one: the queue cuts what it keeps when they are relayed, after it has counted them.
-            held.push(Notice { text: text.into_string(), error, localized, severity, written, loss, reliefs: Vec::new() });
+            held.push(Notice {
+                text: text.into_string(),
+                error,
+                localized,
+                severity,
+                written,
+                loss,
+                reliefs: Vec::new(),
+                record: None,
+                command: None,
+            });
             return;
         }
         let record = self.diagnostics.push_redacted(severity, source.unwrap_or("Application"), &text, loss, self.run.clone());
@@ -4696,7 +4740,18 @@ impl Session {
         if error && let Some(incident) = rustgis_data::incident::named(text.as_str()) {
             self.diagnostics.detail(record, Self::redacted(&incident.details()).as_str());
         }
-        self.notices.push(Notice { text: text.into_string(), error, localized, severity, written, loss, reliefs: Vec::new() });
+        let command = self.run.as_ref().map(|run| run.command.clone());
+        self.notices.push(Notice {
+            text: text.into_string(),
+            error,
+            localized,
+            severity,
+            written,
+            loss,
+            reliefs: Vec::new(),
+            record: Some(record),
+            command,
+        });
         self.notices_given += 1;
         if let Some(code) = loss {
             match self.losses_given.iter_mut().find(|(c, _)| *c == code) {
