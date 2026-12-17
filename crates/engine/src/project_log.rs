@@ -686,6 +686,7 @@ pub(crate) fn entry(
         millis: u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
         project: project.0,
         opened: project.1,
+        seq: 0,
         partial,
         plugin: None,
         rustgis_version: Some(env!("CARGO_PKG_VERSION").into()),
@@ -757,6 +758,10 @@ pub struct LogEntry {
     /// (two new ones, both "Untitled") are told apart. The session's own: not saved with the log.
     #[serde(skip)]
     pub opened: u64,
+    /// Which push of the session's log this was (the log gives it; a joined entry keeps its
+    /// first's), so one entry's notice is told from another's. The session's own: not saved.
+    #[serde(skip)]
+    pub seq: u64,
     /// Its parameters aren't all as given (cut to fit, or with secrets taken out): copied, they
     /// wouldn't run as they ran.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -856,9 +861,16 @@ pub struct SessionLog {
     /// commands' (newer than some of the user's still kept), past [`LOG_PLUGIN_LIMIT`].
     dropped: u64,
     dropped_plugin: u64,
-    /// Absolute notice mark for the newest entry's single omission notice, if already said.
-    input_notice: Option<u64>,
+    /// Each entry's single omission notice, if already said: the entry's [`LogEntry::seq`], with
+    /// the notice's absolute mark. The newest few are kept: an entry that omits fingerprints
+    /// again (a step joined to it, a raster landing in an open's entry) updates its notice.
+    input_notices: Vec<(u64, u64)>,
+    /// How many entries were pushed, for [`LogEntry::seq`].
+    pushes: u64,
 }
+
+/// Most entries' omission notices the log remembers to update ([`SessionLog::input_notices`]).
+const INPUT_NOTICES_KEPT: usize = 32;
 
 impl SessionLog {
     pub fn on(&self) -> bool {
@@ -890,7 +902,8 @@ impl SessionLog {
         if plugin(&e) {
             self.plugin_entries += 1;
         }
-        self.input_notice = None;
+        e.seq = self.pushes;
+        self.pushes = self.pushes.wrapping_add(1);
         self.changes = self.changes.wrapping_add(1);
         self.entries.push_back(e);
         while self.entries.len() > LOG_LIMIT {
@@ -913,6 +926,7 @@ impl SessionLog {
             e.inputs_omitted = e.inputs_omitted.saturating_add(last.inputs_omitted);
             e.bound_inputs();
             e.at = last.at;
+            e.seq = last.seq;
             e.millis = last.millis.saturating_add(e.millis);
             *last = e;
             // The newest entry changed: a view of the log reads it again.
@@ -951,8 +965,12 @@ impl SessionLog {
                 entry.bound_inputs();
             }
             Err(why) => {
-                if let Some(input) = entry.inputs.get_mut(at) {
-                    input.incomplete = Some(format!("{OPEN_READ_MARK} ({})", why.chars().take(MARK_REASON_CHARS).collect::<String>()));
+                let said = format!("{OPEN_READ_MARK} ({})", why.chars().take(MARK_REASON_CHARS).collect::<String>());
+                match entry.inputs.get_mut(at) {
+                    // Said already: nothing changed, so a view of the log has nothing to read again.
+                    Some(input) if input.incomplete.as_deref() == Some(said.as_str()) => return true,
+                    Some(input) => input.incomplete = Some(said),
+                    None => {}
                 }
             }
         }
@@ -1020,7 +1038,7 @@ impl SessionLog {
 
     /// Empties the log; how many entries it had.
     pub fn clear(&mut self) -> usize {
-        self.input_notice = None;
+        self.input_notices.clear();
         self.plugin_entries = 0;
         self.dropped = 0;
         self.dropped_plugin = 0;
@@ -1115,13 +1133,10 @@ impl Session {
         if !self.log.amend_open_inputs(opened, &named(path), landed) {
             return false;
         }
-        let grew = self.log.entries.iter().find(|e| e.opened == opened).map_or(0, |e| e.inputs_omitted.saturating_sub(omitted));
-        if grew > 0 {
-            if self.log.entries.iter().position(|e| e.opened == opened).is_some_and(|i| i + 1 == self.log.entries.len()) {
-                self.say_inputs_omitted();
-            } else {
-                self.notify(format!("Session log omitted {grew} more input fingerprints from the entry of an earlier project open (limit {LOG_LIST_ITEMS})"), false);
-            }
+        if let Some(index) = self.log.entries.iter().position(|e| e.opened == opened)
+            && self.log.entries.get(index).is_some_and(|e| e.inputs_omitted > omitted)
+        {
+            self.say_inputs_omitted(index);
         }
         true
     }
@@ -1139,30 +1154,37 @@ impl Session {
         if self.log.changes() == before {
             return;
         }
-        self.say_inputs_omitted();
+        self.say_inputs_omitted(self.log.entries.len().saturating_sub(1));
     }
 
-    /// Says the newest entry omitted input fingerprints past [`LOG_LIST_ITEMS`], once: a later
-    /// step or landing that omits more updates that notice.
-    fn say_inputs_omitted(&mut self) {
-        if let Some(entry) = self.log.entries.back()
-            && entry.inputs_omitted > 0
-        {
-            let text = format!("Session log omitted {} input fingerprints from this entry (limit {LOG_LIST_ITEMS})", entry.inputs_omitted);
-            if let Some(mark) = self.log.input_notice {
-                // Joining updates the existing notice's total. A notice already consumed or
-                // evicted is not published again for each repeating step.
-                let offset = usize::try_from(self.notice_mark().saturating_sub(mark)).unwrap_or(usize::MAX);
-                if let Some(index) = self.notices.len().checked_sub(offset)
-                    && let Some(notice) = self.notices.get_mut(index)
-                    && notice.text.starts_with("Session log omitted ")
-                {
-                    notice.text = text;
-                }
-            } else {
-                self.log.input_notice = Some(self.notice_mark());
-                self.notify(text, false);
+    /// Says entry `index` omitted input fingerprints past [`LOG_LIST_ITEMS`], once for the entry:
+    /// a later step joined to it, or a raster landing in an open's entry after other commands, that
+    /// omits more updates its notice to the running total.
+    fn say_inputs_omitted(&mut self, index: usize) {
+        let newest = index + 1 == self.log.entries.len();
+        let Some(entry) = self.log.entries.get(index).filter(|e| e.inputs_omitted > 0) else { return };
+        let key = entry.seq;
+        let text = format!(
+            "Session log omitted {} input fingerprints from {} (limit {LOG_LIST_ITEMS})",
+            entry.inputs_omitted,
+            if newest { "this entry" } else { "an earlier entry" }
+        );
+        if let Some(&(_, mark)) = self.log.input_notices.iter().find(|(k, _)| *k == key) {
+            // A notice already consumed or evicted is not published again for each repeating step.
+            let offset = usize::try_from(self.notice_mark().saturating_sub(mark)).unwrap_or(usize::MAX);
+            if let Some(index) = self.notices.len().checked_sub(offset)
+                && let Some(notice) = self.notices.get_mut(index)
+                && notice.text.starts_with("Session log omitted ")
+            {
+                notice.text = text;
             }
+        } else {
+            if self.log.input_notices.len() >= INPUT_NOTICES_KEPT {
+                self.log.input_notices.remove(0);
+            }
+            let mark = self.notice_mark();
+            self.log.input_notices.push((key, mark));
+            self.notify(text, false);
         }
     }
 }

@@ -212,7 +212,9 @@ isn't itself an entry in the log, as a saved file is). **Clear Log** empties it 
   names each such file with `incomplete` set to `read after the project showed: not listed`
   until the read lands; the entry then lists the file as any input. A read that fails, is
   cancelled or is stopped by another project opening keeps the mark and gives why in
-  parentheses, and an entry cleared from the log before the read lands is not brought back.
+  parentheses, and an entry cleared from the log before the read lands is not brought back. Files
+  landing past the 100-fingerprint limit are counted in `inputs_omitted` and in the entry's one
+  omission notice, which is updated as more land.
   Older exported entries lack these optional fields, so their version and inputs are unknown.
 - **For the session only:** the log is kept in memory, across the projects opened or made in the
   session, until RustGIS closes or the log is cleared. A saved project, its recovery copy, a

@@ -518,6 +518,7 @@ fn a_raster_read_after_an_open_with_logging_off_collects_nothing() {
     frames_until_landed(&mut s);
     s.run("project.logCommands", &json!({"on": true})).unwrap();
     assert!(s.log.entries().all(|e| e.command != "project.open"));
+    assert!(s.landed_open_inputs.is_empty());
 }
 
 /// A file that reads at once may land inside the open command, before its entry is written (#4729).
@@ -532,7 +533,9 @@ fn a_raster_landing_inside_the_open_is_listed_in_its_entry() {
     assert!(named.len() == 1 && named[0].incomplete.is_none(), "{named:?}");
 }
 
-/// A script's open reads its rasters as it opens, so the script's entry lists them with no mark (#4729).
+/// A script's open reads its rasters as it opens (`in_steps`), so it never takes the deferred path
+/// and its entry lists them with no mark. A guard that this stays so, not a test of #4729: it
+/// passes without the change.
 #[test]
 fn a_script_that_opens_a_project_has_its_raster_listed_in_its_entry() {
     let dir = dir("log-script");
@@ -873,4 +876,97 @@ fn an_open_entry_is_amended_only_where_its_mark_is_and_stays_within_the_limit() 
     let mut log = SessionLog::default();
     log.push(open(1, false, vec![print("/d/dem.tif", Some(OPEN_READ_MARK))]));
     assert!(!log.amend_open_inputs(1, "/d/dem.tif", landed()));
+}
+
+/// A project of `n` raster layers, each read from its own file with a PAM sidecar beside it (two
+/// files each for the session log), saved in `dir`.
+fn saved_project_of_many(dir: &Dir, n: usize) -> std::path::PathBuf {
+    let mut s = Session::new(Project::default());
+    for i in 0..n {
+        let tif = dir.0.join(format!("r{i:02}.tif"));
+        std::fs::write(&tif, geotiff::write(&dem(), 0).unwrap()).unwrap();
+        std::fs::write(dir.0.join(format!("r{i:02}.tif.aux.xml")), "<PAMDataset></PAMDataset>").unwrap();
+        s.run("layer.addData", &json!({"path": tif})).unwrap();
+    }
+    let path = dir.0.join("project.rgis");
+    s.run("project.save", &json!({"path": path})).unwrap();
+    path
+}
+
+/// Draws frames until none of the project's rasters is being read.
+fn frames_until_all_landed(s: &mut Session) {
+    let deadline = web_time::Instant::now() + std::time::Duration::from_secs(60);
+    let reading = |s: &Session| s.map().layers.iter().filter_map(|l| l.raster.as_ref()).any(|r| r.is_reading());
+    while reading(s) {
+        assert!(web_time::Instant::now() < deadline, "the rasters never landed");
+        s.notice_landed_rasters();
+        std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: a frame of the window, 10 ms on
+    }
+    s.notice_landed_rasters();
+}
+
+fn omission_notices(s: &Session) -> Vec<String> {
+    s.notices.iter().filter(|n| n.text.starts_with("Session log omitted ")).map(|n| n.text.to_string()).collect()
+}
+
+/// Opens the many-raster project held, so that its entry (61 inputs: the project and a mark each)
+/// is within the limit, and gives how many fingerprints a waiting open omits (all its files listed:
+/// the project, and each raster with its sidecar) with the window session, its open held.
+fn held_many(dir: &Dir) -> (Session, Sender<()>, u64) {
+    let path = saved_project_of_many(dir, 60);
+    let mut waiting = Session::new(Project::default());
+    waiting.run("project.open", &json!({"path": path})).unwrap();
+    let omitted = waiting.log.entries().filter(|e| e.command == "project.open").last().unwrap().inputs_omitted;
+    assert!(omitted > 0, "the premise: the project's files are more than the log keeps");
+    let mut s = window();
+    let release = open_held(&mut s, &path);
+    let open = s.log.entries().filter(|e| e.command == "project.open").last().unwrap();
+    assert!(
+        open.inputs_omitted == 0 && open.inputs.len() < crate::project_log::LOG_LIST_ITEMS,
+        "the premise: the held open is within the limit"
+    );
+    assert!(omission_notices(&s).is_empty());
+    (s, release, omitted)
+}
+
+/// Rasters landing in the newest entry take its inputs past the limit: said once, with the total
+/// of what was left out, however many landings add to it (#4729).
+#[test]
+fn rasters_landing_past_the_limit_in_the_newest_entry_say_so_once() {
+    let dir = dir("log-limit-newest");
+    let (mut s, release, omitted) = held_many(&dir);
+    release.send(()).unwrap();
+    frames_until_all_landed(&mut s);
+    let open = s.log.entries().filter(|e| e.command == "project.open").last().unwrap();
+    assert_eq!(open.inputs_omitted, omitted);
+    assert_eq!(omission_notices(&s), [format!("Session log omitted {omitted} input fingerprints from this entry (limit 100)")]);
+}
+
+/// The same once another command's entry is newest: the open's notice is updated, not another
+/// said for each landing (#4729).
+#[test]
+fn rasters_landing_past_the_limit_after_another_command_say_so_once() {
+    let dir = dir("log-limit-later");
+    let (mut s, release, omitted) = held_many(&dir);
+    // Always logged, and changes nothing the held reads could stop on.
+    s.run("project.logCommands", &json!({"on": true})).unwrap();
+    assert_eq!(s.log.entries().last().unwrap().command, "project.logCommands");
+    release.send(()).unwrap();
+    frames_until_all_landed(&mut s);
+    let open = s.log.entries().filter(|e| e.command == "project.open").last().unwrap();
+    assert_eq!(open.inputs_omitted, omitted);
+    assert_eq!(omission_notices(&s), [format!("Session log omitted {omitted} input fingerprints from an earlier entry (limit 100)")]);
+}
+
+/// A landing that stays within the limit says nothing of omissions (#4729).
+#[test]
+fn a_raster_landing_within_the_limit_says_nothing_of_omissions() {
+    let dir = dir("log-limit-under");
+    let (path, _) = saved_project(&dir);
+    let mut s = window();
+    let release = open_held(&mut s, &path);
+    release.send(()).unwrap();
+    frames_until_landed(&mut s);
+    assert!(omission_notices(&s).is_empty(), "{:?}", omission_notices(&s));
+    assert_eq!(s.log.entries().filter(|e| e.command == "project.open").last().unwrap().inputs_omitted, 0);
 }
