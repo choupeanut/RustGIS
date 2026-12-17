@@ -435,6 +435,12 @@ impl RasterLayer {
         self.landed_inputs.take()
     }
 
+    /// Whether a read under way hands the files it reads to the session log when it lands
+    /// ([`RasterLayer::take_landed_inputs`]).
+    pub fn records_read_inputs(&self) -> bool {
+        self.read_inputs.is_some()
+    }
+
     /// Lets go of what a read still under way would hand to the session log (its project is being
     /// replaced); whether there was one.
     pub fn abandon_read_inputs(&mut self) -> bool {

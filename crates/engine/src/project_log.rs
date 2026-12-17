@@ -936,46 +936,55 @@ impl SessionLog {
         self.push(e);
     }
 
-    /// Completes the entry of the project open number `opened`, which is the first one with it (a
-    /// script's open is inside the script's entry; the commands after it share the number), for the
-    /// file at `path` (as the entry names it) that its rasters read after the project showed: the
-    /// mark `OPEN_READ_MARK` is replaced by the fingerprints it landed with, or says why it didn't
-    /// land. A failed read never takes away a fingerprint of that file that another read gave.
-    /// Nothing changes, and `false` is given, when the entry is gone (cleared, dropped past
-    /// the limit), failed, or holds no such mark. The fingerprints are as the log keeps them
-    /// (paths redacted).
-    pub(crate) fn amend_open_inputs(
-        &mut self,
-        opened: u64,
-        path: &str,
-        landed: Result<Vec<rustgis_data::provenance::Fingerprint>, String>,
-    ) -> bool {
-        let Some(entry) = self.entries.iter_mut().find(|e| e.opened == opened).filter(|e| e.ok) else { return false };
-        let Some(at) =
-            entry.inputs.iter().position(|i| i.path == path && i.incomplete.as_deref().is_some_and(|m| m.starts_with(OPEN_READ_MARK)))
-        else {
-            return false;
-        };
-        match landed {
-            Ok(prints) => {
-                entry.inputs.remove(at);
-                entry.inputs.extend(prints);
-                entry.inputs.sort();
-                entry.inputs.dedup();
-                entry.bound_inputs();
-            }
-            Err(why) => {
+    /// Completes the entry whose [`LogEntry::seq`] is `seq` (a project's open, whose rasters were
+    /// read after it showed) for the file at `path` (as the entry names it): what one read of it
+    /// landed with is listed as any input, and the file's mark `OPEN_READ_MARK` goes once every read
+    /// of it has (`finished`) and none failed (`failed`: a read of it that did keeps the mark, and
+    /// `why`, this read's own failure, is said on it). The mark may have been cut by the limit
+    /// ([`LogEntry::bound_inputs`] keeps marks first, but only so many): then it was counted in
+    /// `inputs_omitted`, and goes from that count instead. Nothing changes, and `false` is given,
+    /// when the entry is gone (cleared, dropped past the limit) or failed. The fingerprints are as
+    /// the log keeps them (paths redacted).
+    pub(crate) fn amend_open_inputs(&mut self, seq: u64, path: &str, landing: Landing) -> bool {
+        let Some(at) = self.index_of_seq(seq) else { return false };
+        let Some(entry) = self.entries.get_mut(at).filter(|e| e.ok) else { return false };
+        let before = (entry.inputs.clone(), entry.inputs_omitted);
+        let marked =
+            entry.inputs.iter().position(|i| i.path == path && i.incomplete.as_deref().is_some_and(|m| m.starts_with(OPEN_READ_MARK)));
+        match (marked, &landing.why) {
+            (Some(at), Some(why)) => {
                 let said = format!("{OPEN_READ_MARK} ({})", why.chars().take(MARK_REASON_CHARS).collect::<String>());
-                match entry.inputs.get_mut(at) {
-                    // Said already: nothing changed, so a view of the log has nothing to read again.
-                    Some(input) if input.incomplete.as_deref() == Some(said.as_str()) => return true,
-                    Some(input) => input.incomplete = Some(said),
-                    None => {}
+                if let Some(input) = entry.inputs.get_mut(at) {
+                    input.incomplete = Some(said);
                 }
             }
+            (Some(at), None) if landing.finished && !landing.failed => {
+                entry.inputs.remove(at);
+            }
+            (None, _) if landing.finished && !landing.failed => {
+                entry.inputs_omitted = entry.inputs_omitted.saturating_sub(1);
+            }
+            _ => {}
         }
-        self.changes = self.changes.wrapping_add(1);
+        entry.inputs.extend(landing.prints);
+        entry.inputs.sort();
+        entry.inputs.dedup();
+        entry.bound_inputs();
+        if (&entry.inputs, entry.inputs_omitted) != (&before.0, before.1) {
+            self.changes = self.changes.wrapping_add(1);
+        }
         true
+    }
+
+    /// Where the entry with this [`LogEntry::seq`] is, if the log still holds it: the sequence
+    /// numbers rise from the oldest entry to the newest.
+    fn index_of_seq(&self, seq: u64) -> Option<usize> {
+        let at = self.entries.partition_point(|e| e.seq < seq);
+        self.entries.get(at).filter(|e| e.seq == seq).map(|_| at)
+    }
+
+    fn entry_with_seq(&self, seq: u64) -> Option<&LogEntry> {
+        self.index_of_seq(seq).and_then(|at| self.entries.get(at))
     }
 
     /// The entries, oldest first.
@@ -1079,6 +1088,18 @@ fn write_entry(w: &mut dyn std::io::Write, e: &LogEntry, csv: bool) -> std::io::
     }
 }
 
+/// What one raster read of a project's open landed with, for the open's log entry
+/// ([`SessionLog::amend_open_inputs`]).
+pub(crate) struct Landing {
+    pub(crate) prints: Vec<rustgis_data::provenance::Fingerprint>,
+    /// Why this read didn't land, if it didn't.
+    pub(crate) why: Option<String>,
+    /// Every read of the file has landed.
+    pub(crate) finished: bool,
+    /// One read of the file didn't land (this or an earlier one).
+    pub(crate) failed: bool,
+}
+
 /// A raster a project's open read after the project showed, landed: what it observed, or why it
 /// didn't land, for the open's log entry ([`Session::apply_landed_open_inputs`]).
 pub(crate) struct LandedOpenInput {
@@ -1093,52 +1114,108 @@ impl LandedOpenInput {
     pub(crate) fn new(opened: u64, path: String, landed: Result<Vec<rustgis_data::provenance::Fingerprint>, String>) -> Self {
         Self { opened, path, landed, misses: 0 }
     }
+
+    #[cfg(test)]
+    pub(crate) fn path(&self) -> &str {
+        &self.path
+    }
+}
+
+/// The reads of one file that a project's open started and left to land: kept apart from the
+/// entry's list of inputs, which the limit cuts, and one for each file however many layers read it.
+pub(crate) struct OpenRead {
+    /// Reads still to land.
+    outstanding: usize,
+    /// One of them didn't land.
+    failed: bool,
+    /// The log entry of the open, once it is written ([`LogEntry::seq`]).
+    entry: Option<u64>,
+}
+
+/// A file as the log names it: absolute, and as redacted as an entry's inputs are.
+fn logged_path(path: &str) -> String {
+    Session::redacted(&std::path::absolute(path).map_or_else(|_| path.to_string(), |a| a.display().to_string())).into_string()
 }
 
 impl Session {
-    /// Adds what the rasters of the project opened as `opened` observed as they landed to that
-    /// open's log entry, as a background export's or tool's work is recorded when it finishes: a
-    /// file whose read landed is listed as any input, and one whose read failed, was cancelled or
-    /// was stopped by another open keeps its mark, with why. The window never waits for it: the
-    /// reader's thread only fills a list. One whose entry isn't there yet (the open's command is
-    /// still running: its pixels may land inside it) stays; one whose entry isn't there for a second
-    /// look of a frame (`frame`: the log was cleared, or dropped it) is let go.
-    pub(crate) fn apply_landed_open_inputs(&mut self, frame: bool) {
-        for mut item in std::mem::take(&mut self.landed_open_inputs) {
-            if !self.amend_open_entry(item.opened, &item.path, &item.landed) {
-                item.misses = item.misses.saturating_add(u8::from(frame));
-                if item.misses < 2 {
-                    self.landed_open_inputs.push(item);
-                }
+    /// Notes the reads of the project just opened that will land after it showed, one for each
+    /// layer, to be added to its log entry as they land. Only when its entry will be written: the
+    /// log is on.
+    pub(crate) fn note_open_reads(&mut self) {
+        if !self.log.on() {
+            return;
+        }
+        let opened = self.opened;
+        for rl in self.project.maps.iter().flat_map(|m| m.layers.iter()).filter_map(|l| l.raster.as_ref()) {
+            if let Some(path) = rl.path.as_deref().filter(|_| rl.records_read_inputs()) {
+                self.open_reads
+                    .entry((opened, logged_path(path)))
+                    .or_insert(OpenRead { outstanding: 0, failed: false, entry: None })
+                    .outstanding += 1;
             }
         }
     }
 
-    /// [`SessionLog::amend_open_inputs`] for the layer file `path`, as the log names it.
-    fn amend_open_entry(&mut self, opened: u64, path: &str, landed: &Result<Vec<rustgis_data::provenance::Fingerprint>, String>) -> bool {
-        let named =
-            |p: &str| Session::redacted(&std::path::absolute(p).map_or_else(|_| p.to_string(), |a| a.display().to_string())).into_string();
-        let landed = match landed {
-            Ok(prints) => Ok(prints
-                .iter()
-                .cloned()
-                .map(|mut print| {
-                    print.path = Session::redacted(&print.path).into_string();
-                    print
-                })
-                .collect()),
-            Err(why) => Err(Session::redacted(why).into_string()),
-        };
-        let omitted = self.log.entries.iter().find(|e| e.opened == opened).map_or(0, |e| e.inputs_omitted);
-        if !self.log.amend_open_inputs(opened, &named(path), landed) {
-            return false;
+    /// Lets go of the reads noted for the project opened as `opened`: the project is replaced.
+    pub(crate) fn forget_open_reads(&mut self, opened: u64) {
+        self.open_reads.retain(|(o, _), _| *o != opened);
+    }
+
+    /// Adds what the rasters of a project's open observed as they landed to that open's log entry,
+    /// as a background export's or tool's work is recorded when it finishes: a file whose read
+    /// landed is listed as any input, and one whose read failed, was cancelled or was stopped by
+    /// another open keeps its mark, with why. The window never waits for it: the reader's thread
+    /// only fills a list. With logging turned off it does nothing, as no entry is added: what the
+    /// log holds stays as it is. One whose entry isn't there yet (the open's command is still
+    /// running: its pixels may land inside it) stays; one whose entry isn't there for a second look
+    /// of a frame (`frame`: the log was cleared, or dropped it) is let go.
+    pub(crate) fn apply_landed_open_inputs(&mut self, frame: bool) {
+        if !self.log.on() {
+            self.landed_open_inputs.clear();
+            self.open_reads.clear();
+            return;
         }
-        if let Some(index) = self.log.entries.iter().position(|e| e.opened == opened)
-            && self.log.entries.get(index).is_some_and(|e| e.inputs_omitted > omitted)
-        {
-            self.say_inputs_omitted(index);
+        for mut item in std::mem::take(&mut self.landed_open_inputs) {
+            let key = (item.opened, logged_path(&item.path));
+            let Some(read) = self.open_reads.get_mut(&key) else { continue };
+            let Some(seq) = read.entry else {
+                item.misses = item.misses.saturating_add(u8::from(frame));
+                if item.misses < 2 {
+                    self.landed_open_inputs.push(item);
+                } else {
+                    self.open_reads.remove(&key);
+                }
+                continue;
+            };
+            read.outstanding = read.outstanding.saturating_sub(1);
+            let (prints, why) = match item.landed {
+                Ok(prints) => (
+                    prints
+                        .into_iter()
+                        .map(|mut print| {
+                            print.path = Session::redacted(&print.path).into_string();
+                            print
+                        })
+                        .collect(),
+                    None,
+                ),
+                Err(why) => (Vec::new(), Some(Session::redacted(&why).into_string())),
+            };
+            read.failed |= why.is_some();
+            let landing = Landing { prints, why, finished: read.outstanding == 0, failed: read.failed };
+            let finished = landing.finished;
+            let omitted = self.log.entry_with_seq(seq).map_or(0, |e| e.inputs_omitted);
+            let found = self.log.amend_open_inputs(seq, &key.1, landing);
+            if finished || !found {
+                self.open_reads.remove(&key);
+            }
+            if found
+                && let Some(index) = self.log.index_of_seq(seq)
+                && self.log.entries.get(index).is_some_and(|e| e.inputs_omitted != omitted)
+            {
+                self.say_inputs_omitted(index);
+            }
         }
-        true
     }
 
     /// Records a command's entry and says when its input list could not be kept in full.
@@ -1149,7 +1226,13 @@ impl Session {
         } else {
             self.log.push(entry)
         }
-        // Rasters that landed inside the command, before its entry was there to take them.
+        // The reads a project's open left to land belong to the entry it has just written; those that
+        // landed inside the command, before its entry was there, are added to it.
+        if let Some((seq, opened)) = self.log.entries.back().map(|e| (e.seq, e.opened)) {
+            for (_, read) in self.open_reads.range_mut((opened, String::new())..).take_while(|((o, _), _)| *o == opened) {
+                read.entry.get_or_insert(seq);
+            }
+        }
         self.apply_landed_open_inputs(false);
         if self.log.changes() == before {
             return;

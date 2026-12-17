@@ -551,6 +551,8 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
             }
         });
     }
+    // What it started reading after it showed lands in its log entry, which its command writes.
+    s.note_open_reads();
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(notice) = unread_rasters.raster_read_warning() {
         s.say_read(notice);
@@ -595,6 +597,7 @@ fn abandon_open_reads(s: &mut Session) {
     }
     s.landed_open_inputs.extend(gone);
     s.apply_landed_open_inputs(false);
+    s.forget_open_reads(opened);
 }
 
 fn say_opened_raster_losses(s: &mut Session) {

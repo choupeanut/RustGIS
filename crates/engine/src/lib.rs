@@ -971,6 +971,8 @@ pub struct Session {
     /// Rasters a project's open read after it showed, landed, waiting to be added to its log entry
     /// ([`Session::apply_landed_open_inputs`]).
     pub(crate) landed_open_inputs: Vec<project_log::LandedOpenInput>,
+    /// The reads of that kind still to land, by the open and the file ([`Session::note_open_reads`]).
+    pub(crate) open_reads: std::collections::BTreeMap<(u64, String), project_log::OpenRead>,
     /// Package this project was opened from, protected as an input without making it the save
     /// destination. Kept after Save As; cleared when a different project starts.
     opened_package: Option<PathBuf>,
@@ -1752,6 +1754,7 @@ impl Session {
             path: None,
             log: project_log::SessionLog::default(),
             landed_open_inputs: Vec::new(),
+            open_reads: std::collections::BTreeMap::new(),
             opened_package: None,
             file_identity: 0,
             state: 0,
