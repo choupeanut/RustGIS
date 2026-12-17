@@ -141,10 +141,10 @@ pub struct RasterLayer {
     /// captured ([`rustgis_data::provenance::active`]).
     #[serde(skip)]
     read_inputs: Option<ReadInputs>,
-    /// What that read observed once it landed, or why it didn't, until the engine takes it
-    /// ([`RasterLayer::take_landed_inputs`]).
+    /// What that read observed once it landed (with its unique read id), or why it didn't, until
+    /// the engine takes it ([`RasterLayer::take_landed_inputs`]).
     #[serde(skip)]
-    landed_inputs: Option<Result<Vec<rustgis_data::provenance::Fingerprint>, String>>,
+    landed_inputs: Option<(u64, Result<Vec<rustgis_data::provenance::Fingerprint>, String>)>,
     /// When reading its overview in place failed, for the read to be made again once its wait is
     /// over (see [`RasterLayer::read_failure`]).
     #[serde(skip)]
@@ -365,8 +365,25 @@ type OpenedRaster = (Arc<Raster>, bool);
 type OverviewSlot = Mutex<Option<Result<OpenedRaster, String>>>;
 type RasterRead = Arc<OverviewSlot>;
 
-/// The files a read off the window observed (see [`RasterLayer::take_landed_inputs`]).
-type ReadInputs = Arc<Mutex<Vec<rustgis_data::provenance::Fingerprint>>>;
+/// Next unique id for a captured background read ([`ReadInputs::id`]).
+#[cfg(not(target_arch = "wasm32"))]
+static NEXT_READ_INPUTS_ID: AtomicU64 = AtomicU64::new(1);
+
+/// The files a read off the window observed, with a unique id for that read so copies of the layer
+/// (a duplicated map, a clipboard copy pasted into another project) are told apart and each read is
+/// counted once ([`RasterLayer::take_landed_inputs`]).
+#[derive(Clone)]
+struct ReadInputs {
+    id: u64,
+    files: Arc<Mutex<Vec<rustgis_data::provenance::Fingerprint>>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ReadInputs {
+    fn new() -> Self {
+        Self { id: NEXT_READ_INPUTS_ID.fetch_add(1, Ordering::Relaxed), files: Arc::new(Mutex::new(Vec::new())) }
+    }
+}
 
 #[derive(Clone)]
 enum OverviewDisplay {
@@ -428,10 +445,10 @@ impl RasterLayer {
         self.in_place || self.tiled
     }
 
-    /// The files its read off the window observed, or why it didn't land, once, for the session
-    /// log of the command that began it; `None` while it is under way, for a read begun without
-    /// capture, and after it was taken.
-    pub fn take_landed_inputs(&mut self) -> Option<Result<Vec<rustgis_data::provenance::Fingerprint>, String>> {
+    /// The files its read off the window observed (with its unique read id), or why it didn't land,
+    /// once, for the session log of the command that began it; `None` while it is under way, for a
+    /// read begun without capture, and after it was taken.
+    pub fn take_landed_inputs(&mut self) -> Option<(u64, Result<Vec<rustgis_data::provenance::Fingerprint>, String>)> {
         self.landed_inputs.take()
     }
 
@@ -441,10 +458,15 @@ impl RasterLayer {
         self.read_inputs.is_some()
     }
 
+    /// The unique id of the captured read currently under way, if any.
+    pub fn read_inputs_id(&self) -> Option<u64> {
+        self.read_inputs.as_ref().map(|r| r.id)
+    }
+
     /// Lets go of what a read still under way would hand to the session log (its project is being
-    /// replaced); whether there was one.
-    pub fn abandon_read_inputs(&mut self) -> bool {
-        self.read_inputs.take().is_some()
+    /// replaced), returning its unique read id if there was one.
+    pub fn abandon_read_inputs(&mut self) -> Option<u64> {
+        self.read_inputs.take().map(|r| r.id)
     }
 
     /// Whether its pixels come from a read that lands later, off the window: one in place
@@ -603,6 +625,8 @@ impl RasterLayer {
         self.pixels_said = false;
         self.error_said = false;
         self.background = false;
+        self.read_inputs = None;
+        self.landed_inputs = None;
         self.failed_at = None;
         self.failures = 0;
         self.lost_said = false;
@@ -978,8 +1002,8 @@ impl RasterLayer {
     pub fn fail(&mut self, why: impl Into<String>) {
         self.keep_preview_tiles();
         let why = why.into();
-        if self.read_inputs.take().is_some() {
-            self.landed_inputs = Some(Err(why.clone()));
+        if let Some(inputs) = self.read_inputs.take() {
+            self.landed_inputs.get_or_insert((inputs.id, Err(why.clone())));
         }
         self.error = Some(why);
         self.error_said = false;
@@ -1119,8 +1143,11 @@ impl RasterLayer {
         self.failed_at = None;
         self.failures = 0;
         self.background = false;
-        self.read_inputs = None;
-        self.landed_inputs = None;
+        // A reload that discards an in-flight captured read reports why to the open's log entry,
+        // without clobbering an already-landed outcome waiting to be collected.
+        if let Some(inputs) = self.read_inputs.take() {
+            self.landed_inputs.get_or_insert((inputs.id, Err("reloaded before it landed".to_string())));
+        }
         // A large tiled GeoTIFF on this computer is read in place, as a web address's is (#2761):
         // asked each time it is read where the read is waited for (the probe reads the file's
         // header), as the file may have been written again since; a read that isn't waited for
@@ -1229,10 +1256,10 @@ impl RasterLayer {
             let scaled = self.scaled;
             // The files it reads are kept for the session log when the command that starts it is
             // captured: the reader's thread isn't, so it keeps its own and the landing hands them on.
-            let inputs = rustgis_data::provenance::active().then(ReadInputs::default);
-            let given = inputs.clone();
-            self.start_overview(|done| read_whole_off_frame(path, subdataset, crs, placement, scaled, inputs, done), None);
-            self.read_inputs = given;
+            let inputs = rustgis_data::provenance::active().then(ReadInputs::new);
+            let sink = inputs.as_ref().map(|r| r.files.clone());
+            self.start_overview(|done| read_whole_off_frame(path, subdataset, crs, placement, scaled, sink, done), None);
+            self.read_inputs = inputs;
             return Ok(());
         }
         // A scan goes back where it was laid (a GeoTIFF opened `as` a scan is one again).
@@ -1478,10 +1505,13 @@ impl RasterLayer {
     fn land(&mut self, result: Result<Arc<Raster>, String>) {
         if let Some(inputs) = self.read_inputs.take() {
             // Copied, not taken: a render copy of this layer lands the same read too.
-            self.landed_inputs = Some(match &result {
-                Ok(_) => Ok(inputs.lock().unwrap_or_else(|e| e.into_inner()).clone()),
-                Err(e) => Err(e.clone()),
-            });
+            self.landed_inputs = Some((
+                inputs.id,
+                match &result {
+                    Ok(_) => Ok(inputs.files.lock().unwrap_or_else(|e| e.into_inner()).clone()),
+                    Err(e) => Err(e.clone()),
+                },
+            ));
         }
         match result {
             Ok(raster) => {
@@ -2358,7 +2388,7 @@ fn read_whole_off_frame(
     crs: Option<String>,
     placement: Option<[f64; 4]>,
     scaled: bool,
-    inputs: Option<ReadInputs>,
+    inputs: Option<Arc<Mutex<Vec<rustgis_data::provenance::Fingerprint>>>>,
     done: OverviewRead,
 ) {
     let (probe, still, guard) =
@@ -2445,7 +2475,7 @@ struct WholeRead {
     /// spreads over the user's thread setting too, so it isn't left to run beside the next read.
     scaled: bool,
     /// Where the files it reads are noted, for the session log, when its project's open was captured.
-    inputs: Option<ReadInputs>,
+    inputs: Option<Arc<Mutex<Vec<rustgis_data::provenance::Fingerprint>>>>,
     probe: Option<Arc<dyn rustgis_data::progress::Probe>>,
     still: Option<rustgis_data::source::remote::Still>,
     guard: Option<rustgis_data::open_guard::Guard>,
@@ -5580,9 +5610,12 @@ mod tests {
         };
         let read = landed(true, false);
         let full = std::path::absolute(&path).unwrap().display().to_string();
-        assert!(read.as_ref().is_some_and(|r| r.as_ref().is_ok_and(|p| p.iter().any(|i| i.path == full && i.size.is_some()))), "{read:?}");
+        assert!(
+            read.as_ref().is_some_and(|(_, r)| r.as_ref().is_ok_and(|p| p.iter().any(|i| i.path == full && i.size.is_some()))),
+            "{read:?}"
+        );
         assert_eq!(landed(false, false), None);
-        assert!(landed(true, true).is_some_and(|r| r.is_err()));
+        assert!(landed(true, true).is_some_and(|(_, r)| r.is_err()));
         let _ = std::fs::remove_file(&path);
     }
 

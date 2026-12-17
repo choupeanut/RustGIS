@@ -944,6 +944,8 @@ struct PutAside {
     raster_results: Vec<(u64, cmd::workflows::Made)>,
     raster_runs: Vec<(u64, policy::Continuation)>,
     edit_counts: std::collections::HashMap<u32, cmd::design::EditCounts>,
+    /// Deferred raster reads of the put-aside project: finalized only if the replacement commits.
+    abandoned_open_reads: Vec<project_log::LandedOpenInput>,
 }
 
 /// What the steps of one transaction did ([`Session::shared_step`]).
@@ -3406,6 +3408,7 @@ impl Session {
                 self.say_dropped_downloads(&replaced.file_outputs, "as another project replaced theirs first");
                 // Its summaries being read for plugin commands stop: their project won't come back.
                 replaced.url_waits.stop_every_summary();
+                self.finalize_abandoned_open_reads(replaced.opened, replaced.abandoned_open_reads);
             }
             self.published_syncs.clear();
             // Frame maintenance and some policy adapters run a guard without command dispatch.
@@ -3438,6 +3441,16 @@ impl Session {
             return;
         }
         self.put_aside = Some(Box::new(self.take_project_state()));
+    }
+
+    /// Defers finalizing the outgoing project's open reads while it sits in [`PutAside`] so a
+    /// rollback leaves them intact; finalizes them immediately when the replacement cannot roll back.
+    pub(crate) fn defer_abandoned_open_reads(&mut self, opened: u64, gone: Vec<project_log::LandedOpenInput>) {
+        if let Some(aside) = self.put_aside.as_mut().filter(|a| a.opened == opened) {
+            aside.abandoned_open_reads = gone;
+        } else {
+            self.finalize_abandoned_open_reads(opened, gone);
+        }
     }
 
     /// Takes out what the project holds beside itself ([`PutAside`]), leaving what a project
@@ -3502,6 +3515,7 @@ impl Session {
             raster_results: take(&mut self.raster_results),
             raster_runs: take(&mut self.raster_runs),
             edit_counts: take(&mut self.edit_counts),
+            abandoned_open_reads: Vec::new(),
         }
     }
 
@@ -3565,6 +3579,7 @@ impl Session {
             raster_results,
             raster_runs,
             edit_counts,
+            abandoned_open_reads: _,
         } = *a;
         self.constructions = constructions;
         (self.undo, self.redo, self.back, self.forward, self.last_camera) = (undo, redo, back, forward, last_camera);
@@ -3764,10 +3779,10 @@ impl Session {
             for l in &mut m.layers {
                 let Some(rl) = &mut l.raster else { continue };
                 rl.poll_preview_hold();
-                if let Some(landed) = rl.take_landed_inputs()
+                if let Some((read_id, landed)) = rl.take_landed_inputs()
                     && let Some(path) = rl.path.clone()
                 {
-                    landed_inputs.push(project_log::LandedOpenInput::new(self.opened, path, landed));
+                    landed_inputs.push(project_log::LandedOpenInput::new(self.opened, read_id, path, landed));
                 }
                 if let Some(e) = rl.error_unsaid() {
                     whole_failed |= !rl.reads_in_place();

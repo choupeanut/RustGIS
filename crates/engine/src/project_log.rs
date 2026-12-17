@@ -726,6 +726,11 @@ pub(crate) const OPEN_READ_REPLACED: &str = "another project was opened first";
 /// Most characters of a read's failure that the mark of its entry keeps.
 const MARK_REASON_CHARS: usize = 200;
 
+/// Formats [`OPEN_READ_MARK`] with a bounded failure reason in parentheses.
+pub(crate) fn open_read_failed_mark(why: &str) -> String {
+    format!("{OPEN_READ_MARK} ({})", why.chars().take(MARK_REASON_CHARS).collect::<String>())
+}
+
 /// Most entries the log keeps; past it, the oldest go first.
 pub const LOG_LIMIT: usize = 10_000;
 /// The most entries of plugins' commands the log keeps, their oldest going first past it: a
@@ -862,9 +867,10 @@ pub struct SessionLog {
     dropped: u64,
     dropped_plugin: u64,
     /// Each entry's single omission notice, if already said: the entry's [`LogEntry::seq`], with
-    /// the notice's absolute mark. The newest few are kept: an entry that omits fingerprints
-    /// again (a step joined to it, a raster landing in an open's entry) updates its notice.
-    input_notices: Vec<(u64, u64)>,
+    /// the notice's absolute mark and diagnostics record id (when published). The newest few are
+    /// kept: an entry that omits fingerprints again (a step joined to it, a raster landing in an
+    /// open's entry) updates its notice and diagnostics record.
+    input_notices: Vec<(u64, u64, Option<u64>)>,
     /// How many entries were pushed, for [`LogEntry::seq`].
     pushes: u64,
 }
@@ -949,22 +955,24 @@ impl SessionLog {
         let Some(at) = self.index_of_seq(seq) else { return false };
         let Some(entry) = self.entries.get_mut(at).filter(|e| e.ok) else { return false };
         let before = (entry.inputs.clone(), entry.inputs_omitted);
-        let marked =
-            entry.inputs.iter().position(|i| i.path == path && i.incomplete.as_deref().is_some_and(|m| m.starts_with(OPEN_READ_MARK)));
-        match (marked, &landing.why) {
-            (Some(at), Some(why)) => {
-                let said = format!("{OPEN_READ_MARK} ({})", why.chars().take(MARK_REASON_CHARS).collect::<String>());
-                if let Some(input) = entry.inputs.get_mut(at) {
+        let plain = entry.inputs.iter().position(|i| i.path == path && i.incomplete.as_deref() == Some(OPEN_READ_MARK));
+        let marked = plain.or_else(|| {
+            entry.inputs.iter().position(|i| i.path == path && i.incomplete.as_deref().is_some_and(|m| m.starts_with(OPEN_READ_MARK)))
+        });
+        match (&landing.why, plain, marked) {
+            (Some(why), _, Some(mark_at)) => {
+                let said = open_read_failed_mark(why);
+                if let Some(input) = entry.inputs.get_mut(mark_at) {
                     input.incomplete = Some(said);
                 }
             }
-            (Some(at), None) if landing.finished && !landing.failed => {
-                entry.inputs.remove(at);
+            (None, Some(mark_at), _) if landing.finished && !landing.failed => {
+                entry.inputs.remove(mark_at);
             }
-            // No mark in the list, though the read was noted from the open's capture, which put one
-            // in it: the limit cut it, and it was counted in `inputs_omitted`, which its file's
-            // landing takes it out of.
-            (None, _) if landing.finished && !landing.failed => {
+            // No plain mark in the list, though the read was noted from the open's capture, which
+            // put one in it: the limit cut it, and it was counted in `inputs_omitted`, which its
+            // file's landing takes it out of.
+            (None, None, _) if landing.finished && !landing.failed => {
                 entry.inputs_omitted = entry.inputs_omitted.saturating_sub(1);
             }
             _ => {}
@@ -1107,6 +1115,7 @@ pub(crate) struct Landing {
 /// didn't land, for the open's log entry ([`Session::apply_landed_open_inputs`]).
 pub(crate) struct LandedOpenInput {
     opened: u64,
+    read_id: u64,
     path: String,
     landed: Result<Vec<rustgis_data::provenance::Fingerprint>, String>,
     /// Frames that looked for its entry and found none.
@@ -1114,8 +1123,8 @@ pub(crate) struct LandedOpenInput {
 }
 
 impl LandedOpenInput {
-    pub(crate) fn new(opened: u64, path: String, landed: Result<Vec<rustgis_data::provenance::Fingerprint>, String>) -> Self {
-        Self { opened, path, landed, misses: 0 }
+    pub(crate) fn new(opened: u64, read_id: u64, path: String, landed: Result<Vec<rustgis_data::provenance::Fingerprint>, String>) -> Self {
+        Self { opened, read_id, path, landed, misses: 0 }
     }
 
     #[cfg(test)]
@@ -1127,8 +1136,12 @@ impl LandedOpenInput {
 /// The reads of one file that a project's open started and left to land: kept apart from the
 /// entry's list of inputs, which the limit cuts, and one for each file however many layers read it.
 pub(crate) struct OpenRead {
-    /// Reads still to land.
-    outstanding: usize,
+    /// Distinct reads of this file still to land (by [`rustgis_map::raster::RasterLayer::read_inputs_id`]):
+    /// copies of the same layer (a duplicated map, a clipboard paste) share one id and consume it once.
+    outstanding: std::collections::BTreeSet<u64>,
+    /// Fingerprints already landed for this file while other reads of it are still outstanding:
+    /// avoids counting an identical observation twice when the entry's input list is already full.
+    seen: std::collections::BTreeSet<rustgis_data::provenance::Fingerprint>,
     /// One of them didn't land.
     failed: bool,
     /// The log entry of the open, once it is written ([`LogEntry::seq`]).
@@ -1153,11 +1166,17 @@ impl Session {
             return;
         }
         for rl in self.project.maps.iter().flat_map(|m| m.layers.iter()).filter_map(|l| l.raster.as_ref()) {
-            if let Some(path) = rl.path.as_deref().filter(|_| rl.records_read_inputs()) {
+            if let (Some(id), Some(path)) = (rl.read_inputs_id(), rl.path.as_deref()) {
                 self.open_reads
                     .entry((opened, logged_path(path)))
-                    .or_insert(OpenRead { outstanding: 0, failed: false, entry: None })
-                    .outstanding += 1;
+                    .or_insert_with(|| OpenRead {
+                        outstanding: std::collections::BTreeSet::new(),
+                        seen: std::collections::BTreeSet::new(),
+                        failed: false,
+                        entry: None,
+                    })
+                    .outstanding
+                    .insert(id);
             }
         }
     }
@@ -1173,6 +1192,14 @@ impl Session {
     pub(crate) fn forget_open_reads_after(&mut self, opened: u64) {
         self.open_reads.retain(|(o, _), _| *o <= opened);
         self.landed_open_inputs.retain(|item| item.opened <= opened);
+    }
+
+    /// Applies the abandoned reads of replaced project `opened` to its log entry and forgets its
+    /// pending registrations.
+    pub(crate) fn finalize_abandoned_open_reads(&mut self, opened: u64, gone: Vec<LandedOpenInput>) {
+        self.landed_open_inputs.extend(gone);
+        self.apply_landed_open_inputs(false);
+        self.forget_open_reads(opened);
     }
 
     /// Adds what the rasters of a project's open observed as they landed to that open's log entry,
@@ -1192,17 +1219,24 @@ impl Session {
         for mut item in std::mem::take(&mut self.landed_open_inputs) {
             let key = (item.opened, logged_path(&item.path));
             let Some(read) = self.open_reads.get_mut(&key) else { continue };
+            if !read.outstanding.contains(&item.read_id) {
+                continue;
+            }
             let Some(seq) = read.entry else {
                 item.misses = item.misses.saturating_add(u8::from(frame));
                 if item.misses < 2 {
                     self.landed_open_inputs.push(item);
                 } else {
-                    self.open_reads.remove(&key);
+                    read.outstanding.remove(&item.read_id);
+                    if read.outstanding.is_empty() {
+                        self.open_reads.remove(&key);
+                    }
                 }
                 continue;
             };
-            read.outstanding = read.outstanding.saturating_sub(1);
-            let (prints, why) = match item.landed {
+            read.outstanding.remove(&item.read_id);
+            let (mut prints, why) = match item.landed {
+                Ok(prints) if prints.is_empty() => (Vec::new(), Some("no input file was recorded".to_string())),
                 Ok(prints) => (
                     prints
                         .into_iter()
@@ -1215,8 +1249,16 @@ impl Session {
                 ),
                 Err(why) => (Vec::new(), Some(Session::redacted(&why).into_string())),
             };
+            // Deduplicate repeated identical observations across layers reading the same file, even
+            // when earlier observations were cut by the 100-item limit.
+            if !read.seen.is_empty() {
+                prints.retain(|print| !read.seen.contains(print));
+            }
+            if !read.outstanding.is_empty() {
+                read.seen.extend(prints.iter().cloned());
+            }
             read.failed |= why.is_some();
-            let landing = Landing { prints, why, finished: read.outstanding == 0, failed: read.failed };
+            let landing = Landing { prints, why, finished: read.outstanding.is_empty(), failed: read.failed };
             let finished = landing.finished;
             let omitted = self.log.entry_with_seq(seq).map_or(0, |e| e.inputs_omitted);
             let found = self.log.amend_open_inputs(seq, &key.1, landing);
@@ -1256,32 +1298,41 @@ impl Session {
 
     /// Says entry `index` omitted input fingerprints past [`LOG_LIST_ITEMS`], once for the entry:
     /// a later step joined to it, or a raster landing in an open's entry after other commands, that
-    /// omits more updates its notice to the running total.
+    /// omits more updates its notice and diagnostics record to the running total.
     fn say_inputs_omitted(&mut self, index: usize) {
         let newest = index + 1 == self.log.entries.len();
         let Some(entry) = self.log.entries.get(index).filter(|e| e.inputs_omitted > 0) else { return };
         let key = entry.seq;
-        let text = format!(
-            "Session log omitted {} input fingerprints from {} (limit {LOG_LIST_ITEMS})",
-            entry.inputs_omitted,
-            if newest { "this entry" } else { "an earlier entry" }
+        let localized = crate::notice_text::NoticeText::format(
+            if newest {
+                "Session log omitted {count} input fingerprints from this entry (limit {limit})"
+            } else {
+                "Session log omitted {count} input fingerprints from an earlier entry (limit {limit})"
+            },
+            [("count", entry.inputs_omitted.to_string().into()), ("limit", LOG_LIST_ITEMS.to_string().into())],
         );
-        if let Some(&(_, mark)) = self.log.input_notices.iter().find(|(k, _)| *k == key) {
+        let text = localized.english();
+        if let Some(&(_, mark, record)) = self.log.input_notices.iter().find(|(k, _, _)| *k == key) {
             // A notice already consumed or evicted is not published again for each repeating step.
             let offset = usize::try_from(self.notice_mark().saturating_sub(mark)).unwrap_or(usize::MAX);
             if let Some(index) = self.notices.len().checked_sub(offset)
                 && let Some(notice) = self.notices.get_mut(index)
                 && notice.text.starts_with("Session log omitted ")
             {
-                notice.text = text;
+                notice.text = text.clone();
+                notice.localized = Some(localized);
+            }
+            if let Some(record) = record {
+                self.diagnostics.update_message(record, &Self::redacted(&text));
             }
         } else {
             if self.log.input_notices.len() >= INPUT_NOTICES_KEPT {
                 self.log.input_notices.remove(0);
             }
             let mark = self.notice_mark();
-            self.log.input_notices.push((key, mark));
-            self.notify(text, false);
+            self.notify_text(localized, false);
+            let record = (self.notice_mark() > mark).then(|| self.notices.last().and_then(|n| n.record)).flatten();
+            self.log.input_notices.push((key, mark, record));
         }
     }
 }
