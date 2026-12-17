@@ -12102,32 +12102,33 @@ mod record_tests {
         assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("isn't recorded")));
     }
 
-    /// A box of a GeoParquet read with its nested `"columns"` lands as a layer: the columns are
-    /// kept for the read and the landing, which refuses them for a table's rows only.
+    /// A box of a GeoParquet by its address is read with the `"columns"` asked for, off the frame
+    /// (#4632): the read says the path the file hasn't, and lands as a layer, which refuses
+    /// `"columns"` for a table's rows only.
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
-    fn a_vector_area_with_columns_is_read_and_lands_with_them() {
-        use rustgis_engine::data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, ReadReport, Value};
-        // Its read starts on a worker: one fetching test at a time.
+    fn a_vector_area_is_read_with_its_columns_off_the_frame() {
+        use rustgis_engine::data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value};
         let _turn = crate::fetching::turn();
+        let mut points = Dataset::new("pts", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        points.push(Some(Geometry::Point(Coord::new(1.0, 1.0))), vec![Value::Text("a".into())]);
+        points.push(Some(Geometry::Point(Coord::new(9.0, 9.0))), vec![Value::Text("b".into())]);
+        let slow = crate::fetching::slow_ranges(rustgis_engine::data::source::parquet::write(&points).unwrap());
         let mut app = RustGisApp::with_sample();
-        let url = "http://127.0.0.1:1/roads.parquet";
-        let p = json!({"url": url, "bbox": [1, 2, 3, 4], "columns": ["names.primary"], "name": "Named"});
+        let mark = app.session.notice_mark();
+        let p = json!({"url": format!("{}/pts.parquet", slow.origin), "bbox": [0, 0, 5, 5], "columns": ["nope"], "name": "Named"});
         app.add_url(&p, None, None).unwrap();
         assert_eq!(app.ui.table_reads.len(), 1);
-        assert_eq!(app.ui.table_reads[0].params["columns"], json!(["names.primary"]));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while app.ui.table_reads[0].slot.lock().unwrap().is_none() {
-            assert!(std::time::Instant::now() < deadline, "timed out waiting for area read worker");
-            std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: wait for area read worker to finish before releasing fetcher lock
+        while app.session.map().layer_by_name("Named").is_none() {
+            assert!(std::time::Instant::now() < deadline, "the area wasn't read: {:?}", app.session.notices_since(mark));
+            app.poll_data_downloads();
+            std::thread::sleep(std::time::Duration::from_millis(20)); // test-wait: the area is read off the frame
         }
-        // What the read lands is added with the params that asked for it.
-        let mut rows = Dataset::new("roads", GeometryType::Point, vec![Field::new("names.primary", FieldType::Text)]);
-        rows.push(Some(Geometry::Point(Coord::new(2.0, 3.0))), vec![Value::Text("Rua A".into())]);
-        let id = app.session.download_started();
-        app.add_landed_read(crate::serviceui::Landed { id, url: url.into(), params: p, origin: None }, rows, ReadReport::default());
         let layer = app.session.map().layer_by_name("Named").unwrap();
-        assert_eq!(layer.dataset.features.value(0, 0), &Value::Text("Rua A".into()));
+        assert_eq!(layer.dataset.features.len(), 1);
+        let said: Vec<String> = app.session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert!(said.iter().any(|t| t.contains("1 column asked for isn't in the file: nope")), "{said:?}");
     }
 
     /// An area read asked anonymously in text (`"true"`, as the engine reads it) stays anonymous

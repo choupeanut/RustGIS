@@ -182,7 +182,7 @@ fn overtures_files_are_read_with_its_columns() {
 }
 
 /// `url_fields_heard` as `layer.addUrl` and the app check it, for the parameters `p`.
-fn rustgis_engine_url_fields_heard(p: &serde_json::Value) -> Result<(), String> {
+fn fields_heard_for(p: &serde_json::Value) -> Result<(), String> {
     crate::cmd::layer::url_fields_heard(p, p["url"].as_str().unwrap_or_default())
 }
 
@@ -204,11 +204,16 @@ fn columns_for_another_reader_are_refused() {
         let e = s.run("layer.addUrl", &p).unwrap_err();
         assert!(e.contains(&format!("\"columns\" can't be read with \"{key}\"")), "{key}: {e}");
     }
-    assert!(rustgis_engine_url_fields_heard(&json!({"url": "https://x.org/a.parquet", "bbox": [0, 0, 1, 1], "columns": ["a"]})).is_ok());
-    assert!(rustgis_engine_url_fields_heard(&json!({"url": "https://x.org/a.parquet", "bbox": [0, 0, 1, 1], "columns": []})).is_ok());
-    assert!(rustgis_engine_url_fields_heard(&json!({"url": "https://x.org/a.parquet", "bbox": [0, 0, 1, 1], "columns": null})).is_ok());
+    assert!(fields_heard_for(&json!({"url": "https://x.org/a.parquet", "bbox": [0, 0, 1, 1], "columns": ["a"]})).is_ok());
+    assert!(fields_heard_for(&json!({"url": "https://x.org/a.parquet", "bbox": [0, 0, 1, 1], "columns": []})).is_ok());
+    assert!(fields_heard_for(&json!({"url": "https://x.org/a.parquet", "bbox": [0, 0, 1, 1], "columns": null})).is_ok());
     let e = s.run("layer.addUrl", &json!({"url": "https://x.org/a.parquet", "columns": "names"})).unwrap_err();
     assert!(e.contains("\"columns\" is a list of column paths"), "{e}");
+    // Junk with a box is refused the same way, not read.
+    for junk in [json!([1]), json!([1.5]), json!("a.b"), json!({"a": 1})] {
+        let e = s.run("layer.addUrl", &json!({"url": "https://x.org/a.parquet", "bbox": [0, 0, 1, 1], "columns": junk})).unwrap_err();
+        assert!(e.contains("\"columns\" is a list of column paths"), "{junk}: {e}");
+    }
     assert!(s.map().layers.is_empty());
 }
 
