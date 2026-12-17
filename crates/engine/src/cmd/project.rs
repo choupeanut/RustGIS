@@ -478,6 +478,7 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
             (None, None, None)
         }
     };
+    abandon_open_reads(s);
     s.exchange = None;
     super::connections::clear_active();
     s.database_logins.clear_activations();
@@ -536,9 +537,10 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
                 }
                 let Some(rl) = layer.raster.as_mut() else { continue };
                 // The session log lists the files the open read; these are read after it, on a
-                // thread of their own, so it names each and says so rather than leave it out.
+                // thread of their own, so it names each and says so until the read lands and
+                // adds them to the entry ([`Session::apply_landed_open_inputs`]).
                 if let Some(path) = &rl.path {
-                    rustgis_data::provenance::incomplete(std::path::Path::new(path), "read after the project showed: not listed");
+                    rustgis_data::provenance::incomplete(std::path::Path::new(path), crate::project_log::OPEN_READ_MARK);
                 }
                 if let Err(e) = rl.begin_reload() {
                     log::warn!("{}: {e}", layer.name);
@@ -574,6 +576,25 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
     say_opened_raster_losses(s);
     repair_and_report_opened_views(s, report_views);
     Ok(())
+}
+
+/// The project about to be replaced has rasters its open read after it showed: those that landed
+/// are added to its log entry, and those still being read keep their mark there, now saying why
+/// they never landed. A layer removed while it was read keeps the plain mark: the project no longer
+/// uses it.
+fn abandon_open_reads(s: &mut Session) {
+    let opened = s.opened;
+    let mut gone = Vec::new();
+    for rl in s.project.maps.iter_mut().flat_map(|m| m.layers.iter_mut()).filter_map(|l| l.raster.as_mut()) {
+        let Some(path) = rl.path.clone() else { continue };
+        if let Some(landed) = rl.take_landed_inputs() {
+            gone.push(crate::project_log::LandedOpenInput::new(opened, path, landed));
+        } else if rl.abandon_read_inputs() {
+            gone.push(crate::project_log::LandedOpenInput::new(opened, path, Err(crate::project_log::OPEN_READ_REPLACED.to_string())));
+        }
+    }
+    s.landed_open_inputs.extend(gone);
+    s.apply_landed_open_inputs(false);
 }
 
 fn say_opened_raster_losses(s: &mut Session) {

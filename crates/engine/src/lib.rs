@@ -968,6 +968,9 @@ pub struct Session {
     /// What was run in this session (#797), whatever project was open: kept in memory only, so
     /// a saved or shared project carries none of it.
     pub log: project_log::SessionLog,
+    /// Rasters a project's open read after it showed, landed, waiting to be added to its log entry
+    /// ([`Session::apply_landed_open_inputs`]).
+    pub(crate) landed_open_inputs: Vec<project_log::LandedOpenInput>,
     /// Package this project was opened from, protected as an input without making it the save
     /// destination. Kept after Save As; cleared when a different project starts.
     opened_package: Option<PathBuf>,
@@ -1748,6 +1751,7 @@ impl Session {
             basemap_choices: 0,
             path: None,
             log: project_log::SessionLog::default(),
+            landed_open_inputs: Vec::new(),
             opened_package: None,
             file_identity: 0,
             state: 0,
@@ -3632,6 +3636,9 @@ impl Session {
         }
         cmd::terrain_blocks::landed(self);
         self.notice_landed_pixels();
+        // The frame that installed a raster a project's open read after it showed adds its files to
+        // that open's log entry.
+        self.apply_landed_open_inputs(true);
         cmd::raster::say_landed_reliefs(self);
         // From frames too: a system a frame first drew needs no command after it to be said.
         self.say_grid_notes_now_and_then();
@@ -3722,10 +3729,17 @@ impl Session {
         let mut assumed_rgb = 0u32;
         // A file read whole off the window failed among them: not said to be read in place.
         let mut whole_failed = false;
+        // What the reads of a project's open observed as they landed, for its log entry.
+        let mut landed_inputs = Vec::new();
         for m in &mut self.project.maps {
             for l in &mut m.layers {
                 let Some(rl) = &mut l.raster else { continue };
                 rl.poll_preview_hold();
+                if let Some(landed) = rl.take_landed_inputs()
+                    && let Some(path) = rl.path.clone()
+                {
+                    landed_inputs.push(project_log::LandedOpenInput::new(self.opened, path, landed));
+                }
                 if let Some(e) = rl.error_unsaid() {
                     whole_failed |= !rl.reads_in_place();
                     failed.push((l.name.clone(), e));
@@ -3826,6 +3840,8 @@ impl Session {
                 false,
             );
         }
+        // Stashed, not added here: the open's own entry isn't written until its command ends.
+        self.landed_open_inputs.extend(landed_inputs);
         let how = if whole_failed { "" } else { " in place" };
         match &failed[..] {
             [] => {}

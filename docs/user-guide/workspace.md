@@ -207,6 +207,12 @@ isn't itself an entry in the log, as a saved file is). **Clear Log** empties it 
   larger folder, a header that couldn't be read, a data file elsewhere or missing, a linked ER Mapper
   dataset), a fingerprint of that path carries `incomplete`, saying why, and has no size, time or
   digest; these marks are kept when an entry's list is cut to 100.
+  The desktop and the phone show a project before its plain local raster files are read, so
+  its `project.open` entry (and that of `project.openText` or a project made from a template)
+  names each such file with `incomplete` set to `read after the project showed: not listed`
+  until the read lands; the entry then lists the file as any input. A read that fails, is
+  cancelled or is stopped by another project opening keeps the mark and gives why in
+  parentheses, and an entry cleared from the log before the read lands is not brought back.
   Older exported entries lack these optional fields, so their version and inputs are unknown.
 - **For the session only:** the log is kept in memory, across the projects opened or made in the
   session, until RustGIS closes or the log is cleared. A saved project, its recovery copy, a
