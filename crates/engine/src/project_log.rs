@@ -961,6 +961,9 @@ impl SessionLog {
             (Some(at), None) if landing.finished && !landing.failed => {
                 entry.inputs.remove(at);
             }
+            // No mark in the list, though the read was noted from the open's capture, which put one
+            // in it: the limit cut it, and it was counted in `inputs_omitted`, which its file's
+            // landing takes it out of.
             (None, _) if landing.finished && !landing.failed => {
                 entry.inputs_omitted = entry.inputs_omitted.saturating_sub(1);
             }
@@ -1142,10 +1145,13 @@ impl Session {
     /// layer, to be added to its log entry as they land. Only when its entry will be written: the
     /// log is on.
     pub(crate) fn note_open_reads(&mut self) {
+        let opened = self.opened;
+        // What an earlier project of this number left (a command that opened one was rolled back,
+        // and the number is used again) is not this one's.
+        self.forget_open_reads(opened);
         if !self.log.on() {
             return;
         }
-        let opened = self.opened;
         for rl in self.project.maps.iter().flat_map(|m| m.layers.iter()).filter_map(|l| l.raster.as_ref()) {
             if let Some(path) = rl.path.as_deref().filter(|_| rl.records_read_inputs()) {
                 self.open_reads
@@ -1159,6 +1165,14 @@ impl Session {
     /// Lets go of the reads noted for the project opened as `opened`: the project is replaced.
     pub(crate) fn forget_open_reads(&mut self, opened: u64) {
         self.open_reads.retain(|(o, _), _| *o != opened);
+        self.landed_open_inputs.retain(|item| item.opened != opened);
+    }
+
+    /// Lets go of the reads noted for projects opened after the one numbered `opened`: a command
+    /// that opened them failed, and is rolled back to that one.
+    pub(crate) fn forget_open_reads_after(&mut self, opened: u64) {
+        self.open_reads.retain(|(o, _), _| *o <= opened);
+        self.landed_open_inputs.retain(|item| item.opened <= opened);
     }
 
     /// Adds what the rasters of a project's open observed as they landed to that open's log entry,

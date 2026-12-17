@@ -213,8 +213,9 @@ isn't itself an entry in the log, as a saved file is). **Clear Log** empties it 
   until the read lands; the entry then lists the file as any input. A read that fails, is
   cancelled or is stopped by another project opening keeps the mark and gives why in
   parentheses. A file that two layers read keeps its mark until both reads have landed, and for
-  good, with why, if either failed; what each read saw is listed. An entry cleared from the log before the read
-  lands is not brought back, and one left with logging turned off keeps its mark as it was. Files
+  good, with why, if either failed; what each read saw is listed. A layer removed while its file is
+  read never lands, so its file's mark stays. An entry cleared from the log before the read lands
+  is not brought back, and one left with logging turned off keeps its mark as it was. Files
   landing past the 100-fingerprint limit are counted in `inputs_omitted` and in the entry's one
   omission notice, which is updated as more land.
   Older exported entries lack these optional fields, so their version and inputs are unknown.

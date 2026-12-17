@@ -3285,6 +3285,8 @@ impl Session {
                     self.path = files.path;
                     self.opened_package = files.opened_package;
                 }
+                // What a project opened meanwhile left to land goes with it.
+                self.forget_open_reads_after(opened);
                 self.opened = opened;
                 self.constructions = construction_snapshot;
                 self.sync_policy_generation();

@@ -1111,3 +1111,28 @@ fn two_layers_reading_one_file_one_failing_keep_the_mark_and_list_the_file() {
     release.send(()).unwrap();
     frames_until_all_landed(&mut s);
 }
+
+/// An open whose command fails later is rolled back, the project and its number with it: what it
+/// left to land must not be found by the next open, which has the same number and file (#4729).
+#[test]
+fn an_open_rolled_back_leaves_no_reads_for_the_next_open_of_the_same_number() {
+    let dir = dir("log-rolled-back");
+    let (path, _) = saved_project(&dir);
+    let mut s = window();
+    let before = s.opened;
+    // Captured as a command that is logged is, so the open's reads are noted.
+    let capture = rustgis_data::provenance::Capture::start();
+    let failed = s.guarded("test", true, |s| {
+        s.run("project.open", &json!({"path": path})).unwrap();
+        Err("a later step failed".to_string())
+    });
+    drop(capture);
+    assert!(failed.is_err());
+    assert_eq!(s.opened, before, "the project's number rolled back with it");
+    assert!(s.open_reads.is_empty() && s.landed_open_inputs.is_empty(), "nothing is left to land for a project that was rolled back");
+    let release = open_held(&mut s, &path);
+    release.send(()).unwrap();
+    frames_until_landed(&mut s);
+    let named = logged_dem(&s);
+    assert!(named.len() == 1 && named[0].incomplete.is_none() && named[0].size.is_some(), "{named:?}");
+}
