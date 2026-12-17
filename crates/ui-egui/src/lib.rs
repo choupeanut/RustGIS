@@ -9009,6 +9009,8 @@ impl RustGisApp {
     ) -> Result<Value, String> {
         use rustgis_engine::data::source::remote;
         let fields = rustgis_engine::cmd::layer::chosen_fields(&params)?;
+        // A GeoParquet's nested columns, read as fields of the features in a box.
+        let columns = rustgis_engine::cmd::layer::chosen_columns(&params)?.unwrap_or_default();
         // No "Reading" notice here: its probe gave one already.
         let slot: Slot<TableReadResult> = Slot::default();
         let land = slot.clone();
@@ -9037,6 +9039,7 @@ impl RustGisApp {
                         &address,
                         extent,
                         filter,
+                        columns,
                         Box::new(move |r| {
                             if anonymous {
                                 remote::forget_file(&fetched);
@@ -12097,6 +12100,34 @@ mod record_tests {
         assert!(app.session.map().layer_by_name("Private").is_some());
         assert_eq!(app.ws.recording.as_ref().unwrap().len(), 1);
         assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("isn't recorded")));
+    }
+
+    /// A box of a GeoParquet read with its nested `"columns"` lands as a layer: the columns are
+    /// kept for the read and the landing, which refuses them for a table's rows only.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_vector_area_with_columns_is_read_and_lands_with_them() {
+        use rustgis_engine::data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, ReadReport, Value};
+        // Its read starts on a worker: one fetching test at a time.
+        let _turn = crate::fetching::turn();
+        let mut app = RustGisApp::with_sample();
+        let url = "http://127.0.0.1:1/roads.parquet";
+        let p = json!({"url": url, "bbox": [1, 2, 3, 4], "columns": ["names.primary"], "name": "Named"});
+        app.add_url(&p, None, None).unwrap();
+        assert_eq!(app.ui.table_reads.len(), 1);
+        assert_eq!(app.ui.table_reads[0].params["columns"], json!(["names.primary"]));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.ui.table_reads[0].slot.lock().unwrap().is_none() {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for area read worker");
+            std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: wait for area read worker to finish before releasing fetcher lock
+        }
+        // What the read lands is added with the params that asked for it.
+        let mut rows = Dataset::new("roads", GeometryType::Point, vec![Field::new("names.primary", FieldType::Text)]);
+        rows.push(Some(Geometry::Point(Coord::new(2.0, 3.0))), vec![Value::Text("Rua A".into())]);
+        let id = app.session.download_started();
+        app.add_landed_read(crate::serviceui::Landed { id, url: url.into(), params: p, origin: None }, rows, ReadReport::default());
+        let layer = app.session.map().layer_by_name("Named").unwrap();
+        assert_eq!(layer.dataset.features.value(0, 0), &Value::Text("Rua A".into()));
     }
 
     /// An area read asked anonymously in text (`"true"`, as the engine reads it) stays anonymous

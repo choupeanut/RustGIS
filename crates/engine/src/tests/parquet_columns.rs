@@ -127,6 +127,42 @@ fn a_geoparquets_columns_are_read_by_its_address() {
     read_as_asked(&w.map().layers[0].load_all().unwrap());
 }
 
+/// A GeoParquet's box carries the nested columns as fields: by range, from a server without byte
+/// ranges (downloaded whole), and with a `where` naming one.
+#[test]
+fn a_geoparquets_box_is_read_with_its_columns() {
+    let (ranged, _) = crate::tests::serve_ranges(nested_geoparquet());
+    let (plain, _) = crate::tests::serve_file(nested_geoparquet(), false);
+    for base in [ranged, plain] {
+        let url = format!("{base}/addresses.parquet");
+        let mut s = Session::new(Project::default());
+        let mark = s.notice_mark();
+        let r = s.run("layer.addUrl", &json!({"url": url, "bbox": [0, 0, 5, 5], "columns": COLUMNS, "name": "box"})).unwrap();
+        assert_eq!(r["features"], json!(2), "{r}");
+        let layer = s.map().layer_by_name("box").unwrap();
+        assert!(!layer.is_streamed());
+        read_as_asked(&layer.dataset);
+        said_left_out(&s, mark);
+        // One point of the two; the notices are as clean as the read: nothing said of paths all there.
+        let mark = s.notice_mark();
+        s.run("layer.addUrl", &json!({"url": url, "bbox": [0.5, 1.5, 1.5, 2.5], "columns": ["names.primary"], "name": "one"})).unwrap();
+        let one = &s.map().layer_by_name("one").unwrap().dataset;
+        assert_eq!(one.features.len(), 1);
+        let names: Vec<&str> = one.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["n", "names.primary"]);
+        assert_eq!(one.features.iter().next().unwrap().attrs[1], Cell::Text("Rua A".into()));
+        let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert!(!said.iter().any(|t| t.contains("asked for")), "{said:?}");
+        // A definition query may name a nested column read.
+        s.run(
+            "layer.addUrl",
+            &json!({"url": url, "bbox": [0, 0, 5, 5], "columns": ["names.primary"], "where": "\"names.primary\" = 'Rua A'", "name": "named"}),
+        )
+        .unwrap();
+        assert_eq!(s.map().layer_by_name("named").unwrap().dataset.features.len(), 1);
+    }
+}
+
 /// Overture's files are read with the columns `overture.add` passes them (its type's own unless
 /// `"columns"` says otherwise).
 #[test]
@@ -145,16 +181,32 @@ fn overtures_files_are_read_with_its_columns() {
     assert_eq!(own(json!({"columns": ["names"]}), "place"), ["names"]);
 }
 
-/// `"columns"` for another kind of file, or a part of a GeoParquet (`bbox`), is refused rather
-/// than left unread.
+/// `url_fields_heard` as `layer.addUrl` and the app check it, for the parameters `p`.
+fn rustgis_engine_url_fields_heard(p: &serde_json::Value) -> Result<(), String> {
+    crate::cmd::layer::url_fields_heard(p, p["url"].as_str().unwrap_or_default())
+}
+
+/// `"columns"` for another kind of file, or read with a range of a GRIB file, a GeoTIFF window and the
+/// like, is refused rather than left unread; a GeoParquet's box takes them.
 #[test]
 fn columns_for_another_reader_are_refused() {
     let only = "\"columns\" reads nested columns of a GeoParquet file only";
     let mut s = Session::new(Project::default());
     let e = s.run("layer.addData", &json!({"path": "roads.geojson", "columns": ["a"]})).unwrap_err();
     assert!(e.contains(only), "{e}");
-    let e = s.run("layer.addUrl", &json!({"url": "https://x.org/a.parquet", "bbox": [0, 0, 1, 1], "columns": ["a"]})).unwrap_err();
+    let e = s.run("layer.addUrl", &json!({"url": "https://x.org/a.fgb", "bbox": [0, 0, 1, 1], "columns": ["a"]})).unwrap_err();
     assert!(e.contains(only), "{e}");
+    // A GeoParquet's box takes them; what reads another part of the file or another kind of data doesn't, and says why.
+    for key in ["bytes", "cog", "cube", "as", "service", "coverage", "format"] {
+        let value = if key == "bytes" { json!([0, 9]) } else { json!(true) };
+        let mut p = json!({"url": "https://x.org/a.parquet", "columns": ["a"]});
+        p[key] = value;
+        let e = s.run("layer.addUrl", &p).unwrap_err();
+        assert!(e.contains(&format!("\"columns\" can't be read with \"{key}\"")), "{key}: {e}");
+    }
+    assert!(rustgis_engine_url_fields_heard(&json!({"url": "https://x.org/a.parquet", "bbox": [0, 0, 1, 1], "columns": ["a"]})).is_ok());
+    assert!(rustgis_engine_url_fields_heard(&json!({"url": "https://x.org/a.parquet", "bbox": [0, 0, 1, 1], "columns": []})).is_ok());
+    assert!(rustgis_engine_url_fields_heard(&json!({"url": "https://x.org/a.parquet", "bbox": [0, 0, 1, 1], "columns": null})).is_ok());
     let e = s.run("layer.addUrl", &json!({"url": "https://x.org/a.parquet", "columns": "names"})).unwrap_err();
     assert!(e.contains("\"columns\" is a list of column paths"), "{e}");
     assert!(s.map().layers.is_empty());
