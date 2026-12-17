@@ -1009,12 +1009,18 @@ fn a_citygml_xml_is_looked_at_only_at_its_start() {
     // The root comes after the bytes looked at: counted, whatever follows.
     let late = format!("<!--{}-->{CITY_MODEL}", " ".repeat(crate::citygml::HEAD_BYTES));
     fs::write(dir.path().join("p30/late.xml"), late).unwrap();
-    // A model in an older version folder only is counted as data outside the newest.
-    fs::create_dir_all(dir.path().join("p20")).unwrap();
+    let found = contents(dir.path()).unwrap();
+    assert_eq!(found.items, [PathBuf::from("p30/a.geojson")]);
+    assert_eq!(found.left_out, [(LeftOut::Unrecognised, 1)]);
+}
+
+#[test]
+fn a_citygml_xml_only_an_older_version_folder_holds_is_counted_as_outside() {
+    let dir = folder_of(&["p30/a.geojson", "p20/a.geojson"]);
     fs::write(dir.path().join("p20/old.xml"), CITY_MODEL).unwrap();
     let found = contents(dir.path()).unwrap();
     assert_eq!(found.items, [PathBuf::from("p30/a.geojson")]);
-    assert_eq!(found.left_out, [(LeftOut::Outside, 1), (LeftOut::Unrecognised, 1)]);
+    assert_eq!(found.left_out, [(LeftOut::Outside, 1)]);
 }
 
 #[test]

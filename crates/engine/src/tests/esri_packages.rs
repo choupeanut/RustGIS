@@ -358,6 +358,7 @@ fn a_citygml_xml_in_a_package_is_listed_found_by_layer_and_added() {
     let listed = s.run("info.fileLayers", &json!({"path": path.display().to_string()})).unwrap();
     let layers: Vec<&str> = listed["layers"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     assert_eq!(layers, ["p30/city.xml", "p30/towns.geojson"]);
+    assert!(listed.get("unlistedSaid").is_none(), "the model's layers were listed: {listed}");
     let notices = s.notices_since(mark);
     let said = notices.iter().find(|n| n.loss() == Some(LossCode::DroppedPackageData)).map(|n| n.text.clone()).unwrap_or_default();
     assert!(said.contains("1 file no reader of RustGIS opens"), "{notices:?}");
