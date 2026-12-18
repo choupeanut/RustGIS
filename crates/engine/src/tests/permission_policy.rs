@@ -3853,7 +3853,8 @@ fn scoped_shape_preview_conditions_keep_the_owner_default_for_arrays() {
     assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::WrongLayerType), "{error}");
 }
 
-/// Changing the active PostGIS connection invalidates an approval for `pg.exportLayer`.
+/// Changing the active PostGIS connection invalidates an approval for `pg.exportLayer`, without
+/// breaking unrelated approved PostGIS transitions such as `pg.disconnect` followed by `pg.status`.
 #[test]
 fn changing_the_postgis_connection_invalidates_an_approved_export() {
     let mut s = world();
@@ -3863,6 +3864,12 @@ fn changing_the_postgis_connection_invalidates_an_approved_export() {
     let approved = pending(&s, &full, &call);
     assert!(!approved.review().remember);
     s.postgis = Some("host=prod.invalid dbname=gis user=u".into());
-    let err = s.run_permitted(full, approved.allow(), &call).unwrap_err();
+    let err = s.run_permitted(full.clone(), approved.allow(), &call).unwrap_err();
     assert!(err.contains("changed since you approved it"), "{err}");
+
+    // Disconnecting PostGIS does not invalidate unrelated stages in an approved script.
+    let script = Call::script("pg.disconnect {}\npg.status {}");
+    let approved_script = pending(&s, &full, &script);
+    let res = s.run_permitted(full, approved_script.allow(), &script).unwrap();
+    assert!(s.postgis.is_none(), "{res}");
 }

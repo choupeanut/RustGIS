@@ -536,6 +536,8 @@ mod tests {
         assert!(super::super::same_database("postgres:host=localhost dbname=gis", "postgres:host=127.0.0.1 dbname=gis"));
         assert!(super::super::same_database("postgres:host=h1,h2 dbname=gis", "postgres:host=h2 dbname=gis"));
         assert!(super::super::same_database("postgres:host=h user=alice", "postgres:host=h user=alice dbname=alice"));
+        assert!(super::super::same_database("postgres:dbname=gis user=postgres", "postgres:dbname=gis user=gisadmin"));
+        assert!(super::super::same_database("postgres:dbname=gis", "postgres:host=localhost dbname=gis"));
         assert!(!super::super::same_database("postgres:host=h dbname=gis", "postgres:host=h dbname=other"));
         assert!(!super::super::same_database("postgres:host=h port=5432 dbname=gis", "postgres:host=h port=5433 dbname=gis"));
         assert!(!super::super::same_database("postgres:host=a dbname=gis", "postgres:host=b dbname=gis"));

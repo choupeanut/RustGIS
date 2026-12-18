@@ -52,6 +52,10 @@ pub fn same_database(a: &str, b: &str) -> bool {
                 .map(|(i, ip)| (if ip.is_loopback() { "localhost".to_string() } else { ip.to_string() }, port_for(i)))
                 .collect();
         }
+        // No host named: libpq's default local server, the same one either way.
+        if c.get_hosts().is_empty() {
+            return vec![("localhost".to_string(), port_for(0))];
+        }
         c.get_hosts()
             .iter()
             .enumerate()
@@ -1772,16 +1776,16 @@ fn typed(params: &[Typed]) -> Vec<(&(dyn ToSql + Sync), Type)> {
 }
 
 /// A value as text for the server to cast to its column's type (`NULL` for none).
-fn text_value(v: &Value) -> Option<String> {
+fn text_value(v: crate::ValueRef<'_>) -> Option<String> {
     match v {
-        Value::Null => None,
-        Value::Int(i) => Some(i.to_string()),
-        Value::Float(x) if x.is_nan() => Some("NaN".into()),
-        Value::Float(x) if x.is_infinite() => Some(if *x > 0.0 { "Infinity" } else { "-Infinity" }.into()),
-        Value::Float(x) => Some(x.to_string()),
-        Value::Text(t) => Some(t.clone()),
-        Value::Bool(b) => Some(b.to_string()),
-        Value::Date(_) | Value::DateTime(_) => Some(v.to_string()),
+        crate::ValueRef::Null => None,
+        crate::ValueRef::Int(i) => Some(i.to_string()),
+        crate::ValueRef::Float(x) if x.is_nan() => Some("NaN".into()),
+        crate::ValueRef::Float(x) if x.is_infinite() => Some(if x > 0.0 { "Infinity" } else { "-Infinity" }.into()),
+        crate::ValueRef::Float(x) => Some(x.to_string()),
+        crate::ValueRef::Text(t) => Some(t.to_string()),
+        crate::ValueRef::Bool(b) => Some(b.to_string()),
+        crate::ValueRef::Date(_) | crate::ValueRef::DateTime(_) => Some(v.to_string()),
     }
 }
 
@@ -1790,15 +1794,15 @@ fn text_value(v: &Value) -> Option<String> {
 /// ([`Saved::utc_dates`]) and a time without a zone is taken as UTC ([`Saved::assumed_utc`]); a
 /// `timestamp` keeps the clock time, without the offset ([`Saved::zoneless_dates`]). Text in the
 /// field counts when it reads as such a date-time.
-fn count_offset(saved: &mut Saved, field: usize, column: &str, v: &Value) {
+fn count_offset(saved: &mut Saved, field: usize, column: &str, v: crate::ValueRef<'_>) {
     if !column.starts_with("timestamp") {
         return;
     }
     let t = match v {
-        Value::DateTime(t) => Some(*t),
+        crate::ValueRef::DateTime(t) => Some(t),
         // A date is stored at its midnight, without a zone.
-        Value::Date(d) => Some(crate::date::DateTime::from_date(*d)),
-        Value::Text(s) => crate::date::DateTime::parse(s),
+        crate::ValueRef::Date(d) => Some(crate::date::DateTime::from_date(d)),
+        crate::ValueRef::Text(s) => crate::date::DateTime::parse(s),
         _ => None,
     };
     let Some(t) = t else { return };
@@ -2087,8 +2091,8 @@ impl PostgisSource {
                     if was.and_then(|(w, _)| w.attrs.get(tg.read)) == Some(value) {
                         continue;
                     }
-                    count_offset(&mut saved, tg.field, &tg.ty, value);
-                    params.push(Box::new(text_value(value)));
+                    count_offset(&mut saved, tg.field, &tg.ty, value.view());
+                    params.push(Box::new(text_value(value.view())));
                     sets.push(format!("{} = CAST(${}::text AS {})", ident(&tg.name), params.len(), tg.ty));
                 }
                 // A removed shape isn't written, so nothing of a row read in part is lost, but the
@@ -2133,8 +2137,8 @@ impl PostgisSource {
                     if *value == Value::Null {
                         continue;
                     }
-                    count_offset(&mut saved, tg.field, &tg.ty, value);
-                    params.push(Box::new(text_value(value)));
+                    count_offset(&mut saved, tg.field, &tg.ty, value.view());
+                    params.push(Box::new(text_value(value.view())));
                     names.push(ident(&tg.name));
                     values.push(format!("CAST(${}::text AS {})", params.len(), tg.ty));
                 }
@@ -3363,7 +3367,7 @@ mod tests {
             ("date", Value::parse("2026-03-05", FieldType::Date)),
             ("timestamp with time zone", Value::parse("2026-03-05", FieldType::Date)),
         ] {
-            count_offset(&mut saved, 1, column, &v);
+            count_offset(&mut saved, 1, column, v.view());
         }
         assert_eq!(
             (saved.utc_dates.as_slice(), saved.zoneless_dates.as_slice(), saved.assumed_utc.as_slice()),

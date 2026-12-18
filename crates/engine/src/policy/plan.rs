@@ -1155,6 +1155,13 @@ impl<'a> Builder<'a> {
             n.display.places.push(path.clone());
             n.places.push(json!({"locator":path}));
         }
+        if n.id() == "pg.exportLayer" {
+            if let Some(dsn) = &self.s.postgis {
+                self.charge(dsn)?;
+                n.display.places.push(dsn.clone());
+            }
+            n.places.push(json!({"postgis": self.s.postgis}));
+        }
         if crate::cmd::time::follows_sources(n.id()) {
             n.targets.push(Target::TimeSources(
                 crate::cmd::time::following_sources(self.s).into_iter().map(|(m, l, s)| (m, l, s.into())).collect(),
@@ -1651,7 +1658,6 @@ impl Session {
                 .iter()
                 .map(|c| json!({"definition":c,"password":self.database_logins.known_password(&c.id).map(|p|p.expose())}))
                 .collect::<Vec<_>>(),
-            "postgis": self.postgis,
             "web":{"selected":self.database_logins.web_selections(),"active":self.web_logins.active_ids()}
         })
     }
