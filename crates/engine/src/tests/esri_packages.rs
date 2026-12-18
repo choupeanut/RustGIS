@@ -957,14 +957,32 @@ fn layers_that_are_not_a_list_of_names_are_refused() {
     // Null is left out.
     s.run("layer.addData", &json!({"path": path, "layers": null, "layer": "p30/c.geojson"})).unwrap();
     assert_eq!(names(&s), ["c"]);
-    // A hundred thousand names that aren't there, and one that is: that one added, the rest said once.
-    let mut many: Vec<String> = (0..100_000).map(|i| format!("p30/n{i}.geojson")).collect();
-    many.push("p30/a.geojson".into());
-    let mark = s.notice_mark();
-    s.run("layer.addData", &json!({"path": path, "layers": many})).unwrap();
-    assert_eq!(names(&s), ["a", "c"]);
+}
+
+/// A hundred thousand layers of one dataset that can't be listed: it is listed (and fails) once,
+/// not for each name, so the request ends in moments; the one dataset that is fine is added and
+/// the rest are said in one notice. (Listed for each name it takes over twenty seconds.)
+#[test]
+fn a_hundred_thousand_layers_of_an_unlistable_dataset_are_said_once_and_quickly() {
+    let dir = dir("package-layers-many");
+    let path = dir.0.join("Many.mpkx");
+    std::fs::write(
+        &path,
+        package(&[("esriinfo/item.pkinfo", PKINFO), ("p30/a.geojson", &point("A", 1.0, 2.0)), ("p30/bad.gpkg", "not a GeoPackage")]),
+    )
+    .unwrap();
+    let mut s = session(&dir);
+    let mut layers: Vec<String> = (0..100_000).map(|i| format!("p30/bad.gpkg/n{i}")).collect();
+    layers.push("p30/a.geojson".into());
+    let (mark, started) = (s.notice_mark(), std::time::Instant::now());
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "layers": layers})).unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
+    assert_eq!(names(&s), ["a"]);
     let notices = s.notices_since(mark);
-    assert_eq!(notices.iter().filter(|n| n.text.contains("100000 of its datasets weren't added")).count(), 1, "{notices:?}");
+    let said: Vec<_> =
+        notices.iter().filter(|n| n.text.contains("100000 of its datasets weren't added; the first, p30/bad.gpkg/n0: ")).collect();
+    assert_eq!(said.len(), 1, "{notices:?}");
+    assert_eq!(said[0].loss(), Some(LossCode::DroppedFeature));
 }
 
 /// A package of its own named in a list is said, with where it is, and the others are added.

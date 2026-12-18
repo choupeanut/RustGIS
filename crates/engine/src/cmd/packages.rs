@@ -913,9 +913,11 @@ mod tests {
         assert_eq!(LISTINGS.with(std::cell::Cell::get), 1, "the model listed once for its layers");
         assert_eq!(result["added"].as_array().map(Vec::len), Some(2), "{result}");
         // The model whole, and a layer of it, in either order: its layers once.
-        let whole = add(&mut Session::new(crate::Project::default()), &json!({"path": path.display().to_string()}));
-        let whole = whole.map(|w| w["layers"].as_array().map(Vec::len)).unwrap_or_default();
-        assert!(whole.is_some_and(|n| n >= 2));
+        let mut alone = Session::new(crate::Project::default());
+        alone.set_packages_folder(Some(dir.join("Packages")));
+        let whole = add(&mut alone, &json!({"path": path.display().to_string()})).unwrap();
+        let whole = whole["layers"].as_array().map(Vec::len);
+        assert!(whole.is_some_and(|n| n >= 2), "{whole:?}");
         for layers in [json!(["p30/m.city.json", "p30/m.city.json/m Road"]), json!(["p30/m.city.json/m Road", "p30/m.city.json"])] {
             let mut s = Session::new(crate::Project::default());
             s.set_packages_folder(Some(dir.join("Packages")));
