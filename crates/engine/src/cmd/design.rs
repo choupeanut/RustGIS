@@ -2936,8 +2936,9 @@ fn snap(s: &mut Session, p: &Json) -> CmdResult {
 ///
 /// Point features and MultiPoint members are vertex targets only, never edges or line ends.
 /// The nearest of the points (every kind but an edge) wins, whatever its kind, and any of them beats
-/// an edge. Equal distances keep the original layer, row and member order, and the kinds in the order
-/// end, vertex, midpoint, circle center, quadrant, centroid, intersection.
+/// an edge. Equal distances go to the first found: within one feature the kinds come in the order
+/// end, vertex, midpoint, circle center, quadrant, centroid; between features the original layer, row
+/// and member order decides; and crossings, found once every feature has been looked at, come last.
 pub fn snap_at(s: &mut Session, c: Coord) -> Option<(Coord, &'static str)> {
     snap_except(s, c, None)
 }
@@ -3050,7 +3051,7 @@ fn snap_excluding(
                         }
                         if sn.midpoint {
                             let q = snap_derived::middle(*a, *b2);
-                            consider((q.x - m.x).powi(2) + (q.y - m.y).powi(2), q, "midpoint");
+                            consider(snap_derived::d2(q, m), q, "midpoint");
                         }
                         if sn.intersection {
                             reach.add(*a, *b2);
@@ -3065,11 +3066,11 @@ fn snap_excluding(
                     if sn.center || sn.quadrant {
                         for (center, radius) in rings.iter().filter_map(|ring| snap_derived::circle(ring)) {
                             if sn.center {
-                                consider((center.x - m.x).powi(2) + (center.y - m.y).powi(2), center, "center");
+                                consider(snap_derived::d2(center, m), center, "center");
                             }
                             if sn.quadrant {
                                 for q in snap_derived::quadrants(center, radius) {
-                                    consider((q.x - m.x).powi(2) + (q.y - m.y).powi(2), q, "quadrant");
+                                    consider(snap_derived::d2(q, m), q, "quadrant");
                                 }
                             }
                         }
@@ -3077,14 +3078,14 @@ fn snap_excluding(
                     if sn.geometric_center
                         && let Some(q) = snap_derived::centroid(rings)
                     {
-                        consider((q.x - m.x).powi(2) + (q.y - m.y).powi(2), q, "geometricCenter");
+                        consider(snap_derived::d2(q, m), q, "geometricCenter");
                     }
                 }
             }
         }
     }
     // Where two edges of the layers looked at cross; the vertex and end of a shared point come first.
-    reach.crossings(|at| consider((at.x - m.x).powi(2) + (at.y - m.y).powi(2), at, "intersection"));
+    reach.crossings(|at| consider(snap_derived::d2(at, m), at, "intersection"));
     // A vertex or a line end is the feature's own place, exactly as it reads in longitude/latitude,
     // not the map's place for it brought back (a hair off it): an edit snapped to it lands on it,
     // and is written as it is stored. The places worked out from shapes are not stored anywhere.

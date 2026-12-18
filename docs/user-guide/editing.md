@@ -216,21 +216,24 @@ you edit the value or choose units; click **Apply elevation** to apply the new i
   the Create tool uses the chosen template.
 - **Snapping** (**Edit › Snapping**): new and dragged vertices snap to nearby vertices, edges, line
   ends, edge midpoints, places where two edges cross (**Intersection**, found among up to 256 edges
-  within reach), circle centers and quadrant points (**Circle Center**, **Quadrant**: the points east,
-  north, west and south of the center in the map's projection; a circle is a polygon ring of 16 to
-  4,096 points that is round on the map, as Edit › Features › Circle makes) and polygon centroids
-  (**Centroid**, a target in the middle of every polygon) of visible feature layers at the current
-  scale (magenta marker; graphics and rasters are not targets). The nearest of these points within the
-  tolerance wins, whatever its kind, and any of them takes priority over an edge. Snapping starts
-  off; all its options start on except Centroid. Both Point features and individual MultiPoint
-  members use the vertex option; they supply neither edges nor line ends. Dragging a Point or
-  MultiPoint member excludes its entire source feature. A dragged vertex doesn't snap to the center,
-  quadrant points or centroid of its own feature, which would move with it. A project saves the
-  options other than vertex, edge and end only when they differ from these. The tolerance is how near, in screen pixels,
-  a vertex must come to snap (10 by default, 1 to 100): `edit.snapping={"on": true, "tolerancePx":
-  12, "edge": false}` (without `"on"` it toggles snapping, even when other options are supplied; the
-  other options are `midpoint`, `intersection`, `center`, `quadrant` and `geometricCenter`).
-  `edit.snap={"lon":12.5,"lat":41.9}` queries the current snap target without editing a feature.
+  within reach), circle centers and quadrant points (**Circle Center**, **Quadrant**: the points
+  east, north, west and south of the center in the map's projection; a circle is a polygon ring of
+  16 to 4,096 points that is round on the map, such as a circle drawn on a Web Mercator map) and
+  polygon centroids (**Centroid**, a target in the middle of every polygon) of visible feature
+  layers at the current scale (magenta marker; graphics and rasters are not targets). The nearest of
+  these points within the tolerance wins, whatever its kind, and any of them takes priority over an
+  edge. Snapping starts off; all its options start on except Centroid. Both Point features and
+  individual MultiPoint members use the vertex option; they supply neither edges nor line ends.
+  Dragging a Point or MultiPoint member excludes its entire source feature, as does inserting a
+  vertex on an edge. A vertex being moved still snaps to the midpoints and crossings of its own
+  feature's other edges, but not to that feature's circle center, quadrant points or centroid, which
+  would move with it. A project saves the options other than vertex, edge and end only when they
+  differ from these, and then an older release refuses it (`snapping-modes`) rather than save them
+  away. The tolerance is how near, in screen pixels, a vertex must come to snap (10 by default, 1 to
+  100): `edit.snapping={"on": true, "tolerancePx": 12, "edge": false}` (without `"on"` it toggles
+  snapping, even when other options are supplied; the other options are `midpoint`, `intersection`,
+  `center`, `quadrant` and `geometricCenter`). `edit.snap={"lon":12.5,"lat":41.9}` queries the
+  current snap target without editing a feature.
 - **Settings**: **Show Vertices** marks the vertices of the selected features even when Edit
   Vertices isn't on (`edit.settings={"showVertices": true}`).
 - **Elevation**: new features get a `z` attribute, constant or sampled from a raster surface at

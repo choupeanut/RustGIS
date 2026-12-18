@@ -108,7 +108,7 @@ fn consider_edge(a: Coord, b: Coord, view: SnapView<'_>, reach: &mut Reach, visi
         }
         if snapping.midpoint {
             let at = snap_derived::middle(a, b);
-            visit((at.x - pointer.x).powi(2) + (at.y - pointer.y).powi(2), at, "midpoint");
+            visit(snap_derived::d2(at, pointer), at, "midpoint");
         }
         if snapping.intersection {
             reach.add(a, b);

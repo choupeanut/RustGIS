@@ -223,6 +223,14 @@ impl Default for Snapping {
 }
 
 impl Snapping {
+    /// Whether any target beyond vertex, edge and end is set other than as it starts: what a project
+    /// then saves, and an older release would drop.
+    pub fn modes_changed(&self) -> bool {
+        let d = Snapping::default();
+        (self.midpoint, self.intersection, self.center, self.quadrant, self.geometric_center)
+            != (d.midpoint, d.intersection, d.center, d.quadrant, d.geometric_center)
+    }
+
     /// These settings with every target beyond vertex, edge and end off.
     pub fn without_derived(self) -> Snapping {
         Snapping { midpoint: false, intersection: false, center: false, quadrant: false, geometric_center: false, ..self }

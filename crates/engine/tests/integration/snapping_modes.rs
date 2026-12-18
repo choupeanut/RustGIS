@@ -224,6 +224,7 @@ fn a_project_keeps_the_modes_it_changed() {
     assert!(sn.enabled && sn.vertex && !sn.edge && sn.end, "{sn:?}");
     assert!(!sn.midpoint && sn.intersection && sn.center && sn.quadrant && sn.geometric_center, "{sn:?}");
     let saved = serde_json::to_value(&s.project).unwrap();
+    assert_eq!(saved["requires"], json!(["snapping-modes"]), "an older release must refuse what it would save away");
     let kept = &saved["maps"][0]["editing"]["snapping"];
     assert_eq!((kept["midpoint"].as_bool(), kept["geometric_center"].as_bool()), (Some(false), Some(true)), "{kept}");
     assert!(kept.get("quadrant").is_none(), "{kept}");
@@ -232,4 +233,16 @@ fn a_project_keeps_the_modes_it_changed() {
     assert_eq!(t.map().editing.snapping, sn);
     let plain = serde_json::to_value(Session::new(Project::default()).project).unwrap();
     assert_eq!(plain["maps"][0]["editing"]["snapping"].as_object().map(|o| o.len()), Some(5), "{plain}");
+    assert!(plain.get("requires").is_none(), "{plain}");
+}
+
+/// Long edges whose boxes hold the pointer but that pass far from it don't use up the room for
+/// crossings: the two lines crossing under the pointer are still found among three hundred.
+#[test]
+fn long_diagonals_far_from_the_pointer_do_not_hide_a_crossing() {
+    let far = Geometry::Line((0..300).map(|i| vec![c(-1000., -1000. + 20. + i as f64), c(1000., 1000. + 20. + i as f64)]).collect());
+    let down = Geometry::Line(vec![vec![c(-10., 10.), c(10., -10.)], vec![c(-10., -10.), c(10., 10.)]]);
+    let mut s = session(vec![far, down]);
+    only(&mut s, &["intersection"]);
+    hit(snap_at(&mut s, c(0.5, 0.5)), c(0., 0.), "intersection");
 }

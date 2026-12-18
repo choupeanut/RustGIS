@@ -10,8 +10,7 @@ use rustgis_geom::Coord;
 /// (at most 32,640 pairs). With more, that query finds no crossing; the other targets still work.
 pub(super) const MAX_EDGES_IN_REACH: usize = 256;
 
-/// A ring with a count of points outside this is never taken for a circle. Edit › Features ›
-/// Circle makes 32 to 2,048.
+/// A ring with a count of points outside this is never taken for a circle.
 pub(super) const CIRCLE_POINTS: std::ops::RangeInclusive<usize> = 16..=4096;
 
 /// How far a ring's points may lie from their mean distance to its center, as a fraction of it.
@@ -31,11 +30,11 @@ impl Reach {
         Reach { pointer, tolerance, edges: Vec::new(), over: false }
     }
 
-    /// Keeps the edge `a`-`b` when it passes within the tolerance of the pointer's box.
+    /// Keeps the edge `a`-`b` when it passes within the tolerance of the pointer.
     pub(super) fn add(&mut self, a: Coord, b: Coord) {
-        let (p, t) = (self.pointer, self.tolerance);
-        let near = |lo: f64, hi: f64, at: f64| lo.min(hi) - t <= at && at <= lo.max(hi) + t;
-        if self.over || !near(a.x, b.x, p.x) || !near(a.y, b.y, p.y) {
+        // Not the edge's box: a long diagonal's box holds the pointer from far away.
+        let apart = nearest_on(a, b, self.pointer);
+        if self.over || apart.is_nan() || apart > self.tolerance * self.tolerance {
             return;
         }
         if self.edges.len() >= MAX_EDGES_IN_REACH {
@@ -79,6 +78,19 @@ fn cross(a: Coord, b: Coord, c: Coord, d: Coord) -> Option<Coord> {
     (at.x.is_finite() && at.y.is_finite()).then_some(at)
 }
 
+/// The squared distance between two places.
+pub(super) fn d2(a: Coord, b: Coord) -> f64 {
+    (a.x - b.x).powi(2) + (a.y - b.y).powi(2)
+}
+
+/// The squared distance from `p` to the segment `a`-`b`.
+fn nearest_on(a: Coord, b: Coord, p: Coord) -> f64 {
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 > 0.0 { (((p.x - a.x) * dx + (p.y - a.y) * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
+    d2(Coord::new(a.x + t * dx, a.y + t * dy), p)
+}
+
 /// The middle of the segment `a`-`b`.
 pub(super) fn middle(a: Coord, b: Coord) -> Coord {
     Coord::new(a.x / 2.0 + b.x / 2.0, a.y / 2.0 + b.y / 2.0)
@@ -119,28 +131,51 @@ pub(super) fn centroid(rings: &[Vec<Coord>]) -> Option<Coord> {
 }
 
 /// The center and radius of a ring that is a circle on the map: [`CIRCLE_POINTS`] points, each
-/// within a thousandth of the mean distance from the ring's centroid, and none far round the
-/// center from the next (a square, a triangle or a sliver is not a circle).
+/// within a thousandth of the mean distance from the ring's centroid, none far round the center
+/// from the next, and going once round it (a square, a triangle, a sliver, or a ring that winds
+/// twice is not a circle). A few points spread round the ring turn most rings down before it is
+/// walked.
 pub(super) fn circle(ring: &[Coord]) -> Option<(Coord, f64)> {
     let ring = match (ring.first(), ring.last()) {
         (Some(f), Some(l)) if ring.len() > 1 && f == l => ring.get(..ring.len() - 1)?,
         _ => ring,
     };
-    if !CIRCLE_POINTS.contains(&ring.len()) || ring.iter().any(|p| !(p.x.is_finite() && p.y.is_finite())) {
+    let n = ring.len();
+    if !CIRCLE_POINTS.contains(&n) || ring.iter().any(|p| !(p.x.is_finite() && p.y.is_finite())) {
+        return None;
+    }
+    // The circle through three points a third of the way round, which the ring's points near.
+    let at = |k: usize| ring.get(k * n / 24).copied();
+    let (c0, r0) = through(at(0)?, at(8)?, at(16)?)?;
+    if (0..24).any(|k| at(k).is_none_or(|p| (d2(p, c0).sqrt() - r0).abs() > 10.0 * ROUND * r0)) {
         return None;
     }
     let (_, center) = ring_area(ring)?;
-    let radii: Vec<f64> = ring.iter().map(|p| (p.x - center.x).hypot(p.y - center.y)).collect();
-    let mean = radii.iter().sum::<f64>() / radii.len() as f64;
-    if !(mean.is_finite() && mean > 0.0) || radii.iter().any(|r| (r - mean).abs() > ROUND * mean) {
+    let mean = ring.iter().map(|p| d2(*p, center).sqrt()).sum::<f64>() / n as f64;
+    if !(mean.is_finite() && mean > 0.0) {
         return None;
     }
-    let steady = ring.iter().zip(ring.iter().cycle().skip(1)).all(|(p, q)| {
+    let mut turned = 0.0;
+    for (p, q) in ring.iter().zip(ring.iter().cycle().skip(1)) {
         let (u, v) = ((p.x - center.x, p.y - center.y), (q.x - center.x, q.y - center.y));
         let (dot, turn) = (u.0 * v.0 + u.1 * v.1, u.0 * v.1 - u.1 * v.0);
-        dot > 0.0 && turn.abs() <= dot
-    });
-    steady.then_some((center, mean))
+        if (d2(*p, center).sqrt() - mean).abs() > ROUND * mean || dot <= 0.0 || turn.abs() > dot {
+            return None;
+        }
+        turned += turn.atan2(dot);
+    }
+    ((turned.abs() - std::f64::consts::TAU).abs() < 1e-2).then_some((center, mean))
+}
+
+/// The center and radius of the circle through three places, if they are not in a line.
+fn through(a: Coord, b: Coord, c: Coord) -> Option<(Coord, f64)> {
+    // From `a`, so that places far from the origin lose nothing to the squares.
+    let ((bx, by), (cx, cy)) = ((b.x - a.x, b.y - a.y), (c.x - a.x, c.y - a.y));
+    let (sb, sc) = (bx * bx + by * by, cx * cx + cy * cy);
+    let den = 2.0 * (bx * cy - by * cx);
+    let (ux, uy) = ((cy * sb - by * sc) / den, (bx * sc - cx * sb) / den);
+    let r = ux.hypot(uy);
+    (den != 0.0 && r.is_finite() && r > 0.0).then_some((Coord::new(a.x + ux, a.y + uy), r))
 }
 
 /// The points east, north, west and south of `center` on a circle of `radius`.
@@ -182,6 +217,17 @@ mod tests {
         bad[3] = Coord::new(f64::NAN, 0.);
         assert!(circle(&bad).is_none());
         assert!(circle(&[]).is_none() && circle(&[Coord::new(0., 0.)]).is_none());
+    }
+
+    #[test]
+    fn a_ring_that_winds_twice_is_no_circle() {
+        let mut twice = ring(64, 10., (0., 0.));
+        twice.pop();
+        twice.extend(twice.clone());
+        twice.push(twice[0]);
+        assert_eq!(twice.len(), 129);
+        assert!(circle(&twice).is_none());
+        assert!(circle(&ring(128, 10., (0., 0.))).is_some());
     }
 
     #[test]
