@@ -115,7 +115,9 @@ mod desktop {
                 name => Some(list_name(name.unwrap_or_default())?),
             },
         };
-        let anonymous = s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true);
+        // As `open_login` reads it ("true" as text counts); `b` also says a value it can't read.
+        let _ = b(p, "anonymous");
+        let anonymous = s.web_logins.is_anonymous() || crate::cmd::asks_anonymous(p);
         let login = match connection_key(p)? {
             None => None,
             Some(_) if anonymous => return Err(NOT_BOTH.into()),
@@ -706,6 +708,18 @@ mod desktop {
             assert!(cut && wide.len() <= MAX_NAME + 21, "{wide}");
             for (name, _) in [file_name("a\\b:c", "https://x.org/%2e%2e%5cq.tif", ""), file_name("", "", "")] {
                 assert!(!name.contains(['/', '\\', ':']), "{name}");
+            }
+        }
+
+        /// An anonymous read, however it is written, can't be given a connection: the work refuses it as
+        /// `open_login` does, before it looks for the connection.
+        #[test]
+        fn a_connection_with_an_anonymous_read_is_refused_by_the_work_too() {
+            let s = Session::new(crate::Project::default());
+            for anonymous in [json!(true), json!("true"), json!("yes"), json!(1)] {
+                let p = json!({"items": [{"url": "http://127.0.0.1:9/a.json"}], "folder": "unused", "connection": "c1", "anonymous": anonymous});
+                let why = download_work(&s, &p).err().expect("an anonymous read took a connection");
+                assert!(why.contains("can't both be given"), "{anonymous}: {why}");
             }
         }
 

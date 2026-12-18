@@ -18310,6 +18310,7 @@ fn stac_download_sends_the_connections_login_to_its_own_address() {
         (json!({"connection": 5}), "connection must be a saved web-service connection id"),
         (json!({"connection": "nope"}), "No saved web-service connection"),
         (json!({"connection": connection, "anonymous": true}), "can't both be given"),
+        (json!({"connection": connection, "anonymous": "true"}), "can't both be given"),
     ] {
         let mut p = json!({"items": [url("a")], "folder": fresh});
         p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
