@@ -18506,6 +18506,32 @@ fn stac_download_opens_a_remembered_login_and_keeps_its_continuation_valid() {
     assert!(why.contains("account changed") && !why.contains(KEY) && !why.contains(rustgis_data::login_address::PREFIX), "{why}");
     assert!(asked.lock().unwrap().is_empty(), "{asked:?}");
 
+    // An approved non-User scope (Assistant/MCP) opening a remembered login also succeeds: the
+    // enclosing request predicate installed by `with_node` sees the opened web login.
+    struct AlwaysLive;
+    impl crate::policy::Revocation for AlwaysLive {
+        fn allows(&self, _: crate::policy::Effects) -> bool {
+            true
+        }
+    }
+    asked.lock().unwrap().clear();
+    let mut s4 = fresh_session();
+    assert!(!crate::service_logins::logged_in(&s4, &c));
+    let scope = crate::policy::Scope::assistant(4662, std::sync::Arc::new(AlwaysLive));
+    let call = crate::policy::Call::command(
+        "stac.download",
+        json!({"items": [url("a")], "folder": dir.join("assistant"), "connection": connection}),
+    );
+    let permit = match s4.review(&scope, &call) {
+        crate::policy::Outcome::NeedsApproval(p) => p.allow(),
+        crate::policy::Outcome::Allowed => panic!("stac.download should require approval under Ask"),
+        crate::policy::Outcome::Refused(e) => panic!("refused instead of a review: {e}"),
+    };
+    let r = s4.run_permitted(scope, permit, &call).unwrap();
+    assert_eq!((r["downloaded"].as_u64(), r["failed"].as_u64()), (Some(1), Some(0)), "{r}");
+    assert!(crate::service_logins::logged_in(&s4, &c));
+    assert!(asked.lock().unwrap().iter().all(|(_, sent)| *sent), "{asked:?}");
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

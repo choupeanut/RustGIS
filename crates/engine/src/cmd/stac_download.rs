@@ -111,6 +111,9 @@ mod desktop {
         };
         let anonymous = s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true);
         let connection = connection_key(p)?;
+        if connection.is_some() && p.get("anonymous").is_some_and(|v| !v.is_null() && crate::cmd::bool_value(v).is_none()) {
+            return Err("anonymous must be true or false when a connection's login is to be sent".into());
+        }
         if connection.is_some() && anonymous {
             return Err(NOT_BOTH.into());
         }
@@ -734,6 +737,11 @@ mod desktop {
                 let p = json!({"items": [{"url": "http://127.0.0.1:9/a.json"}], "folder": "unused", "connection": "c1", "anonymous": anonymous});
                 let why = download_work(&s, &p).err().expect("an anonymous read took a connection");
                 assert!(why.contains("can't both be given"), "{anonymous}: {why}");
+            }
+            for unreadable in [json!(2), json!("maybe")] {
+                let p = json!({"items": [{"url": "http://127.0.0.1:9/a.json"}], "folder": "unused", "connection": "c1", "anonymous": unreadable});
+                let why = download_work(&s, &p).err().expect("an unreadable anonymous flag took a connection");
+                assert!(why.contains("anonymous must be true or false"), "{unreadable}: {why}");
             }
         }
 
