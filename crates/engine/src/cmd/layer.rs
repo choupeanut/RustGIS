@@ -4992,7 +4992,39 @@ pub(crate) enum Origin<'a> {
 }
 
 /// Most GeoPackage tables added at once.
-pub(super) const MAX_TABLES: usize = 32;
+const MAX_TABLES: usize = 32;
+
+/// The tables Add Data brings from a GeoPackage on disk when no `"layer"` names one.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct WholeGpkg {
+    /// Its feature tables, the first [`MAX_TABLES`].
+    pub(super) features: Vec<String>,
+    /// Its raster tables, in the order its catalog lists them, as far as the room those leave.
+    pub(super) rasters: Vec<(String, rustgis_data::raster::gpkg::RasterDataType)>,
+    /// The tables it leaves out, with the number of all the tables when that is over the most.
+    pub(super) skipped: Vec<String>,
+    pub(super) total: Option<usize>,
+}
+
+/// What adding the GeoPackage at `path` whole brings: feature tables to [`MAX_TABLES`], then raster
+/// tables while there is room. The add and what finds a layer brought by it (a package's selection)
+/// share this, so they can't differ.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn gpkg_whole_tables(path: &Path) -> rustgis_data::Result<WholeGpkg> {
+    let mut features = rustgis_data::source::layers(path)?;
+    let rasters = rustgis_data::raster::gpkg::list_tables(path)?;
+    let all_count = features.len() + rasters.len();
+    let total = (all_count > MAX_TABLES).then_some(all_count);
+    if features.len() > MAX_TABLES {
+        let mut skipped = features.split_off(MAX_TABLES);
+        skipped.extend(rasters.into_iter().map(|r| r.table_name));
+        return Ok(WholeGpkg { features, rasters: Vec::new(), skipped, total });
+    }
+    let room = MAX_TABLES - features.len();
+    let mut left = rasters.into_iter();
+    let brought = left.by_ref().take(room).map(|rt| (rt.table_name, rt.data_type)).collect();
+    Ok(WholeGpkg { features, rasters: brought, skipped: left.map(|r| r.table_name).collect(), total })
+}
 
 /// The raster tables of a GeoPackage on disk read ahead of Add Data on the read thread
 /// ([`gpkg_rasters_ahead`]), each with its read, by table name.
@@ -5274,22 +5306,11 @@ pub(crate) fn add_source_read(
         (Some(t), _) => vec![Some(t.to_string())],
         #[cfg(not(target_arch = "wasm32"))]
         (None, Origin::Path(path)) if rustgis_data::raster::is_gpkg_name(path) => {
-            let mut feat = source::layers(Path::new(path)).map_err(err)?;
-            let rasters = rustgis_data::raster::gpkg::list_tables(Path::new(path)).map_err(err)?;
-            let all_count = feat.len() + rasters.len();
-            if all_count > MAX_TABLES {
-                total = Some(all_count);
-            }
-            if feat.len() > MAX_TABLES {
-                skipped = feat.split_off(MAX_TABLES);
-                skipped.extend(rasters.into_iter().map(|r| r.table_name));
-            } else {
-                let room = MAX_TABLES - feat.len();
-                let mut r_iter = rasters.into_iter();
-                gpkg_raster_paths.extend(r_iter.by_ref().take(room).map(|rt| (rt.table_name, rt.data_type)));
-                skipped.extend(r_iter.map(|r| r.table_name));
-            }
-            feat.into_iter().map(Some).collect()
+            let whole = gpkg_whole_tables(Path::new(path)).map_err(err)?;
+            total = whole.total;
+            skipped = whole.skipped;
+            gpkg_raster_paths.extend(whole.rasters);
+            whole.features.into_iter().map(Some).collect()
         }
         #[cfg(not(target_arch = "wasm32"))]
         (None, Origin::Bytes(name, _)) if rustgis_data::raster::is_gpkg_name(name) && !gpkg_bytes_has_features => Vec::new(),

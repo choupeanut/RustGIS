@@ -281,6 +281,21 @@ impl Index {
     }
 }
 
+/// The tables (lowercase) adding the dataset at `dataset` whole is known to bring: of a GeoPackage
+/// on disk, those its add takes. None for any other dataset, or one that can't be read, whose
+/// layers are then added as named.
+fn whole_tables(dataset: &Path) -> std::collections::HashSet<String> {
+    if !rustgis_data::raster::is_gpkg_name(&dataset.to_string_lossy()) {
+        return std::collections::HashSet::new();
+    }
+    match super::layer::gpkg_whole_tables(dataset) {
+        Ok(whole) => {
+            whole.features.into_iter().chain(whole.rasters.into_iter().map(|(name, _)| name)).map(|n| n.to_ascii_lowercase()).collect()
+        }
+        Err(_) => std::collections::HashSet::new(),
+    }
+}
+
 /// Unpacks the package at `path` into `packages` and picks what `p` asks for: the dataset or layer
 /// `"layer"` names, those `"layers"` names, or every dataset. The package is looked through once,
 /// whatever the number of names.
@@ -357,23 +372,30 @@ fn open(path: &str, packages: &Path, p: &Value) -> Result<Opened, String> {
                 }
             }
         }
-        // A dataset named whole holds the layers of it named too, those its whole add brings: the
-        // first `MAX_TABLES` of its listing, which every reader brings at least (a GeoPackage
-        // adds no more at once). A layer past them, or of a dataset that doesn't list its layers
-        // (a PDF's page), is added as named. One named twice is added once.
-        let whole: std::collections::HashSet<PathBuf> =
-            picks.iter().filter(|(_, _, layer)| layer.is_none()).map(|(item, ..)| item.clone()).collect();
-        let brought = |item: &Path, layer: &str| {
-            matches!(
-                listed.get(&unpacked.folder.join(item)),
-                Some(Ok(Some(own))) if own.iter().take(super::layer::MAX_TABLES).any(|n| n.eq_ignore_ascii_case(layer))
-            )
-        };
+        // A dataset named whole holds the layers of it named too, when its whole add is known to
+        // bring them: a GeoPackage's, by the tables that add takes ([`layer::gpkg_whole_tables`]).
+        // Any other, whose whole add may bring fewer layers than it lists (a spreadsheet's first
+        // sheet, a GDAL file's layers with features) or more than it can (a cap), has its layer
+        // added as named: a layer named twice is added twice, never left out. One named twice is
+        // added once.
+        let whole: std::collections::HashSet<&PathBuf> =
+            picks.iter().filter(|(_, _, layer)| layer.is_none()).map(|(item, ..)| item).collect();
+        let mut brought: std::collections::HashMap<&PathBuf, std::collections::HashSet<String>> = std::collections::HashMap::new();
+        for (item, _, layer) in &picks {
+            if layer.is_some() && whole.contains(item) && !brought.contains_key(item) {
+                brought.insert(item, whole_tables(&unpacked.folder.join(item)));
+            }
+        }
         let mut seen = std::collections::HashSet::new();
-        picks.retain(|(item, _, layer)| {
-            let covered = layer.as_deref().is_some_and(|layer| whole.contains(item) && brought(item, layer));
-            !covered && seen.insert((item.clone(), layer.as_ref().map(|l| l.to_lowercase())))
-        });
+        let kept: Vec<bool> = picks
+            .iter()
+            .map(|(item, _, layer)| {
+                let covered = layer.as_deref().is_some_and(|l| brought.get(item).is_some_and(|b| b.contains(&l.to_ascii_lowercase())));
+                !covered && seen.insert((item.clone(), layer.as_ref().map(|l| l.to_lowercase())))
+            })
+            .collect();
+        let mut kept = kept.into_iter();
+        picks.retain(|_| kept.next().unwrap_or(true));
     }
     // What each dataset is given: Add Data's own parameters but for the package's path and pick,
     // and for the name when it adds several ([`add`] says it isn't used). The keys that pick are
@@ -911,10 +933,11 @@ mod tests {
         dir
     }
 
-    /// A dataset holding several layers is listed once for all the layers of it named, and a
-    /// dataset named whole holds the layers of it named too: it is added once (#4652).
+    /// A dataset holding several layers is listed once for all the layers of it named; one named
+    /// whole with a layer of it, whose whole add isn't known to bring that layer (a model), adds
+    /// the layer as named too, rather than risk leaving it out (#4652).
     #[test]
-    fn a_selection_lists_each_dataset_once_and_adds_it_once() {
+    fn a_selection_lists_each_dataset_once() {
         let dir = scratch("package-layers-listed");
         let path = package_of(&dir, &[("esriinfo/item.pkinfo", INFO), ("p30/m.city.json", MODEL)]);
         let mut s = Session::new(crate::Project::default());
@@ -925,24 +948,17 @@ mod tests {
             add(&mut s, &named(json!(["p30/m.city.json/m Road", "p30/m.city.json/m Building", "p30/m.city.json/M ROAD"]))).unwrap();
         assert_eq!(LISTINGS.with(std::cell::Cell::get), 1, "the model listed once for its layers");
         assert_eq!(result["added"].as_array().map(Vec::len), Some(2), "{result}");
-        // The model whole, and a layer of it, in either order: its layers once.
-        let mut alone = Session::new(crate::Project::default());
-        alone.set_packages_folder(Some(dir.join("Packages")));
-        let whole = add(&mut alone, &json!({"path": path.display().to_string()})).unwrap();
-        let whole = whole["layers"].as_array().map(Vec::len);
-        assert!(whole.is_some_and(|n| n >= 2), "{whole:?}");
-        for layers in [json!(["p30/m.city.json", "p30/m.city.json/m Road"]), json!(["p30/m.city.json/m Road", "p30/m.city.json"])] {
-            let mut s = Session::new(crate::Project::default());
-            s.set_packages_folder(Some(dir.join("Packages")));
-            let result = add(&mut s, &named(layers.clone())).unwrap();
-            assert_eq!(result["added"].as_array().map(Vec::len), Some(1), "{layers}");
-            assert_eq!(result["layers"].as_array().map(Vec::len), whole, "{layers}");
-        }
+        // The model whole and a layer of it: not known to bring it, so the layer is added as named.
+        let mut again = Session::new(crate::Project::default());
+        again.set_packages_folder(Some(dir.join("Packages")));
+        let result = add(&mut again, &named(json!(["p30/m.city.json", "p30/m.city.json/m Road"]))).unwrap();
+        assert_eq!(result["added"].as_array().map(Vec::len), Some(2), "{result}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A GeoPackage of `tables` feature tables, `t_01`, `t_02`, …, as bytes.
-    fn many_tables(dir: &Path, tables: usize) -> Vec<u8> {
+    /// A GeoPackage of `features` feature tables, `f_01`, `f_02`, …, and `rasters` raster tables
+    /// (tile sets with no tiles), `a_01`, `a_02`, …, as bytes.
+    fn many_tables(dir: &Path, features: usize, rasters: usize) -> Vec<u8> {
         let path = dir.join("many.gpkg");
         let c = rusqlite::Connection::open(&path).unwrap();
         c.execute_batch(
@@ -955,8 +971,12 @@ mod tests {
         let mut blob = b"GP\x00\x01".to_vec();
         blob.extend_from_slice(&4326i32.to_le_bytes());
         blob.extend(rustgis_data::wkb::encode(&rustgis_data::Geometry::Point(rustgis_data::Coord::new(2.35, 48.85))));
-        for i in 1..=tables {
-            let t = format!("t_{i:02}");
+        for i in 1..=rasters {
+            c.execute(&format!("INSERT INTO gpkg_contents (table_name, data_type, srs_id) VALUES ('a_{i:02}', 'tiles', 4326)"), [])
+                .unwrap();
+        }
+        for i in 1..=features {
+            let t = format!("f_{i:02}");
             c.execute_batch(&format!(
                 "INSERT INTO gpkg_contents (table_name, data_type, srs_id) VALUES ('{t}', 'features', 4326);
                  INSERT INTO gpkg_geometry_columns VALUES ('{t}', 'geom', 'POINT', 4326, 0, 0);
@@ -974,16 +994,32 @@ mod tests {
     #[test]
     fn a_layer_the_whole_dataset_leaves_out_is_still_added() {
         let dir = scratch("package-layers-past-the-cap");
-        let gpkg = many_tables(&dir, 34);
+        let gpkg = many_tables(&dir, 34, 0);
         let path = package_of(&dir, &[("esriinfo/item.pkinfo", INFO), ("p30/many.gpkg", &gpkg)]);
         let mut s = Session::new(crate::Project::default());
         s.set_packages_folder(Some(dir.join("Packages")));
-        let p = json!({"path": path.display().to_string(), "layers": ["p30/many.gpkg", "p30/many.gpkg/t_01", "p30/many.gpkg/t_34"]});
+        let p = json!({"path": path.display().to_string(), "layers": ["p30/many.gpkg", "p30/many.gpkg/f_01", "p30/many.gpkg/f_34"]});
         add(&mut s, &p).unwrap();
         let names: Vec<String> = s.map().layers.iter().map(|l| l.name.clone()).collect();
         assert_eq!(names.len(), 33, "the first 32 once, and the 34th: {names:?}");
-        assert_eq!(names.iter().filter(|n| *n == "t_01").count(), 1, "{names:?}");
-        assert!(names.contains(&"t_34".to_string()), "{names:?}");
+        assert_eq!(names.iter().filter(|n| *n == "f_01").count(), 1, "{names:?}");
+        assert!(names.contains(&"f_34".to_string()), "{names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What the whole add of a GeoPackage brings is its feature tables first (to 32), then raster
+    /// tables as far as room is left, in the order the add takes them, not the order a listing
+    /// sorts them in: of 20 feature and 20 raster tables it brings all the features and the first
+    /// 12 rasters. A feature table among them isn't added again; a raster past them is added.
+    #[test]
+    fn a_layer_is_covered_by_the_whole_add_as_that_add_takes_its_tables() {
+        let dir = scratch("package-layers-mixed");
+        let gpkg = many_tables(&dir, 20, 20);
+        let path = package_of(&dir, &[("esriinfo/item.pkinfo", INFO), ("p30/many.gpkg", &gpkg)]);
+        let p = json!({"path": path.display().to_string(), "layers": ["p30/many.gpkg", "p30/many.gpkg/f_20", "p30/many.gpkg/a_15", "p30/many.gpkg/a_01"]});
+        let opened = open(&path.display().to_string(), &dir.join("Packages"), &p).unwrap();
+        let layers: Vec<Option<&str>> = opened.members.iter().map(|m| ps(&m.params, "layer")).collect();
+        assert_eq!(layers, [None, Some("a_15")], "f_20 and a_01 are brought by the whole add; a_15 is not");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
