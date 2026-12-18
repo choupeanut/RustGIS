@@ -38,6 +38,9 @@ struct Opened {
     unpacked: Unpacked,
     contents: Contents,
     members: Vec<Member>,
+    /// What `"layers"` named that isn't there or couldn't be listed, with why (only the first with
+    /// its reason, the rest by name): said by [`add`] with what else fails.
+    unresolved: Vec<(String, String)>,
 }
 
 /// One dataset to add: Add Data's parameters for it, and its read when one was made ahead (and
@@ -76,23 +79,26 @@ fn item_name(item: &Path) -> String {
     item.iter().map(|part| part.to_string_lossy()).collect::<Vec<_>>().join("/")
 }
 
-/// Whether `layer` names a layer of the dataset at `dataset`: one `info.fileLayers` lists for it
-/// (as the layer picker offers them), or a PDF's page or a subdataset of a raster GDAL reads,
-/// which its reader checks itself. Of a dataset of one layer (a GeoJSON), whose reader would pass
-/// the name over, it names nothing. Listed with `p`'s options (its `crs`, which a model file may
-/// need); a listing that fails is the error.
-fn names_a_layer(dataset: &Path, layer: &str, p: &Value) -> Result<bool, String> {
+/// The layers `info.fileLayers` lists for the dataset at `dataset` (as the layer picker offers them),
+/// or `None` for a PDF or a raster GDAL reads, whose page or subdataset its reader checks itself.
+/// Of a dataset of one layer (a GeoJSON), whose reader would pass a name over, the layer names it
+/// lists are its own, so no other name is one of its layers. Listed with `p`'s options (its `crs`,
+/// which a model file may need); a listing that fails is the error.
+fn layers_of(dataset: &Path, p: &Value) -> Result<Option<Vec<String>>, String> {
     if dataset.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) || is_gdal_raster(dataset) {
-        return Ok(true);
+        return Ok(None);
     }
     let mut s = Session::new(crate::Project::default());
     let listed = super::layer::listed_layers(&mut s, &listing_params(dataset, p))?;
-    Ok(["layers", "rasters"]
-        .iter()
-        .filter_map(|key| listed.get(*key).and_then(Value::as_array))
-        .flatten()
-        .filter_map(Value::as_str)
-        .any(|name| name.eq_ignore_ascii_case(layer)))
+    Ok(Some(
+        ["layers", "rasters"]
+            .iter()
+            .filter_map(|key| listed.get(*key).and_then(Value::as_array))
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
+    ))
 }
 
 /// Whether the dataset at `dataset`, added with no `"layer"`, brings several layers read one by
@@ -155,18 +161,129 @@ fn file_inside(unpacked: &Path, want: &str) -> Option<PathBuf> {
     found.then_some(relative)
 }
 
+/// What `p` asks of a package by name: what `"layer"` gives, or what `"layers"` gives (several,
+/// each as `"layer"` takes it, in the order given, each once whatever its case). Empty for every
+/// dataset. The second is whether the names came as a list. `shown` names the package in an error.
+fn wanted(p: &Value, shown: &str) -> Result<(Vec<String>, bool), String> {
+    let normal = |name: &str| name.trim().replace('\\', "/");
+    let one = ps(p, "layer").map(normal).filter(|l| !l.is_empty());
+    let Some(list) = p.get("layers").filter(|l| !l.is_null()) else { return Ok((one.into_iter().collect(), false)) };
+    if one.is_some() {
+        return Err(format!("{shown}: \"layer\" and \"layers\" were both given; give one"));
+    }
+    let given: Option<Vec<&str>> = list.as_array().and_then(|names| names.iter().map(Value::as_str).collect());
+    let Some(given) = given else {
+        return Err(format!("{shown}: \"layers\" is a list of names inside the package, such as [\"p30/a.geojson\", \"p30/b.geojson\"]"));
+    };
+    if given.is_empty() {
+        return Err(format!("{shown}: \"layers\" is empty; name the layers to add, or leave it out to add every dataset"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut names = Vec::new();
+    for name in given {
+        let name = normal(name);
+        if name.is_empty() {
+            return Err(format!("{shown}: \"layers\" holds a blank name; name the layers to add, or leave it out to add every dataset"));
+        }
+        if seen.insert(name.to_lowercase()) {
+            names.push(name);
+        }
+    }
+    Ok((names, true))
+}
+
+/// Why a name asked for isn't added.
+enum Miss {
+    /// The package holds no such dataset or layer.
+    Absent,
+    /// A package of its own, at this path in the unpacked folder.
+    Nested(PathBuf),
+    /// Its listing, or the file's own check, failed.
+    Failed(String),
+}
+
+/// The dataset or layer of the package `want` names (a path inside it, part by part, without
+/// regard to case): the item, its name, and the layer of it that is left (as the dataset lists
+/// it). `index` is the items' lowercase names, found by [`find`]; `listed` keeps what each
+/// dataset listed, so a dataset is listed once however many of its layers are named.
+fn resolve(
+    unpacked: &Path,
+    contents: &Contents,
+    names: &[String],
+    index: &Index,
+    want: &str,
+    p: &Value,
+    listed: &mut std::collections::HashMap<PathBuf, Option<Vec<String>>>,
+) -> Result<(PathBuf, String, Option<String>), Miss> {
+    let parts: Vec<&str> = want.split('/').collect();
+    let found = index.find(&parts).and_then(|at| contents.items.get(at).zip(names.get(at))).map(|(item, name)| {
+        let own = name.split('/').count();
+        (item.clone(), name.clone(), parts.get(own..).map(|rest| rest.join("/")).filter(|rest| !rest.is_empty()))
+    });
+    match found {
+        // What is left names a layer only of a dataset that holds several: of another (a GeoJSON),
+        // whose reader would pass it over, it names nothing.
+        Some((item, name, Some(layer))) => {
+            let dataset = unpacked.join(&item);
+            if !listed.contains_key(&dataset) {
+                listed.insert(dataset.clone(), layers_of(&dataset, p).map_err(Miss::Failed)?);
+            }
+            let names_it =
+                listed.get(&dataset).is_some_and(|own| own.as_ref().is_none_or(|own| own.iter().any(|n| n.eq_ignore_ascii_case(&layer))));
+            if names_it { Ok((item, name, Some(layer))) } else { Err(Miss::Absent) }
+        }
+        Some(found) => Ok(found),
+        // A file the package holds that isn't added with the rest (a text file), by itself. Not a
+        // package: its own unpack belongs on Add Data's read thread, not here.
+        None => match file_inside(unpacked, want) {
+            Some(item) if is_package(want) => Err(Miss::Nested(unpacked.join(item))),
+            Some(item) => Ok((item, want.to_string(), None)),
+            None => Err(Miss::Absent),
+        },
+    }
+}
+
+/// The items of a package by lowercase name, to find what a path inside it names without looking
+/// at every item for each name asked for.
+struct Index {
+    first: std::collections::HashMap<String, usize>,
+    /// The most parts an item's name has: a name asked for is looked up by no more of its parts.
+    depth: usize,
+}
+
+impl Index {
+    fn new(names: &[String]) -> Self {
+        let mut first = std::collections::HashMap::new();
+        for (at, name) in names.iter().enumerate() {
+            first.entry(name.to_lowercase()).or_insert(at);
+        }
+        Self { first, depth: names.iter().map(|n| n.split('/').count()).max().unwrap_or(0) }
+    }
+
+    /// The first item (in the package's order) whose name is the start of `parts`.
+    fn find(&self, parts: &[&str]) -> Option<usize> {
+        (1..=parts.len().min(self.depth))
+            .filter_map(|n| parts.get(..n).and_then(|head| self.first.get(&head.join("/").to_lowercase())))
+            .min()
+            .copied()
+    }
+}
+
 /// Unpacks the package at `path` into `packages` and picks what `p` asks for: the dataset or layer
-/// `"layer"` names, or every dataset.
+/// `"layer"` names, those `"layers"` names, or every dataset. The package is looked through once,
+/// whatever the number of names.
 fn open(path: &str, packages: &Path, p: &Value) -> Result<Opened, String> {
     // Each error names the package or the file it is about; its cause's code goes in front.
     let in_words = |e: rustgis_data::DataError| e.code().map_or_else(|| e.to_string(), |code| code.message(&e));
-    let unpacked = package::unpack_within(Path::new(path), packages, package::Limits::default()).map_err(in_words)?;
-    let contents = package::contents(&unpacked.folder).map_err(in_words)?;
     let shown = Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
+    let (wanted, listed_by_name) = wanted(p, &shown)?;
+    let unpacked = package::unpack_within(Path::new(path), packages, package::Limits::default()).map_err(in_words)?;
+    #[cfg(test)]
+    LOOKS.with(|n| n.set(n.get() + 1));
+    let contents = package::contents(&unpacked.folder).map_err(in_words)?;
     let names: Vec<String> = contents.items.iter().map(|item| item_name(item)).collect();
-    let wanted = ps(p, "layer").map(|l| l.trim().replace('\\', "/")).filter(|l| !l.is_empty());
     // With nothing to add with the rest, a file named by `"layer"` (a text table) is still added.
-    if names.is_empty() && wanted.is_none() {
+    if names.is_empty() && wanted.is_empty() {
         let texts = contents.left_out.iter().find(|(kind, _)| *kind == LeftOut::Text).map_or(0, |(_, n)| *n);
         return Err(if texts > 0 {
             let what = if texts == 1 { "1 text file, which may be a table" } else { &format!("{texts} text files, which may be tables") };
@@ -185,71 +302,79 @@ fn open(path: &str, packages: &Path, p: &Value) -> Result<Opened, String> {
             format!("{shown}: the package holds no data RustGIS opens")
         });
     }
+    // The datasets and layers to add: each with the item it is in and the layer of it, if one.
+    let mut picks: Vec<(PathBuf, String, Option<String>)> = Vec::new();
+    let mut unresolved: Vec<(String, String)> = Vec::new();
+    if wanted.is_empty() {
+        picks.extend(contents.items.iter().zip(&names).map(|(item, name)| (item.clone(), name.clone(), None)));
+    } else {
+        let index = Index::new(&names);
+        let mut listed = std::collections::HashMap::new();
+        let holds = || {
+            let mut holds = names.iter().take(MAX_NAMED).cloned().collect::<Vec<_>>().join(", ");
+            if names.len() > MAX_NAMED {
+                holds.push_str(", …");
+            }
+            holds
+        };
+        for want in &wanted {
+            match resolve(&unpacked.folder, &contents, &names, &index, want, p, &mut listed) {
+                Ok(pick) => picks.push(pick),
+                Err(miss) if !listed_by_name => {
+                    return Err(match miss {
+                        Miss::Absent => format!("{shown}: no layer '{want}' in the package (it holds: {})", holds()),
+                        Miss::Nested(inside) => format!(
+                            "{shown}: {want} is a package of its own, which isn't unpacked with this one; add it by itself with Add Data: {}",
+                            inside.display()
+                        ),
+                        Miss::Failed(e) => e,
+                    });
+                }
+                // Said with what else fails, the first with its reason; the others by name.
+                Err(miss) => {
+                    let why = match miss {
+                        Miss::Absent if !unresolved.is_empty() => String::new(),
+                        Miss::Absent => format!("no layer of that name in the package (it holds: {})", holds()),
+                        Miss::Nested(inside) => format!(
+                            "a package of its own, which isn't unpacked with this one; add it by itself with Add Data: {}",
+                            inside.display()
+                        ),
+                        Miss::Failed(e) => e,
+                    };
+                    unresolved.push((want.clone(), if unresolved.is_empty() { why } else { String::new() }));
+                }
+            }
+        }
+        // A dataset named whole holds the layers of it named too; one named twice is added once.
+        let whole: std::collections::HashSet<PathBuf> =
+            picks.iter().filter(|(_, _, layer)| layer.is_none()).map(|(item, ..)| item.clone()).collect();
+        let mut seen = std::collections::HashSet::new();
+        picks.retain(|(item, _, layer)| {
+            (layer.is_none() || !whole.contains(item)) && seen.insert((item.clone(), layer.as_ref().map(|l| l.to_lowercase())))
+        });
+    }
     // What each dataset is given: Add Data's own parameters but for the package's path and pick,
     // and for the name when it adds several ([`add`] says it isn't used).
-    let several = wanted.is_none() && names.len() > 1;
-    let given = |item: &Path, layer: Option<&str>| {
-        let mut q = p.clone();
-        if let Some(q) = q.as_object_mut() {
-            if several {
-                q.remove("name");
-            }
-            q.remove("layer");
-            q.insert("path".into(), json!(unpacked.folder.join(item).display().to_string()));
-            if let Some(layer) = layer {
-                q.insert("layer".into(), json!(layer));
-            }
-        }
-        q
-    };
-    let members = match wanted {
-        None => contents
-            .items
-            .iter()
-            .zip(&names)
-            .map(|(item, name)| Member { item: name.clone(), params: given(item, None), ready: None, geodatabase: None })
-            .collect(),
-        Some(want) => {
-            // Part by part, without regard to case: a dataset's parts, then what is left (its
-            // layer, as the dataset names it).
-            let parts: Vec<&str> = want.split('/').collect();
-            let found = contents.items.iter().zip(&names).find_map(|(item, name)| {
-                let own: Vec<&str> = name.split('/').collect();
-                let same = own.len() <= parts.len() && own.iter().zip(&parts).all(|(a, b)| a.to_lowercase() == b.to_lowercase());
-                same.then(|| {
-                    (item.clone(), name.clone(), parts.get(own.len()..).map(|rest| rest.join("/")).filter(|rest| !rest.is_empty()))
-                })
-            });
-            // What is left names a layer only of a dataset that holds several: of another (a
-            // GeoJSON), whose reader would pass it over, it names nothing.
-            let found = match found {
-                Some((item, name, Some(layer))) => {
-                    names_a_layer(&unpacked.folder.join(&item), &layer, p)?.then_some((item, name, Some(layer)))
+    let several = picks.len() > 1;
+    let members = picks
+        .into_iter()
+        .map(|(item, name, layer)| {
+            let mut q = p.clone();
+            if let Some(q) = q.as_object_mut() {
+                if several {
+                    q.remove("name");
                 }
-                Some(found) => Some(found),
-                // A file the package holds that isn't added with the rest (a text file), by itself.
-                // Not a package: its own unpack belongs on Add Data's read thread, not here.
-                None => match file_inside(&unpacked.folder, &want) {
-                    Some(item) if is_package(&want) => {
-                        return Err(format!(
-                            "{shown}: {want} is a package of its own, which isn't unpacked with this one; add it by itself with Add Data: {}",
-                            unpacked.folder.join(item).display()
-                        ));
-                    }
-                    inside => inside.map(|item| (item, want.clone(), None)),
-                },
-            };
-            let Some((item, name, layer)) = found else {
-                let mut listed = names.iter().take(MAX_NAMED).cloned().collect::<Vec<_>>().join(", ");
-                if names.len() > MAX_NAMED {
-                    listed.push_str(", …");
+                q.remove("layer");
+                q.remove("layers");
+                q.insert("path".into(), json!(unpacked.folder.join(&item).display().to_string()));
+                if let Some(layer) = layer {
+                    q.insert("layer".into(), json!(layer));
                 }
-                return Err(format!("{shown}: no layer '{want}' in the package (it holds: {listed})"));
-            };
-            vec![Member { item: name, params: given(&item, layer.as_deref()), ready: None, geodatabase: None }]
-        }
-    };
-    Ok(Opened { unpacked, contents, members })
+            }
+            Member { item: name, params: q, ready: None, geodatabase: None }
+        })
+        .collect();
+    Ok(Opened { unpacked, contents, members, unresolved })
 }
 
 #[cfg(test)]
@@ -259,6 +384,8 @@ thread_local! {
     static PLANNED: std::cell::Cell<Option<Option<u64>>> = const { std::cell::Cell::new(None) };
     /// [`UNKNOWN_MEMORY_FLOOR`] on this thread, when set.
     static FLOOR: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// How many times [`open`] looked through a package on this thread.
+    static LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The memory a package's datasets are sized against when the computer's isn't known (an
@@ -409,14 +536,14 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> CmdResult {
         },
     };
     s.say_packages_left_behind();
-    let Opened { unpacked, contents, members } = read.opened?;
+    let Opened { unpacked, contents, members, unresolved } = read.opened?;
     let shown = Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
     if let Some(name) = ps(p, "name").map(str::trim).filter(|name| !name.is_empty() && members.len() > 1) {
         s.notify(format!("{shown}: the name '{name}' was not used: the package's {} datasets keep their own names", members.len()), false);
     }
     let mut added = Vec::new();
     let mut layers = Vec::new();
-    let mut failed = Vec::new();
+    let mut failed = unresolved;
     for Member { item, params, ready, geodatabase } in members {
         let add = |s: &mut Session| match (geodatabase, ps(&params, "path")) {
             (Some(read), Some(gdb)) => {
@@ -731,6 +858,64 @@ mod tests {
             "{:?}",
             s.notices_since(mark)
         );
+    }
+
+    /// A selection of datasets looks through the package once, however many it names; a later
+    /// request looks again, so what changed in the folder is seen (#4652).
+    #[test]
+    fn a_selection_looks_through_the_package_once() {
+        let dir = std::env::temp_dir().join(format!("rustgis-package-looks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = package(&dir);
+        let mut s = Session::new(crate::Project::default());
+        s.set_packages_folder(Some(dir.join("Packages")));
+        let p = json!({"path": path.display().to_string(), "layers": ["p30/towns.geojson", "p30/data.gdb", "p30/towns.geojson/x"]});
+        LOOKS.with(|n| n.set(0));
+        let ready = ahead(&s, &p, true).unwrap().run_here().unwrap();
+        let mark = s.notice_mark();
+        let result = super::super::reads::placing(&mut s, Some(ready), |s| add(s, &p)).unwrap();
+        assert_eq!(LOOKS.with(std::cell::Cell::get), 1, "the read ahead and the command, once");
+        assert_eq!(result["layers"].as_array().map(Vec::len), Some(1), "the GeoJSON added");
+        // The geodatabase fails as the junk it is, and the layer the GeoJSON doesn't have isn't there: both said.
+        assert!(
+            s.notices_since(mark).iter().any(|n| n.text.contains("2 of its datasets weren't added") && n.loss().is_some()),
+            "{:?}",
+            s.notices_since(mark)
+        );
+        add(&mut s, &p).unwrap();
+        assert_eq!(LOOKS.with(std::cell::Cell::get), 2, "another request looks again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A selection over the allowance is refused before anything is read, with the way out; one
+    /// dataset of the same package is still added.
+    #[test]
+    fn a_selection_over_the_allowance_is_refused_before_anything_is_read() {
+        let dir = std::env::temp_dir().join(format!("rustgis-package-selection-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = package(&dir);
+        let mut s = Session::new(crate::Project::default());
+        s.set_packages_folder(Some(dir.join("Packages")));
+        let both = json!({"path": path.display().to_string(), "layers": ["p30/towns.geojson", "p30/data.gdb"]});
+        PLANNED.with(|planned| planned.set(Some(Some(16))));
+        let ready = ahead(&s, &both, true).unwrap().run_here().unwrap();
+        let error = ready.value.downcast_ref::<PackageRead>().unwrap().opened.as_ref().err().cloned().unwrap_or_default();
+        assert!(error.contains("its 2 dataset(s) take") && error.contains("add them one at a time by name with \"layer\""), "{error}");
+        // Added without a read made ahead: refused the same, nothing added.
+        let error = add(&mut s, &both).unwrap_err();
+        assert!(error.contains("add them one at a time by name"), "{error}");
+        assert!(s.map().layers.is_empty());
+        // One named by itself, in either way, isn't sized with the rest.
+        for one in [json!({"layer": "p30/towns.geojson"}), json!({"layers": ["p30/towns.geojson"]})] {
+            let mut p = one;
+            p["path"] = json!(path.display().to_string());
+            let ready = ahead(&s, &p, true).unwrap().run_here().unwrap();
+            assert!(ready.value.downcast_ref::<PackageRead>().unwrap().opened.is_ok(), "{p}");
+        }
+        PLANNED.with(|planned| planned.set(None));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

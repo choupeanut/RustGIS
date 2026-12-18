@@ -861,3 +861,141 @@ fn a_style_beside_a_text_file_in_a_package_is_said_to_be_left_out() {
     assert!((opacity - 0.4).abs() < 1e-6, "{opacity}: {added}");
     assert!(said.iter().any(|text| text == "Stations.lpkx: 1 style left out; its data is added without them"), "{said:?}");
 }
+
+/// A package of three GeoJSON files, `a`, `b` and `c`, written to `dir`.
+fn three_datasets(dir: &Dir) -> String {
+    let path = dir.0.join("Towns.lpkx");
+    let (a, b, c) = (point("A", 1.0, 2.0), point("B", 2.0, 2.0), point("C", 3.0, 2.0));
+    std::fs::write(
+        &path,
+        package(&[("esriinfo/item.pkinfo", PKINFO), ("p30/a.geojson", &a), ("p30/b.geojson", &b), ("p30/c.geojson", &c)]),
+    )
+    .unwrap();
+    path.display().to_string()
+}
+
+/// Several datasets of a package named in one request are one command: one Undo step takes them
+/// all away (#4652), and the ones not named aren't added.
+#[test]
+fn layers_name_several_datasets_of_a_package_in_one_undo_step() {
+    let dir = dir("package-layers");
+    let path = three_datasets(&dir);
+    let mut s = session(&dir);
+    let result = s.run("layer.addData", &json!({"path": path, "layers": ["p30/a.geojson", "p30/b.geojson"]})).unwrap();
+    assert_eq!(names(&s), ["a", "b"], "only the datasets named");
+    assert_eq!(result["added"].as_array().map(Vec::len), Some(2));
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert!(s.map().layers.is_empty(), "{:?}", names(&s));
+    assert!(!s.can_undo(), "one step for the whole selection");
+}
+
+/// A name that isn't there is said and the others are added; a clean selection says nothing of
+/// the kind, and one whose names are all missing adds nothing (and leaves no Undo step).
+#[test]
+fn a_layer_of_a_selection_that_fails_is_said_and_the_others_are_added() {
+    let dir = dir("package-layers-failed");
+    let path = three_datasets(&dir);
+    let mut s = session(&dir);
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": path, "layers": ["p30/a.geojson", "p30/b.geojson"]})).unwrap();
+    assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("wasn't added")), "{:?}", s.notices_since(mark));
+    s.run("edit.undo", &Value::Null).unwrap();
+
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": path, "layers": ["p30/a.geojson", "p30/missing.geojson", "p30/nothing.geojson"]})).unwrap();
+    assert_eq!(names(&s), ["a"]);
+    let notices = s.notices_since(mark);
+    let said = notices.iter().find(|n| n.text.contains("of its datasets weren't added")).unwrap_or_else(|| panic!("{notices:?}"));
+    assert_eq!(said.loss(), Some(LossCode::DroppedFeature));
+    assert!(
+        said.text.contains("2 of its datasets weren't added; the first, p30/missing.geojson: no layer of that name in the package"),
+        "{}",
+        said.text
+    );
+    s.run("edit.undo", &Value::Null).unwrap();
+
+    let error = s.run("layer.addData", &json!({"path": path, "layers": ["p30/x.geojson", "p30/y.geojson"]})).unwrap_err();
+    assert!(error.contains("p30/x.geojson: no layer of that name in the package (it holds: p30/a.geojson"), "{error}");
+    assert!(s.map().layers.is_empty() && !s.can_undo());
+    // One by "layer" keeps its own error.
+    let error = s.run("layer.addData", &json!({"path": path, "layer": "p30/x.geojson"})).unwrap_err();
+    assert!(error.contains("no layer 'p30/x.geojson' in the package (it holds:"), "{error}");
+}
+
+/// A name that is spelled another way, or twice, is one layer, and the name given is set aside
+/// for several, as for a package added whole.
+#[test]
+fn a_selection_adds_each_dataset_once() {
+    let dir = dir("package-layers-once");
+    let path = three_datasets(&dir);
+    let mut s = session(&dir);
+    s.run("layer.addData", &json!({"path": path, "layers": ["p30/a.geojson", "P30\\A.GEOJSON", " p30/b.geojson "], "name": "ignored"}))
+        .unwrap();
+    assert_eq!(names(&s), ["a", "b"]);
+}
+
+/// What `"layers"` can't be is refused, whole and with what to do, and nothing is added.
+#[test]
+fn layers_that_are_not_a_list_of_names_are_refused() {
+    let dir = dir("package-layers-hostile");
+    let path = three_datasets(&dir);
+    let mut s = session(&dir);
+    for (layers, said) in [
+        (json!("p30/a.geojson"), "\"layers\" is a list of names"),
+        (json!([1e300]), "\"layers\" is a list of names"),
+        (json!([null]), "\"layers\" is a list of names"),
+        (json!([["p30/a.geojson"]]), "\"layers\" is a list of names"),
+        (json!([]), "\"layers\" is empty"),
+        (json!(["p30/a.geojson", "  "]), "\"layers\" holds a blank name"),
+    ] {
+        let error = s.run("layer.addData", &json!({"path": path, "layers": layers})).unwrap_err();
+        assert!(error.contains(said), "{layers}: {error}");
+        assert!(s.map().layers.is_empty() && !s.can_undo(), "{layers}");
+    }
+    let error = s.run("layer.addData", &json!({"path": path, "layer": "p30/a.geojson", "layers": ["p30/b.geojson"]})).unwrap_err();
+    assert!(error.contains("\"layer\" and \"layers\" were both given; give one"), "{error}");
+    // Null is left out.
+    s.run("layer.addData", &json!({"path": path, "layers": null, "layer": "p30/c.geojson"})).unwrap();
+    assert_eq!(names(&s), ["c"]);
+    // A hundred thousand names, mostly the same: one layer, quickly.
+    let many: Vec<&str> = (0..100_000).map(|i| if i % 2 == 0 { "p30/a.geojson" } else { "P30/A.geojson" }).collect();
+    s.run("layer.addData", &json!({"path": path, "layers": many})).unwrap();
+    assert_eq!(names(&s), ["a", "c"]);
+}
+
+/// Only a package's datasets are named in a list: another file is refused, not added whole.
+#[test]
+fn layers_for_a_file_that_is_not_a_package_are_refused() {
+    let dir = dir("package-layers-file");
+    let file = dir.0.join("towns.geojson");
+    std::fs::write(&file, point("A", 1.0, 2.0)).unwrap();
+    let mut s = session(&dir);
+    let error = s.run("layer.addData", &json!({"path": file.display().to_string(), "layers": ["a"]})).unwrap_err();
+    assert!(error.contains("\"layers\" names datasets of an ArcGIS package; add a layer of any other file with \"layer\""), "{error}");
+    assert!(s.map().layers.is_empty());
+}
+
+/// Cancelled at any look while a selection is added, nothing of it stays, and no Undo step.
+#[test]
+fn a_cancel_while_a_selection_is_added_adds_nothing() {
+    use rustgis_analysis::control::Control;
+    let dir = dir("package-layers-cancel");
+    let path = three_datasets(&dir);
+    let p = json!({"path": path, "layers": ["p30/a.geojson", "p30/b.geojson", "p30/c.geojson"]});
+    for n in 1..=256 {
+        let mut s = session(&dir);
+        let control = Control::cancelled_at_look(n);
+        let mut ran = None;
+        let _ = rustgis_analysis::run_under("Add Data", &control, || {
+            ran = Some(s.run("layer.addData", &p));
+            Ok(())
+        });
+        if !control.is_cancelled() {
+            assert_eq!(s.map().layers.len(), 3);
+            return;
+        }
+        assert!(ran.is_some_and(|r| r.is_err_and(|e| e.contains("cancelled"))), "look {n}");
+        assert!(s.map().layers.is_empty() && !s.can_undo(), "look {n}: {:?}", names(&s));
+    }
+    panic!("never ran to the end");
+}
