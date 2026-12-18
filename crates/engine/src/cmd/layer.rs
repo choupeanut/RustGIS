@@ -4992,7 +4992,7 @@ pub(crate) enum Origin<'a> {
 }
 
 /// Most GeoPackage tables added at once.
-const MAX_TABLES: usize = 32;
+pub(super) const MAX_TABLES: usize = 32;
 
 /// The raster tables of a GeoPackage on disk read ahead of Add Data on the read thread
 /// ([`gpkg_rasters_ahead`]), each with its read, by table name.

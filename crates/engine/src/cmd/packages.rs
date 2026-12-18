@@ -357,35 +357,48 @@ fn open(path: &str, packages: &Path, p: &Value) -> Result<Opened, String> {
                 }
             }
         }
-        // A dataset named whole holds the layers of it named too; one named twice is added once.
+        // A dataset named whole holds the layers of it named too, those its whole add brings: the
+        // first `MAX_TABLES` of its listing, which every reader brings at least (a GeoPackage
+        // adds no more at once). A layer past them, or of a dataset that doesn't list its layers
+        // (a PDF's page), is added as named. One named twice is added once.
         let whole: std::collections::HashSet<PathBuf> =
             picks.iter().filter(|(_, _, layer)| layer.is_none()).map(|(item, ..)| item.clone()).collect();
+        let brought = |item: &Path, layer: &str| {
+            matches!(
+                listed.get(&unpacked.folder.join(item)),
+                Some(Ok(Some(own))) if own.iter().take(super::layer::MAX_TABLES).any(|n| n.eq_ignore_ascii_case(layer))
+            )
+        };
         let mut seen = std::collections::HashSet::new();
         picks.retain(|(item, _, layer)| {
-            (layer.is_none() || !whole.contains(item)) && seen.insert((item.clone(), layer.as_ref().map(|l| l.to_lowercase())))
+            let covered = layer.as_deref().is_some_and(|layer| whole.contains(item) && brought(item, layer));
+            !covered && seen.insert((item.clone(), layer.as_ref().map(|l| l.to_lowercase())))
         });
     }
     // What each dataset is given: Add Data's own parameters but for the package's path and pick,
-    // and for the name when it adds several ([`add`] says it isn't used).
+    // and for the name when it adds several ([`add`] says it isn't used). The keys that pick are
+    // taken out once, not from a copy of the request (of every name in it) made for each dataset.
     let several = picks.len() > 1;
-    let members = picks
-        .into_iter()
-        .map(|(item, name, layer)| {
-            let mut q = p.clone();
-            if let Some(q) = q.as_object_mut() {
-                if several {
-                    q.remove("name");
-                }
-                q.remove("layer");
-                q.remove("layers");
-                q.insert("path".into(), json!(unpacked.folder.join(&item).display().to_string()));
-                if let Some(layer) = layer {
-                    q.insert("layer".into(), json!(layer));
-                }
+    let mut template = p.clone();
+    if let Some(template) = template.as_object_mut() {
+        if several {
+            template.remove("name");
+        }
+        template.remove("layer");
+        template.remove("layers");
+    }
+    let mut members = Vec::with_capacity(picks.len());
+    for (item, name, layer) in picks {
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        let mut q = template.clone();
+        if let Some(q) = q.as_object_mut() {
+            q.insert("path".into(), json!(unpacked.folder.join(&item).display().to_string()));
+            if let Some(layer) = layer {
+                q.insert("layer".into(), json!(layer));
             }
-            Member { item: name, params: q, ready: None, geodatabase: None }
-        })
-        .collect();
+        }
+        members.push(Member { item: name, params: q, ready: None, geodatabase: None });
+    }
     Ok(Opened { unpacked, contents, members, unresolved })
 }
 
@@ -925,6 +938,68 @@ mod tests {
             assert_eq!(result["added"].as_array().map(Vec::len), Some(1), "{layers}");
             assert_eq!(result["layers"].as_array().map(Vec::len), whole, "{layers}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A GeoPackage of `tables` feature tables, `t_01`, `t_02`, …, as bytes.
+    fn many_tables(dir: &Path, tables: usize) -> Vec<u8> {
+        let path = dir.join("many.gpkg");
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch(
+            "CREATE TABLE gpkg_spatial_ref_sys (srs_name TEXT, srs_id INTEGER PRIMARY KEY, organization TEXT, organization_coordsys_id INTEGER, definition TEXT, description TEXT);
+             INSERT INTO gpkg_spatial_ref_sys VALUES ('WGS 84', 4326, 'EPSG', 4326, '', '');
+             CREATE TABLE gpkg_contents (table_name TEXT PRIMARY KEY, data_type TEXT, identifier TEXT, description TEXT, last_change TEXT, min_x DOUBLE, min_y DOUBLE, max_x DOUBLE, max_y DOUBLE, srs_id INTEGER);
+             CREATE TABLE gpkg_geometry_columns (table_name TEXT, column_name TEXT, geometry_type_name TEXT, srs_id INTEGER, z TINYINT, m TINYINT);",
+        )
+        .unwrap();
+        let mut blob = b"GP\x00\x01".to_vec();
+        blob.extend_from_slice(&4326i32.to_le_bytes());
+        blob.extend(rustgis_data::wkb::encode(&rustgis_data::Geometry::Point(rustgis_data::Coord::new(2.35, 48.85))));
+        for i in 1..=tables {
+            let t = format!("t_{i:02}");
+            c.execute_batch(&format!(
+                "INSERT INTO gpkg_contents (table_name, data_type, srs_id) VALUES ('{t}', 'features', 4326);
+                 INSERT INTO gpkg_geometry_columns VALUES ('{t}', 'geom', 'POINT', 4326, 0, 0);
+                 CREATE TABLE {t} (fid INTEGER PRIMARY KEY AUTOINCREMENT, geom BLOB);"
+            ))
+            .unwrap();
+            c.execute(&format!("INSERT INTO {t} (geom) VALUES (?1)"), [&blob]).unwrap();
+        }
+        drop(c);
+        std::fs::read(&path).unwrap()
+    }
+
+    /// A dataset named whole and a layer of it: a layer the whole add brings (one of the first 32
+    /// tables of a GeoPackage) is added once; one past what it brings (the 34th) is still added.
+    #[test]
+    fn a_layer_the_whole_dataset_leaves_out_is_still_added() {
+        let dir = scratch("package-layers-past-the-cap");
+        let gpkg = many_tables(&dir, 34);
+        let path = package_of(&dir, &[("esriinfo/item.pkinfo", INFO), ("p30/many.gpkg", &gpkg)]);
+        let mut s = Session::new(crate::Project::default());
+        s.set_packages_folder(Some(dir.join("Packages")));
+        let p = json!({"path": path.display().to_string(), "layers": ["p30/many.gpkg", "p30/many.gpkg/t_01", "p30/many.gpkg/t_34"]});
+        add(&mut s, &p).unwrap();
+        let names: Vec<String> = s.map().layers.iter().map(|l| l.name.clone()).collect();
+        assert_eq!(names.len(), 33, "the first 32 once, and the 34th: {names:?}");
+        assert_eq!(names.iter().filter(|n| *n == "t_01").count(), 1, "{names:?}");
+        assert!(names.contains(&"t_34".to_string()), "{names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Opening a request of many names doesn't copy the whole list for each: tens of thousands of
+    /// names (a PDF's pages aren't checked against a listing) are planned in moments.
+    #[test]
+    fn many_names_are_planned_without_copying_the_list_for_each() {
+        let dir = scratch("package-layers-planned");
+        let path = package_of(&dir, &[("esriinfo/item.pkinfo", INFO), ("p30/doc.pdf", b"%PDF-1.4")]);
+        let layers: Vec<String> = (0..30_000).map(|i| format!("p30/doc.pdf/{i}")).collect();
+        let p = json!({"path": path.display().to_string(), "layers": layers});
+        let started = std::time::Instant::now();
+        let opened = open(&path.display().to_string(), &dir.join("Packages"), &p).unwrap();
+        assert_eq!(opened.members.len(), 30_000);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
+        assert!(opened.members.iter().all(|m| m.params.get("layers").is_none()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

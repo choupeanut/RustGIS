@@ -1393,7 +1393,16 @@ pub fn added_by(id: &str, p: &Value) -> Option<Source> {
     };
     let layer = |k: &str| text(p, k).map(|l| json!({k: l})).unwrap_or(Value::Null);
     match id {
-        "layer.addData" => Some(src("file", text(p, "path")?, text(p, "name"), layer("layer"))),
+        "layer.addData" => {
+            // A source is one file, with the layer last added from it: a package's datasets named
+            // together in `"layers"` are recorded as the last, as a request for each recorded.
+            let last = p
+                .get("layers")
+                .and_then(Value::as_array)
+                .and_then(|l| l.iter().rev().filter_map(Value::as_str).map(str::trim).find(|l| !l.is_empty()));
+            let extra = if text(p, "layer").is_some() { layer("layer") } else { last.map_or(Value::Null, |l| json!({"layer": l})) };
+            Some(src("file", text(p, "path")?, text(p, "name"), extra))
+        }
         "layer.addUrl" | "layer.addDownload" => {
             let mut extra = serde_json::Map::new();
             if let Some(l) = text(p, "layer") {
@@ -2621,6 +2630,18 @@ MIIE
         assert_eq!(back.unread().len(), 2, "{:?}", back.unread());
         let unreadable = Sources::from_json("not json");
         assert!(unreadable.favourites.is_empty() && unreadable.recent.is_empty() && unreadable.saved.is_empty());
+    }
+
+    /// A source is one file: several datasets of a package added in one request are recorded as
+    /// the last of them, as the request for each had left it, so that opening it again adds that
+    /// dataset, not the whole package.
+    #[test]
+    fn a_package_s_datasets_added_together_are_recorded_as_the_last() {
+        let layers = |p: Value| added_by("layer.addData", &p).map(|s| s.extra);
+        assert_eq!(layers(json!({"path": "C.ppkx", "layers": ["p30/a", "p30/b"]})), Some(json!({"layer": "p30/b"})));
+        assert_eq!(layers(json!({"path": "C.ppkx", "layer": "p30/a"})), Some(json!({"layer": "p30/a"})));
+        assert_eq!(layers(json!({"path": "C.ppkx", "layers": []})), Some(Value::Null));
+        assert_eq!(layers(json!({"path": "C.ppkx"})), Some(Value::Null));
     }
 
     #[test]
