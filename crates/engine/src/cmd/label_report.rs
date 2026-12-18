@@ -28,6 +28,10 @@ const LISTED: usize = 100;
 /// The sides of a view `width` and `height` may give (pixels).
 const SIDES: std::ops::RangeInclusive<f64> = 64.0..=8192.0;
 
+/// The most pixels a view or a frame may be placed in (16 megapixels, as a 4096 by 4096 picture):
+/// the picture is drawn in memory, and a larger one could take more than there is.
+const MOST_PIXELS: f64 = 16_000_000.0;
+
 /// The most characters of a name listed: a longer one is cut, with an ellipsis.
 const MOST_NAME_CHARS: usize = 200;
 
@@ -38,7 +42,7 @@ pub(super) fn command() -> C {
         .effects(crate::policy::Effects::NONE)
         .view()
         .params(
-            r#"{"layer"?: name|id|[names or ids] (none: every visible layer whose labels are on), "layout"?: name|index (the map frame of that layout, drawn as its page draws it, its scale and size and its grid's labels taking out the names they cover; none: the map's view), "frame"?: name|id (with layout; none: its first map frame), "width"?: pixels (64 to 8192; the view's, not with layout; none: the map window's), "height"?: pixels (64 to 8192; the same), "limit"?: 1 to 2000 (the most names listed, of each list; 100), "placed"?: bool (also list the placed names with their centres; false) → {"layers": [{"layer", "class", "placed", "unplaced", "moved" (placed away from its feature by a callout or repel)}], "unplaced": [{"layer", "feature" (read_features's _id), "class", "text" (one line, at most 200 characters)}], "placed"?: [{"layer", "feature", "class", "text", "at": [longitude, latitude]}], "truncated": bool (a list was cut at limit)}; a name is a feature's label of one class, placed when any of its places is; it changes nothing, as the map draws the labels (paused, locked, tilted or not); the names of a tile style, graphics text and the graticule are not counted, nor are those removed as duplicates"#,
+            r#"{"layer"?: name|id|[names or ids] (none: every visible layer whose labels are on; a layer read in place is refused: layer.loadAll first), "layout"?: name|index (the map frame of that layout, drawn as its page draws it, its scale and size and its grid's labels taking out the names they cover; none: the map's view), "frame"?: name|id (only with layout; none: its first map frame), "width"?: pixels (64 to 8192; the view's, not with layout; none: the map window's), "height"?: pixels (64 to 8192; the same; width times height at most 16 million), "limit"?: 1 to 2000 (the most names listed, of each list; 100), "placed"?: bool (also list the placed names with their centres; false) → {"layers": [{"layer", "layerId", "class", "placed", "unplaced", "moved" (placed away from its feature by a callout or repel)}], "unplaced": [{"layer", "layerId", "feature" (read_features's _id), "class", "text" (one line, at most 200 characters)}], "placed"?: [{"layer", "layerId", "feature", "class", "text", "at": [longitude, latitude]}], "truncated": bool (a list was cut at limit, or a placed name's centre couldn't be worked out)}; a name is a feature's label of one class, placed when any of its places is; it changes nothing, as the map draws the labels (paused, locked, tilted or not); the names of a tile style, graphics text and the graticule are not counted, nor are those removed as duplicates; a layout frame is drawn without its page, so a label expression that reads the page (@page_number, @page_name) sees none"#,
         )
 }
 
@@ -52,6 +56,8 @@ struct Job {
     placed: bool,
     /// What there is to draw the frame with ([`place_limit`]), asked on the app's thread.
     memory: usize,
+    /// What the answer is read with: said when it is given.
+    notes: Vec<Note>,
 }
 
 enum Target {
@@ -91,14 +97,34 @@ impl Job {
         };
         let (width, height) = (side(p, "width")?, side(p, "height")?);
         let layout = p.get("layout").is_some_and(|v| !v.is_null());
+        if !layout && p.get("frame").is_some_and(|v| !v.is_null()) {
+            return Err("frame is a map frame of a layout: give the layout too (layout)".into());
+        }
         if layout && (width.is_some() || height.is_some()) {
             return Err("width and height size the view; a layout frame has its own size".into());
         }
         let (map, target) = if layout {
             let (layout, frame, map) = super::layout::frame_for_labels(s, p)?;
+            let (w, h) = (frame.w * rustgis_map::layout::PT_PER_MM, frame.h * rustgis_map::layout::PT_PER_MM);
+            if !(w * h).is_finite() || w * h > MOST_PIXELS {
+                return Err(format!(
+                    "the frame is {:.0} by {:.0} mm, too large to place labels in: at most {} megapixels at a point a pixel",
+                    frame.w,
+                    frame.h,
+                    MOST_PIXELS / 1e6
+                ));
+            }
             (map, Target::Frame(Box::new((layout, frame))))
         } else {
             let size = (width.unwrap_or(s.view_size.0), height.unwrap_or(s.view_size.1));
+            // (The window's own size is what the app draws anyway: only a size asked for is held.)
+            if (width.is_some() || height.is_some()) && size.0 * size.1 > MOST_PIXELS {
+                return Err(format!(
+                    "width times height is {:.0} pixels, more than the {} million there is room to place labels in",
+                    size.0 * size.1,
+                    MOST_PIXELS / 1e6
+                ));
+            }
             (s.map().detached(), Target::View(size))
         };
         if map.label_display.paused {
@@ -121,13 +147,31 @@ impl Job {
         } else {
             map.layers.iter().filter(|l| l.visible && l.raster.is_none() && l.labels.enabled).map(|l| l.id).collect::<Vec<_>>()
         };
-        if layout && let Some(l) = layers.iter().filter_map(|id| map.layer(*id)).find(|l| l.is_streamed()) {
+        // The map is drawn without its sources, so a layer read in place would be counted from
+        // whatever rows are in memory: partial, and said nowhere.
+        if let Some(l) = layers.iter().filter_map(|id| map.layer(*id)).find(|l| l.is_streamed()) {
             return Err(format!(
-                "{} is read in place, so the features this frame shows aren't read: load it whole first (layer.loadAll)",
+                "{} is read in place, so the features the map shows aren't all read: load it whole first (layer.loadAll)",
                 l.name
             ));
         }
-        Ok(Job { map, layers, target, limit, placed, memory: place_limit() })
+        // One not counted is drawn from its rows in memory too, where it takes up room.
+        let mut notes = Vec::new();
+        let aside: Vec<&str> = map
+            .layers
+            .iter()
+            .filter(|l| l.visible && l.raster.is_none() && l.is_streamed() && !layers.contains(&l.id))
+            .map(|l| l.name.as_str())
+            .collect();
+        if !aside.is_empty() {
+            let shown = aside.iter().take(3).copied().collect::<Vec<_>>().join(", ");
+            let more = aside.len().saturating_sub(3);
+            let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+            notes.push(Note::plain(format!(
+                "{shown}{more}: read in place, so only the features already read are drawn with the names counted; the room they take up may be incomplete (layer.loadAll first)"
+            )));
+        }
+        Ok(Job { map, layers, target, limit, placed, memory: place_limit(), notes })
     }
 }
 
@@ -172,11 +216,13 @@ fn prepare_report(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> R
     Ok(super::reads::Preparation { work: Some(super::reads::ahead("Label Report", KEY.into(), move || made(job))), ..Default::default() })
 }
 
-fn made(job: Job) -> ReportAhead {
+fn made(mut job: Job) -> ReportAhead {
+    let notes = std::mem::take(&mut job.notes);
     let (answer, said) = rustgis_render::shadows_said(|| count(job));
     // Only what bears on where the labels are: the drawing's other approximations (a dashed line
     // drawn solid) are of a picture that is thrown away.
-    let said = said.notices.into_iter().filter(|n| n.loss == Some(LossCode::ApproximatedLabelRepel)).collect();
+    let repel = said.notices.into_iter().filter(|n| n.loss == Some(LossCode::ApproximatedLabelRepel)).map(|n| n.prefixed("The labels"));
+    let said = notes.into_iter().chain(repel).collect();
     ReportAhead { answer, said }
 }
 
@@ -187,7 +233,7 @@ fn report(s: &mut Session, p: &Value) -> CmdResult {
         None => made(Job::of(s, p)?),
     };
     for note in done.said {
-        s.say_warning(note.prefixed("The labels"));
+        s.say_warning(note);
     }
     done.answer
 }
@@ -201,7 +247,7 @@ struct Name {
 
 /// Draws the frame, and answers from what its placement did.
 fn count(job: Job) -> Result<Value, String> {
-    let Job { mut map, layers, target, limit, placed, memory } = job;
+    let Job { mut map, layers, target, limit, placed, memory, .. } = job;
     drawn_alone(&mut map, None);
     if too_many_to_place(&map, None, memory)? {
         return Err(
@@ -261,13 +307,13 @@ fn count(job: Job) -> Result<Value, String> {
                     None => no += 1,
                 }
             }
-            counted.push(json!({"layer": layer.name, "class": c.name, "placed": yes, "unplaced": no, "moved": moved}));
+            counted.push(json!({"layer": layer.name, "layerId": layer.id, "class": c.name, "placed": yes, "unplaced": no, "moved": moved}));
         }
     }
-    let name_of = |at: usize, class: usize| -> (String, String) {
+    let name_of = |at: usize, class: usize| -> (String, u32, String) {
         let layer = wanted.get(at);
         let class = layer.and_then(|l| l.labels.in_order().nth(class)).map(|c| c.name.clone()).unwrap_or_default();
-        (layer.map(|l| l.name.clone()).unwrap_or_default(), class)
+        (layer.map(|l| l.name.clone()).unwrap_or_default(), layer.map_or(0, |l| l.id), class)
     };
     let cut = |text: &str| -> String {
         if text.chars().count() > MOST_NAME_CHARS {
@@ -280,14 +326,14 @@ fn count(job: Job) -> Result<Value, String> {
     let mut unplaced = Vec::new();
     let mut listed_placed = Vec::new();
     for (&(at, class, feature), n) in &names {
-        let (layer, class) = name_of(at, class);
+        let (layer, layer_id, class) = name_of(at, class);
         match n.placed {
             None => {
                 if unplaced.len() >= limit {
                     truncated = true;
                     continue;
                 }
-                unplaced.push(json!({"layer": layer, "feature": feature, "class": class, "text": cut(&n.text)}));
+                unplaced.push(json!({"layer": layer, "layerId": layer_id, "feature": feature, "class": class, "text": cut(&n.text)}));
             }
             Some((x, y)) if placed => {
                 if listed_placed.len() >= limit {
@@ -295,8 +341,12 @@ fn count(job: Job) -> Result<Value, String> {
                     continue;
                 }
                 let lonlat = screen_lonlat(&map, &camera, size, globe.as_ref(), (f64::from(x), f64::from(y))).filter(|c| c.is_finite());
-                let Some(c) = lonlat else { continue };
-                listed_placed.push(json!({"layer": layer, "feature": feature, "class": class, "text": cut(&n.text), "at": [c.x, c.y]}));
+                // A centre that can't be worked out (off the globe) is not listed, and said so.
+                let Some(c) = lonlat else {
+                    truncated = true;
+                    continue;
+                };
+                listed_placed.push(json!({"layer": layer, "layerId": layer_id, "feature": feature, "class": class, "text": cut(&n.text), "at": [c.x, c.y]}));
             }
             Some(_) => {}
         }

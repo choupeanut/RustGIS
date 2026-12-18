@@ -27,8 +27,12 @@ fn a_report_counts_the_names_placed_and_the_one_left_out() {
     let mut s = towns();
     let report = s.run("labels.report", &json!({"layer": "towns"})).unwrap();
     let ids = feature_ids(&s);
-    assert_eq!(report["layers"], json!([{"layer": "towns", "class": "Default", "placed": 2, "unplaced": 1, "moved": 0}]));
-    assert_eq!(report["unplaced"], json!([{"layer": "towns", "feature": ids[1], "class": "Default", "text": "Santa Maria de Itabira"}]));
+    let layer = s.map().layer_by_name("towns").unwrap().id;
+    assert_eq!(report["layers"], json!([{"layer": "towns", "layerId": layer, "class": "Default", "placed": 2, "unplaced": 1, "moved": 0}]));
+    assert_eq!(
+        report["unplaced"],
+        json!([{"layer": "towns", "layerId": layer, "feature": ids[1], "class": "Default", "text": "Santa Maria de Itabira"}])
+    );
     assert_eq!(report["truncated"], json!(false));
     assert!(report.get("placed").is_none(), "the placed names only when asked");
 }
@@ -189,4 +193,141 @@ fn a_long_name_is_cut_in_the_list() {
     let report = s.run("labels.report", &json!({"limit": 2000})).unwrap();
     let text = report["unplaced"].as_array().unwrap().iter().map(|n| n["text"].as_str().unwrap().chars().count()).max().unwrap();
     assert!(text <= 201, "{text}");
+}
+
+/// Removes the files of a layer read in place when the test ends, a failed one included.
+struct Files(std::path::PathBuf);
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        for ext in ["shp", "shx", "dbf", "prj", "cpg"] {
+            std::fs::remove_file(self.0.with_extension(ext)).ok();
+        }
+    }
+}
+
+/// The towns again as a layer read in place, named `name`, its names on.
+fn streamed(s: &mut Session, name: &str, test: &str) -> Files {
+    let ds = s.map().layer_by_name("towns").unwrap().dataset.clone();
+    let path = std::env::temp_dir().join(format!("rustgis-4883-{test}-{}.shp", std::process::id()));
+    let files = Files(path.clone());
+    rustgis_data::io::write_path(&ds, &path).unwrap();
+    let handle = rustgis_data::source::open_path(&path, None).unwrap();
+    let source = rustgis_map::source::SourceLayer::from_path(path.to_str().unwrap(), None, handle);
+    s.map_mut().add_streamed(name, source);
+    s.run("labels.field", &json!({"layer": name, "field": "nome"})).unwrap();
+    files
+}
+
+#[test]
+fn a_layer_read_in_place_is_refused_in_the_view_and_in_a_frame() {
+    let mut s = towns();
+    let _files = streamed(&mut s, "Pending", "refused");
+    assert!(s.map().layer_by_name("Pending").unwrap().is_streamed());
+    let frame = framed(&mut s, 500_000.0);
+    for (what, p) in [
+        ("view, by name", json!({"layer": "Pending"})),
+        ("view, every layer", json!({})),
+        ("frame, by name", json!({"layout": "Page", "frame": frame, "layer": "Pending"})),
+        ("frame, every layer", json!({"layout": "Page"})),
+    ] {
+        let said = s.run("labels.report", &p).unwrap_err().to_string();
+        assert!(said.contains("Pending is read in place") && said.contains("layer.loadAll"), "{what}: {said}");
+    }
+}
+
+#[test]
+fn a_layer_read_in_place_that_is_not_counted_is_said() {
+    let mut s = towns();
+    let _files = streamed(&mut s, "Pending", "said");
+    let mark = s.notice_mark();
+    let report = s.run("labels.report", &json!({"layer": "towns"})).unwrap();
+    assert_eq!(counts(&report), (2, 1));
+    let said = s.notices_since(mark);
+    assert!(said.iter().any(|n| n.text.contains("Pending") && n.text.contains("read in place")), "{said:?}");
+    // Hidden, it takes up no room and says nothing.
+    s.run("layer.visibility", &json!({"layer": "Pending", "visible": false})).unwrap();
+    let mark = s.notice_mark();
+    s.run("labels.report", &json!({"layer": "towns"})).unwrap();
+    assert!(s.notices_since(mark).is_empty(), "{:?}", s.notices_since(mark));
+}
+
+#[test]
+fn a_picture_too_large_to_place_in_is_refused() {
+    let mut s = towns();
+    for (w, h) in [(8192, 8192), (8192, 4096), (5000, 4000)] {
+        let said = s.run("labels.report", &json!({"width": w, "height": h})).unwrap_err().to_string();
+        assert!(said.contains("width times height") && said.contains("16 million"), "{w}x{h}: {said}");
+    }
+    // One side given: the other is the window's.
+    s.view_size = (2000.0, 2000.0);
+    assert!(s.run("labels.report", &json!({"width": 8192})).is_err());
+    // A frame as large as a poster at a point a pixel.
+    let frame = framed(&mut s, 500_000.0);
+    s.run("layout.update", &json!({"element": frame, "w": 9000, "h": 9000})).unwrap();
+    let said = s.run("labels.report", &json!({"layout": "Page"})).unwrap_err().to_string();
+    assert!(said.contains("too large to place labels in"), "{said}");
+    // Up to the limit it is placed.
+    assert_eq!(counts(&s.run("labels.report", &json!({"width": 4000, "height": 4000})).unwrap()), (2, 1));
+}
+
+#[test]
+fn a_frame_without_a_layout_is_refused() {
+    let mut s = towns();
+    let frame = framed(&mut s, 500_000.0);
+    let said = s.run("labels.report", &json!({"frame": frame})).unwrap_err().to_string();
+    assert!(said.contains("give the layout too"), "{said}");
+    s.run("labels.report", &json!({"frame": null})).unwrap();
+}
+
+#[test]
+fn two_layers_of_one_name_are_told_apart_by_id() {
+    let mut s = towns();
+    let ds = s.map().layer_by_name("towns").unwrap().dataset.clone();
+    s.map_mut().add_dataset(ds);
+    let ids: Vec<u32> = s.map().layers.iter().map(|l| l.id).collect();
+    assert_eq!(ids.len(), 2);
+    for id in &ids {
+        s.run("labels.field", &json!({"layer": id, "field": "nome"})).unwrap();
+        s.run("labels.placement", &json!({"layer": id, "otherPositions": false})).unwrap();
+    }
+    let report = s.run("labels.report", &json!({"layer": [ids[0], ids[1]]})).unwrap();
+    let got: Vec<u64> = report["layers"].as_array().unwrap().iter().map(|l| l["layerId"].as_u64().unwrap()).collect();
+    assert_eq!(got, ids.iter().map(|i| u64::from(*i)).collect::<Vec<_>>(), "{report}");
+    for n in report["unplaced"].as_array().unwrap() {
+        assert!(n["layerId"].is_u64(), "{n}");
+    }
+}
+
+#[test]
+fn a_name_the_frames_grid_covers_is_left_out() {
+    let mut s = Session::new(Project::default());
+    // A ring of names a little inside the edge of the frame, where its grid writes its own.
+    let mut ds = Dataset::new("ring", GeometryType::Point, vec![Field::new("nome", FieldType::Text)]);
+    for i in 0..60 {
+        let t = f64::from(i) / 60.0;
+        let (x, y) = if i % 4 == 0 {
+            (-0.12, -0.2 + 0.4 * t)
+        } else if i % 4 == 1 {
+            (0.32, -0.2 + 0.4 * t)
+        } else if i % 4 == 2 {
+            (-0.12 + 0.44 * t, -0.2)
+        } else {
+            (-0.12 + 0.44 * t, 0.2)
+        };
+        ds.push(Some(Geometry::Point(rustgis_geom::Coord::new(x, y))), vec![Cell::Text(format!("N{i}"))]);
+    }
+    s.map_mut().add_dataset(ds);
+    s.run("labels.field", &json!({"layer": "ring", "field": "nome"})).unwrap();
+    s.run("labels.placement", &json!({"layer": "ring", "otherPositions": false})).unwrap();
+    let frame = framed(&mut s, 500_000.0);
+    let plain = s.run("labels.report", &json!({"layout": "Page", "frame": frame})).unwrap();
+    s.run("layout.update", &json!({"element": frame, "grid": {"type": "graticule", "step": 0.05}})).unwrap();
+    let gridded = s.run("labels.report", &json!({"layout": "Page", "frame": frame})).unwrap();
+    let (before, after) = (counts(&plain), counts(&gridded));
+    // The names in the list are the ones counted.
+    assert_eq!(gridded["unplaced"].as_array().unwrap().len() as u64, after.1.min(100));
+    assert_eq!(before.0 + before.1, 60, "{plain}");
+    assert_eq!(after.0 + after.1, 60, "every name is counted, covered or not: {gridded}");
+    assert!(before.1 < after.1 && after.0 < before.0, "the grid's labels take names out: {before:?} then {after:?}");
 }
