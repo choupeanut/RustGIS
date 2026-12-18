@@ -4726,6 +4726,13 @@ mod native {
                 if range.is_some() || tail.is_some() {
                     return Err("a download kept on disk is of the whole file".into());
                 }
+                if partial {
+                    return Err(rustgis_data::diagnostics::message_with_address(
+                        url,
+                        "the server answered with partial content (HTTP 206) when the whole file was asked for",
+                    )
+                    .into());
+                }
                 let total = body_length(&resp);
                 save_body(resp.body_mut().with_config().limit(sink.cap.saturating_add(2)).reader(), total, sink, &cut)?;
                 return Ok(Fetched { validators, bytes: buf, origin });
@@ -5944,10 +5951,15 @@ mod tests {
         assert!(writes.is_empty(), "{writes:?}");
         assert_eq!(saved(&serve_bytes(vec![answer_of(b"abc")]), 3).2, Ok(3));
         assert_eq!(saved(&serve_bytes(vec![answer_of(b"")]), 3).2, Ok(0));
-        // No length: read to its end.
+        // No length: read to its end, including bodies well past the reader's cap + 2 limit.
         let open = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabcd".to_vec();
         assert_eq!(saved(&serve_bytes(vec![open.clone()]), 3).2, Err("larger than 3 bytes".into()));
         assert_eq!(saved(&serve_bytes(vec![open]), 4).2, Ok(4));
+        let mut long_open = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+        long_open.extend_from_slice(&[b'z'; 100]);
+        assert_eq!(saved(&serve_bytes(vec![long_open]), 3).2, Err("larger than 3 bytes".into()));
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\na\r\n0123456789\r\n0\r\n\r\n".to_vec();
+        assert_eq!(saved(&serve_bytes(vec![chunked]), 3).2, Err("larger than 3 bytes".into()));
         // A body a few bytes long that expands to 4096.
         let data = vec![b'x'; 4096];
         let zip = rustgis_data::zip::write(&[("body".into(), data.clone())]).unwrap();
@@ -5983,6 +5995,19 @@ mod tests {
         let url = serve_bytes(vec![answer_of(b"abc")]);
         let why = download_blocking_into(&url, 100, std::time::Duration::from_secs(10), crate::address::Reach::Local, &mut Full);
         assert!(why.is_err_and(|e| e.contains("no room")));
+    }
+
+    /// An unsolicited HTTP 206 Partial Content response is refused and writes nothing, so a
+    /// partial answer is never saved as a whole file.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn download_into_refuses_an_unsolicited_partial_response() {
+        let _turn = turn();
+        let partial =
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/10\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd".to_vec();
+        let (writes, _, answer) = saved(&serve_bytes(vec![partial]), 100);
+        assert!(answer.is_err_and(|e| e.contains("HTTP 206")));
+        assert!(writes.is_empty(), "{writes:?}");
     }
 
     /// Cancel is looked at before each chunk: a run stopped before the first writes nothing.

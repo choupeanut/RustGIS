@@ -267,7 +267,6 @@ mod desktop {
         let signed = stac::sign_blocking(&href, item.signs_with_planetary_computer()).map_err(fail)?;
         let url = crate::service_logins::fetch_url(anonymous, &signed);
         let ceiling = if item.origin_reach == Reach::Public { Reach::Public } else { cache::ceiling_for(&url) };
-        rustgis_data::open_guard::check(folder).map_err(|e| fail(e.to_string()))?;
         // Written through a temporary file, renamed into place when whole: a failure or a Cancel leaves none.
         rustgis_data::io::write_atomic_with(&path, |out| {
             // The answer, and a login's last check, come after the bytes: until then they are the owner's alone.
@@ -434,10 +433,7 @@ mod desktop {
             fn advance(&self, _: u64) {}
         }
 
-        /// Serves STAC items `<id>.json` whose `data` asset `<id>.tif` is 1 KiB, except that of `slow`: 64
-        /// MiB, of which it sends the first MiB, says so on `reached`, waits on `go`, then sends the rest in
-        /// chunks until the reader goes away. What it sent in all is said on `sent`.
-        /// The address of that server, which stops its thread when dropped.
+        /// The address of a test server, which stops its thread when dropped.
         struct Server {
             base: String,
             addr: std::net::SocketAddr,
@@ -455,6 +451,9 @@ mod desktop {
         /// How long a wait for the other thread may take before the test fails instead of hanging.
         const PATIENCE: std::time::Duration = std::time::Duration::from_secs(20);
 
+        /// Serves STAC items `<id>.json` whose `data` asset `<id>.tif` is 1 KiB, except that of `slow`: 64
+        /// MiB, of which it sends the first MiB, says so on `reached`, waits on `go`, then sends the rest in
+        /// chunks until the reader goes away. What it sent in all is said on `sent`.
         fn serve(ids: &[&str], slow: &str, reached: mpsc::Sender<()>, go: mpsc::Receiver<()>, sent: mpsc::Sender<usize>) -> Server {
             const BIG: usize = 64 << 20;
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
