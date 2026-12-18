@@ -269,3 +269,22 @@ fn a_rotated_circle_snaps_to_quadrants_beyond_its_vertex_box() {
     hit(snap_at(&mut s, c(-1001., 0.)), c(-1000., 0.), "quadrant");
     hit(snap_at(&mut s, c(0., -1001.)), c(0., -1000.), "quadrant");
 }
+
+/// An unevenly spaced 16-point ring on a circle still snaps to its circle center and quadrants.
+#[test]
+fn an_unevenly_spaced_circle_snaps_to_its_center_and_quadrants() {
+    let angles: [f64; 16] = [0., 30., 60., 90., 120., 150., 180., 210., 240., 255., 270., 285., 300., 315., 330., 345.];
+    let mut points: Vec<Coord> = angles
+        .iter()
+        .map(|deg| {
+            let rad = deg.to_radians();
+            c(1000. * rad.cos(), 1000. * rad.sin())
+        })
+        .collect();
+    points.extend(points.first().copied());
+    let mut s = session(vec![Geometry::Polygon(vec![vec![points]])]);
+    only(&mut s, &["center", "quadrant"]);
+    hit(snap_at(&mut s, c(1., -1.)), c(0., 0.), "center");
+    hit(snap_at(&mut s, c(1001., 0.)), c(1000., 0.), "quadrant");
+    hit(snap_at(&mut s, c(0., -1001.)), c(0., -1000.), "quadrant");
+}

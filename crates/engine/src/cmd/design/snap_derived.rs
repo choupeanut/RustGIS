@@ -131,10 +131,9 @@ pub(super) fn centroid(rings: &[Vec<Coord>]) -> Option<Coord> {
 }
 
 /// The center and radius of a ring that is a circle on the map: [`CIRCLE_POINTS`] points, each
-/// within a thousandth of the mean distance from the ring's centroid, none far round the center
-/// from the next, and going once round it (a square, a triangle, a sliver, or a ring that winds
-/// twice is not a circle). A few points spread round the ring turn most rings down before it is
-/// walked.
+/// within a thousandth of the mean distance from its fitted center, none far round the center from
+/// the next, and going once round it (a square, a triangle, a sliver, or a ring that winds twice is
+/// not a circle). A few points spread round the ring turn most rings down before it is walked.
 pub(super) fn circle(ring: &[Coord]) -> Option<(Coord, f64)> {
     // Reject rings that are too short or far larger than any circle before scanning for duplicates.
     if ring.len() < *CIRCLE_POINTS.start() || ring.len() > *CIRCLE_POINTS.end() + 1 {
@@ -163,7 +162,7 @@ pub(super) fn circle(ring: &[Coord]) -> Option<(Coord, f64)> {
     if (0..24).any(|k| at(k).is_none_or(|p| (d2(p, c0).sqrt() - r0).abs() > 10.0 * ROUND * r0)) {
         return None;
     }
-    let (_, center) = ring_area(ring)?;
+    let center = fit_center(ring, c0, r0)?;
     let mean = ring.iter().map(|p| d2(*p, center).sqrt()).sum::<f64>() / n as f64;
     if !(mean.is_finite() && mean > 0.0) {
         return None;
@@ -189,6 +188,42 @@ fn through(a: Coord, b: Coord, c: Coord) -> Option<(Coord, f64)> {
     let (ux, uy) = ((cy * sb - by * sc) / den, (bx * sc - cx * sb) / den);
     let r = ux.hypot(uy);
     (den != 0.0 && r.is_finite() && r > 0.0).then_some((Coord::new(a.x + ux, a.y + uy), r))
+}
+
+/// Fits a circle center to `ring` by linear least squares around the initial estimate `(c0, r0)`.
+/// Unlike `ring_area`, this stays centered even when vertices are unevenly spaced around the ring.
+fn fit_center(ring: &[Coord], c0: Coord, r0: f64) -> Option<Coord> {
+    if ring.len() < 3 || !(r0.is_finite() && r0 > 0.0) {
+        return None;
+    }
+    let n = ring.len() as f64;
+    let (mut su, mut sv, mut sr) = (0.0, 0.0, 0.0);
+    for p in ring {
+        let (u, v) = ((p.x - c0.x) / r0, (p.y - c0.y) / r0);
+        su += u;
+        sv += v;
+        sr += u * u + v * v - 1.0;
+    }
+    let (mu, mv, mr) = (su / n, sv / n, sr / n);
+    let (mut sxx, mut sxy, mut syy, mut sxr, mut syr) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    for p in ring {
+        let (u, v) = ((p.x - c0.x) / r0, (p.y - c0.y) / r0);
+        let (du, dv) = (u - mu, v - mv);
+        let dr = (u * u + v * v - 1.0) - mr;
+        sxx += du * du;
+        sxy += du * dv;
+        syy += dv * dv;
+        sxr += du * dr;
+        syr += dv * dr;
+    }
+    let det = sxx * syy - sxy * sxy;
+    if !(det.is_finite() && sxx > 0.0 && syy > 0.0 && det > 1e-12 * sxx * syy) {
+        return None;
+    }
+    let dx = 0.5 * (syy * sxr - sxy * syr) / det * r0;
+    let dy = 0.5 * (sxx * syr - sxy * sxr) / det * r0;
+    let center = Coord::new(c0.x + dx, c0.y + dy);
+    (center.x.is_finite() && center.y.is_finite()).then_some(center)
 }
 
 /// The points east, north, west and south of `center` on a circle of `radius`.
@@ -270,6 +305,21 @@ mod tests {
         let mut padded = vec![short[0]; 3];
         padded.extend_from_slice(&short);
         assert!(circle(&padded).is_none());
+    }
+
+    #[test]
+    fn an_unevenly_spaced_round_ring_is_still_a_circle() {
+        let angles: [f64; 16] = [0., 30., 60., 90., 120., 150., 180., 210., 240., 255., 270., 285., 300., 315., 330., 345.];
+        let mut pts: Vec<Coord> = angles
+            .iter()
+            .map(|deg| {
+                let rad = deg.to_radians();
+                Coord::new(50. + 1000. * rad.cos(), -25. + 1000. * rad.sin())
+            })
+            .collect();
+        pts.push(pts[0]);
+        let (c, r) = circle(&pts).expect("unevenly spaced points on a circle should still match");
+        assert!((c.x - 50.).abs() < 1e-9 && (c.y + 25.).abs() < 1e-9 && (r - 1000.).abs() < 1e-9, "{c:?} {r}");
     }
 
     #[test]

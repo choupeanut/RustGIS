@@ -188,7 +188,7 @@ pub struct Snapping {
     /// The four points of a circle east, north, west and south of its center.
     #[serde(default = "on", skip_serializing_if = "is_on")]
     pub quadrant: bool,
-    /// The centroid of a polygon: a target in every polygon, so it starts off.
+    /// The centroid of a polygon, which can lie outside a concave one; a target that starts off.
     #[serde(default, skip_serializing_if = "is_off")]
     pub geometric_center: bool,
 }
