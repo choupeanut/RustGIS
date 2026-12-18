@@ -115,14 +115,22 @@ pub(crate) fn record(
     });
 }
 
-/// A placed label a frame's grid labels cover is taken out of the picture: it moves from placed to
-/// left out.
-pub(crate) fn covered(key: LabelKey) {
+/// Placed labels a frame's grid labels cover are taken out of the picture: they move from placed
+/// to left out in one pass.
+pub(crate) fn cover_all(keys: impl IntoIterator<Item = LabelKey>) {
     OPEN.with_borrow_mut(|open| {
         let Some(census) = open else { return };
-        if let Some(at) = census.placed.iter().position(|p| p.key == key) {
-            let gone = census.placed.remove(at);
-            census.left_out.push(CensusLeftOut { key, text: gone.text });
+        let gone: std::collections::HashSet<LabelKey> = keys.into_iter().collect();
+        if gone.is_empty() {
+            return;
+        }
+        let prev = std::mem::take(&mut census.placed);
+        for p in prev {
+            if gone.contains(&p.key) {
+                census.left_out.push(CensusLeftOut { key: p.key, text: p.text });
+            } else {
+                census.placed.push(p);
+            }
         }
     });
 }

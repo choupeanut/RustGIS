@@ -14311,7 +14311,7 @@ fn leave_out_over(
         ids.retain(|_| at.next().copied().unwrap_or(true));
     }
     if let Some(keys) = keys.filter(|k| k.len() == labels.len()) {
-        keys.iter().zip(&keep).filter(|(_, keep)| !**keep).for_each(|(key, _)| label_census::covered(*key));
+        label_census::cover_all(keys.iter().zip(&keep).filter(|(_, keep)| !**keep).map(|(key, _)| *key));
         let mut at = keep.iter();
         keys.retain(|_| at.next().copied().unwrap_or(true));
     }

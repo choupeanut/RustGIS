@@ -245,12 +245,18 @@ fn made(mut job: Job) -> ReportAhead {
     let notes = std::mem::take(&mut job.notes);
     let (result, said) = rustgis_render::shadows_said(|| count(job));
     match result {
-        Ok((answer, cut_names)) => {
+        Ok((answer, cut_names, off_map)) => {
             let mut all: Vec<Note> = notes.into_iter().chain(label_notices(said)).collect();
             if cut_names > 0 {
                 all.push(Note::loss(
                     LossCode::ChangedCut,
                     format!("{cut_names} label name(s) in the report were cut to {MOST_NAME_CHARS} characters"),
+                ));
+            }
+            if off_map > 0 {
+                all.push(Note::loss(
+                    LossCode::DroppedGeometry,
+                    format!("{off_map} placed label(s) had centres off the map and were left out of the placed list"),
                 ));
             }
             ReportAhead { answer: Ok(answer), said: all }
@@ -279,8 +285,8 @@ struct Name {
 }
 
 /// Draws the frame, and answers from what its placement did, together with how many listed names
-/// were cut to [`MOST_NAME_CHARS`] characters.
-fn count(job: Job) -> Result<(Value, usize), String> {
+/// were cut to [`MOST_NAME_CHARS`] characters and how many placed names had centres off the map.
+fn count(job: Job) -> Result<(Value, usize, usize), String> {
     let Job { mut map, layers, target, limit, placed, memory, .. } = job;
     drawn_alone(&mut map, None);
     if too_many_to_place(&map, None, memory)? {
@@ -314,7 +320,10 @@ fn count(job: Job) -> Result<(Value, usize), String> {
     let wanted_at: HashMap<u32, usize> = wanted.iter().enumerate().map(|(at, l)| (l.id, at)).collect();
     let mut names: BTreeMap<(usize, usize, u64), Name> = BTreeMap::new();
     let place_of = |key: LabelKey| wanted_at.get(&key.0).map(|&at| (at, key.2, key.1));
-    for p in &census.placed {
+    for (i, p) in census.placed.iter().enumerate() {
+        if i.is_multiple_of(1024) {
+            rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        }
         let Some(at) = place_of(p.key) else { continue };
         let name = names.entry(at).or_insert_with(|| Name { placed: None, moved: false, text: p.text.clone() });
         name.moved |= p.moved;
@@ -323,17 +332,25 @@ fn count(job: Job) -> Result<(Value, usize), String> {
             name.text = p.text.clone();
         }
     }
-    for l in &census.left_out {
+    for (i, l) in census.left_out.iter().enumerate() {
+        if i.is_multiple_of(1024) {
+            rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        }
         if let Some(at) = place_of(l.key) {
             names.entry(at).or_insert_with(|| Name { placed: None, moved: false, text: l.text.clone() });
         }
     }
     let mut counted = Vec::new();
+    let mut seen = 0usize;
     for (at, layer) in wanted.iter().enumerate() {
         for (class, c) in layer.labels.in_order().enumerate().filter(|(_, c)| c.visible) {
             let mine = names.range((at, class, 0)..=(at, class, u64::MAX));
             let (mut yes, mut no, mut moved) = (0usize, 0usize, 0usize);
             for (_, n) in mine {
+                if seen.is_multiple_of(1024) {
+                    rustgis_data::progress::check().map_err(|e| e.to_string())?;
+                }
+                seen += 1;
                 match n.placed {
                     Some(_) => {
                         yes += 1;
@@ -351,6 +368,7 @@ fn count(job: Job) -> Result<(Value, usize), String> {
         (layer.map(|l| l.name.clone()).unwrap_or_default(), layer.map_or(0, |l| l.id), class)
     };
     let mut cut_names = 0usize;
+    let mut off_map = 0usize;
     let mut cut = |text: &str| -> String {
         if text.chars().count() > MOST_NAME_CHARS {
             cut_names += 1;
@@ -362,7 +380,10 @@ fn count(job: Job) -> Result<(Value, usize), String> {
     let mut truncated = false;
     let mut unplaced = Vec::new();
     let mut listed_placed = Vec::new();
-    for (&(at, class, feature), n) in &names {
+    for (i, (&(at, class, feature), n)) in names.iter().enumerate() {
+        if i.is_multiple_of(1024) {
+            rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        }
         let (layer, layer_id, class) = name_of(at, class);
         match n.placed {
             None => {
@@ -381,6 +402,7 @@ fn count(job: Job) -> Result<(Value, usize), String> {
                 // A centre that can't be worked out (off the globe) is not listed, and said so.
                 let Some(c) = lonlat else {
                     truncated = true;
+                    off_map += 1;
                     continue;
                 };
                 listed_placed.push(json!({"layer": layer, "layerId": layer_id, "feature": feature, "class": class, "text": cut(&n.text), "at": [c.x, c.y]}));
@@ -392,5 +414,5 @@ fn count(job: Job) -> Result<(Value, usize), String> {
     if placed {
         answer["placed"] = Value::Array(listed_placed);
     }
-    Ok((answer, cut_names))
+    Ok((answer, cut_names, off_map))
 }
