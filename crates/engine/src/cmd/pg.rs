@@ -28,6 +28,7 @@ use crate::{CmdResult, CommandSpec as C, Session};
 pub(crate) const NOT_CONNECTED: &str = "connect to a PostGIS database first (Home › Add Data › Database…, Load for editing)";
 
 /// Why `pg.exportLayer` needs a connection first.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const NOT_CONNECTED_TO_EXPORT: &str = "connect to a PostGIS database first with pg.connect (or Home › Add Data › Database…)";
 
 /// Why `pg.exportLayer` isn't there in the browser.
@@ -558,6 +559,20 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<Work, String> {
                 "{}: the layer needs more memory than an export to PostGIS may take; filter it or clip it first (Make Layer From Selected Features), then export that layer",
                 layer.name
             );
+            // The system is known without the rows, so a layer PostGIS couldn't be told about is
+            // refused before a streamed one is read whole.
+            let srid_of = |ds: &rustgis_data::Dataset| {
+                let crs = ds.coord_crs();
+                match i32::from(crs.epsg()) {
+                    0 => Err(format!(
+                        "{}: its coordinate system ({}) has no EPSG code, so PostGIS can't be told which it is; reproject the layer to one that has (Reproject Layer) and export that",
+                        layer.name,
+                        crs.label()
+                    )),
+                    srid => Ok(srid),
+                }
+            };
+            srid_of(&layer.dataset)?;
             let budget = rustgis_data::memory::planned(256 << 20, usize::try_from(16u64 << 30).unwrap_or(usize::MAX), 1) as u64;
             let (mut ds, unreadable) = if layer.is_streamed() {
                 let (read, unreadable) = layer.load_all_counted_up_to(budget, &refusal)?;
@@ -567,15 +582,7 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<Work, String> {
             };
             let query = rustgis_data::export::filter_dataset(&mut ds, layer.definition_query.as_deref())
                 .map_err(|e| e.with_context(&layer.name))?;
-            let crs = ds.coord_crs();
-            let srid = i32::from(crs.epsg());
-            if srid == 0 {
-                return Err(format!(
-                    "{}: its coordinate system ({}) has no EPSG code, so PostGIS can't be told which it is; reproject the layer to one that has (Reproject Layer) and export that",
-                    layer.name,
-                    crs.label()
-                ));
-            }
+            let srid = srid_of(&ds)?;
             let into = postgis::ExportTarget { schema: &schema, table: &table, replace, srid };
             let done = postgis::export_new_table(&conn, &ds, &into).map_err(|e| e.with_context(&label))?;
             let mut notes = Notes::new();
@@ -638,6 +645,77 @@ mod tests {
         for bad in [json!({}), json!({"host": " "}), json!({"host": "h", "sslmode": "bogus"}), json!({"connection": "mysql://u@h/db"})] {
             assert!(super::connection_param(&bad).is_err(), "{bad}");
         }
+    }
+
+    fn names(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+    }
+
+    #[test]
+    fn the_field_name_notice_counts_lists_and_caps_the_names() {
+        let one = super::renamed_text("Parcels", "public.parcels", &names(&[("Lot No", "lot_no")]));
+        assert_eq!(one, "Parcels: 1 field name was changed to fit PostgreSQL in public.parcels: Lot No to lot_no");
+        let two = super::renamed_text("Parcels", "public.parcels", &names(&[("A", "a_"), ("B", "b_")]));
+        assert!(two.contains("2 field names were changed") && two.ends_with("A to a_, B to b_"), "{two}");
+        // Twelve names: ten are listed, and the rest are counted.
+        let many: Vec<(String, String)> = (0..12).map(|i| (format!("F{i}"), format!("f{i}_"))).collect();
+        let text = super::renamed_text("L", "s.t", &many);
+        assert!(text.contains("12 field names were changed"), "{text}");
+        assert!(text.contains("F9 to f9_") && !text.contains("F10"), "{text}");
+        assert!(text.ends_with(", and 2 more"), "{text}");
+        // Exactly ten are all listed, with no "more".
+        let ten = super::renamed_text("L", "s.t", &many[..10]);
+        assert!(!ten.contains("more") && ten.contains("F9 to f9_"), "{ten}");
+        // A name with a line break or a control character is shown flat.
+        let odd = super::renamed_text("L", "s.t", &names(&[("a\nb", "a_b")]));
+        assert!(!odd.contains('\n'), "{odd:?}");
+    }
+
+    fn reading(database: &str, table: &str, edit: bool) -> rustgis_map::Layer {
+        let ds = rustgis_data::Dataset::new("L", rustgis_data::GeometryType::Point, Vec::new());
+        let mut layer = rustgis_map::Layer::new(1, ds);
+        let origin = rustgis_map::source::PostgisOrigin { database: database.into(), table: table.into(), family: None, crs: None };
+        if edit {
+            layer.postgis = Some(rustgis_map::source::PostgisEdit {
+                origin,
+                key: "id".into(),
+                srid: 4326,
+                writable: true,
+                condition: None,
+                limit: 0,
+                versions: Default::default(),
+            });
+        } else {
+            let mut source = rustgis_map::source::SourceLayer::default();
+            source.postgis = Some(origin);
+            layer.source = Some(source);
+        }
+        layer
+    }
+
+    #[test]
+    fn a_layer_is_said_to_read_the_table_it_was_loaded_or_read_from() {
+        const DB: &str = "postgres:host=h dbname=gis";
+        for edit in [true, false] {
+            // A bare name is in the public schema; the schema and the case don't matter.
+            assert!(super::reads_table(&reading(DB, "parcels", edit), DB, "public", "parcels"), "edit {edit}");
+            assert!(super::reads_table(&reading(DB, "parcels", edit), DB, "PUBLIC", "Parcels"), "edit {edit}");
+            assert!(super::reads_table(&reading(DB, "Gis.Parcels", edit), DB, "gis", "parcels"), "edit {edit}");
+            // The column of a table with several geometry columns is no part of its name.
+            assert!(super::reads_table(&reading(DB, "gis.parcels:centroid", edit), DB, "gis", "parcels"), "edit {edit}");
+            assert!(super::reads_table(&reading(DB, "parcels:geom", edit), DB, "public", "parcels"), "edit {edit}");
+            // Another table, another schema, or another database is not it.
+            assert!(!super::reads_table(&reading(DB, "gis.parcels", edit), DB, "public", "parcels"), "edit {edit}");
+            assert!(!super::reads_table(&reading(DB, "parcels", edit), DB, "public", "parcels_copy"), "edit {edit}");
+            assert!(!super::reads_table(&reading(DB, "gis.parcels:geom", edit), DB, "gis", "geom"), "edit {edit}");
+            assert!(
+                !super::reads_table(&reading("postgres:host=other dbname=gis", "parcels", edit), DB, "public", "parcels"),
+                "edit {edit}"
+            );
+        }
+        // A layer that reads no database reads no table.
+        let plain = rustgis_map::Layer::new(2, rustgis_data::Dataset::new("P", rustgis_data::GeometryType::Point, Vec::new()));
+        assert!(!super::reads_table(&plain, DB, "public", "parcels"));
     }
 
     /// Without a connection the export is refused, naming `pg.connect`, with nothing changed.

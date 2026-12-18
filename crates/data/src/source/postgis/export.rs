@@ -86,7 +86,10 @@ fn column_type(ty: FieldType) -> &'static str {
 /// `id` or the geometry's `geom`), and each name that had to change, as (the field's, the
 /// column's). `reserved` holds the server's reserved words, in lower case.
 pub fn export_columns(fields: &[Field], reserved: &HashSet<String>) -> (Vec<String>, Vec<(String, String)>) {
-    let mut used: HashSet<String> = ["id", "geom"].iter().map(|s| (*s).to_string()).collect();
+    // The key and geometry columns are ours, and a table has system columns of its own that no
+    // column of the same name can be made beside (the names are lowercased first, so these match).
+    let mut used: HashSet<String> =
+        ["id", "geom", "xmin", "xmax", "cmin", "cmax", "ctid", "tableoid"].iter().map(|s| (*s).to_string()).collect();
     let (mut columns, mut renamed) = (Vec::with_capacity(fields.len()), Vec::new());
     for field in fields {
         let mut base: String =
@@ -182,8 +185,8 @@ fn insert_sql(schema: &str, table: &str, columns: &[(String, &str)], rows: usize
 /// Writes `ds`, whose coordinates are in the system with EPSG code `target.srid`, to the new
 /// table `target` names, within one transaction: the table with an integer primary key `id`, the
 /// layer's fields and a geometry column `geom`, its rows, and a GiST index on `geom`. A name
-/// taken is refused unless `target.replace`, which drops a table that holds a geometry column
-/// (never with `CASCADE`: a view that uses it stops the drop) and makes the new one. Needs a
+/// taken is refused unless `target.replace`, which drops an ordinary table that holds a geometry
+/// column (never a partitioned table, and never with `CASCADE`: a view that uses it stops the drop) and makes the new one. Needs a
 /// connection from [`super::connect_writable`]. Cancel stops it between batches of rows and
 /// leaves nothing; the index is built in one statement with no check for Cancel.
 pub fn export_new_table(conn: &Conn, ds: &Dataset, target: &ExportTarget<'_>) -> Result<Exported> {
@@ -220,10 +223,15 @@ pub fn export_new_table(conn: &Conn, ds: &Dataset, target: &ExportTarget<'_>) ->
     }
     let (geometry, multi) = geometry_column(ds);
     let (schema, table, srid) = (target.schema, target.table, target.srid);
-    conn.once(|c| {
+    conn.once("export", |c| {
         let mut t = c.build_transaction().start()?;
         if t.query_opt("SELECT 1 FROM pg_namespace WHERE nspname = $1", &[&schema])?.is_none() {
             return Ok(Err(DataError::Format(format!("the schema '{schema}' doesn't exist"))));
+        }
+        if t.query_opt("SELECT 1 FROM pg_extension WHERE extname = 'postgis'", &[])?.is_none() {
+            return Ok(Err(DataError::Format(
+                "this database has no PostGIS extension, so it has no geometry column to write: run CREATE EXTENSION postgis in it first, or export to a database that has it".into(),
+            )));
         }
         let taken = t.query_opt(
             "SELECT c.relkind::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2",
@@ -237,7 +245,8 @@ pub fn export_new_table(conn: &Conn, ds: &Dataset, target: &ExportTarget<'_>) ->
                     "{schema}.{table} already exists, so nothing was exported; give another table name, or \"replace\": true to drop it and write the layer in its place"
                 ))));
             }
-            let spatial = matches!(kind.as_str(), "r" | "p")
+            // An ordinary table only: dropping a partitioned table drops its partitions with it.
+            let spatial = kind == "r"
                 && t.query_opt(
                     "SELECT 1 FROM geometry_columns WHERE f_table_schema = $1 AND f_table_name = $2 \
                      UNION ALL SELECT 1 FROM geography_columns WHERE f_table_schema = $1 AND f_table_name = $2 LIMIT 1",
@@ -339,6 +348,23 @@ mod tests {
         let (columns, _) = export_columns(&names(&["x", "X", "x_", "x_2"]), &reserved());
         let unique: HashSet<&String> = columns.iter().collect();
         assert_eq!(unique.len(), 4, "{columns:?}");
+    }
+
+    #[test]
+    fn names_postgresql_takes_as_they_are_are_not_changed() {
+        let (columns, renamed) = export_columns(&names(&["name", "n", "x", "born_on", "seen2", "_ok"]), &reserved());
+        assert_eq!(columns, ["name", "n", "x", "born_on", "seen2", "_ok"]);
+        assert!(renamed.is_empty(), "{renamed:?}");
+    }
+
+    #[test]
+    fn a_field_never_takes_a_system_column_s_name() {
+        // A table has these of its own, so a column called one can't be made.
+        let (columns, renamed) = export_columns(&names(&["xmin", "XMAX", "ctid", "tableoid", "cmin", "Cmax", "xmin_"]), &HashSet::new());
+        assert_eq!(&columns[..6], ["xmin_", "xmax_", "ctid_", "tableoid_", "cmin_", "cmax_"]);
+        assert_eq!(columns[6], "xmin__", "{columns:?}");
+        assert_eq!(renamed.len(), 7);
+        assert_eq!(renamed[0], ("xmin".to_string(), "xmin_".to_string()));
     }
 
     #[test]

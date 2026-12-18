@@ -464,7 +464,12 @@ fn postgis_export_layer_round_trips_live() {
     let table = live.tables[0].clone();
     let mut s = live.session();
     squares(&mut s, "Squares", "name", &["a", "b", "c"]);
+    let mark = s.notice_mark();
     let r = s.run("pg.exportLayer", &json!({"layer": "Squares", "table": table})).unwrap();
+    // Names PostgreSQL takes as they are are not changed, and nothing says so.
+    assert_eq!(r["renamed"], json!([]), "{r}");
+    let changed = s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ChangedFieldName)).count();
+    assert_eq!(changed, 0, "{:?}", s.notices_since(mark).iter().map(|n| &n.text).collect::<Vec<_>>());
     assert_eq!((r["features"].as_u64(), r["replaced"].as_bool()), (Some(3), Some(false)), "{r}");
     let indexed: i64 = live
         .db
@@ -561,19 +566,34 @@ fn postgis_export_layer_failing_halfway_creates_nothing_live() {
     assert_eq!(live.count(&kept), 2, "the table that was there stays");
 }
 
-/// A cancelled export creates nothing: this is the export `long_commands` leaves out of its
-/// cancellation sweep for want of a database.
+/// An export cancelled at each of its checks in turn creates nothing, whether it stops before the
+/// transaction or after the table was made and its rows went in (the rollback): the export
+/// `long_commands` leaves out of its cancellation sweep for want of a database.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 #[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
-fn postgis_export_layer_cancelled_creates_nothing_live() {
+fn postgis_export_layer_cancelled_at_each_check_creates_nothing_live() {
+    use rustgis_engine::analysis::control::Control;
     let Some(mut live) = ExportDb::open(&["export_cancel"]) else { return };
     let table = live.tables[0].clone();
     let mut s = live.session();
     squares(&mut s, "Squares", "name", &["a", "b", "c"]);
-    let run = rustgis_engine::cmd::exports::export_start(&mut s, "pg.exportLayer", &json!({"layer": "Squares", "table": table})).unwrap();
-    let control = rustgis_engine::analysis::control::Control::new();
-    control.cancel();
-    assert!(run.run(&control).err().unwrap().contains("was cancelled"));
-    assert!(!live.exists(&table));
+    let params = json!({"layer": "Squares", "table": table});
+    let start = |s: &mut rustgis_engine::Session| rustgis_engine::cmd::exports::export_start(s, "pg.exportLayer", &params).unwrap();
+    // An uncancelled run counts the checks. The last of them comes after CREATE TABLE and the
+    // rows, so cancelling there is what rolls the transaction back.
+    let counting = Control::cancelled_at_look(u64::MAX);
+    start(&mut s).run(&counting).unwrap();
+    let checks = counting.looked();
+    assert!(checks >= 2, "the export looks for Cancel before the transaction and while it writes: {checks}");
+    live.db.batch_execute(&format!("DROP TABLE public.\"{table}\"")).unwrap();
+    for n in 1..=checks {
+        let control = Control::cancelled_at_look(n);
+        let e = start(&mut s).run(&control).err().unwrap_or_else(|| panic!("cancelled at check {n} of {checks}: it finished"));
+        assert!(e.contains("was cancelled"), "check {n}: {e}");
+        assert!(!live.exists(&table), "a table is left after Cancel at check {n} of {checks}");
+    }
+    // Nothing was left in the way: the same export runs through.
+    assert!(start(&mut s).run(&Control::new()).is_ok());
+    assert_eq!(live.count(&table), 3);
 }

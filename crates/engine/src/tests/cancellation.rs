@@ -207,7 +207,7 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         ),
         (
             "pg.exportLayer",
-            "swept against a live database in postgis_export_layer_cancelled_creates_nothing_live: it needs a PostGIS connection",
+            "not swept here: it needs a PostGIS connection. postgis_export_layer_cancelled_at_each_check_creates_nothing_live (#[ignore]d, run by hand against a database with RUSTGIS_TEST_POSTGIS; CI has none) cancels it at each check in turn",
         ),
     ];
     for (command, why) in exempt {

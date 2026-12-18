@@ -297,8 +297,9 @@ impl Conn {
     }
 
     /// Runs `f` once, without the reconnect of [`Conn::with`]: a write that failed when the connection
-    /// dropped may have been committed, so it must not run again on a new one.
-    fn once<T>(&self, f: impl FnOnce(&mut postgres::Client) -> std::result::Result<T, postgres::Error>) -> Result<T> {
+    /// dropped may have been committed, so it must not run again on a new one. `during` is what
+    /// the connection dropped in ("save", "export").
+    fn once<T>(&self, during: &str, f: impl FnOnce(&mut postgres::Client) -> std::result::Result<T, postgres::Error>) -> Result<T> {
         let mut lease = self.lease()?;
         let client = &mut lease.client.as_mut().ok_or_else(|| DataError::Format("not connected".into()))?.client;
         let r = f(client);
@@ -307,7 +308,7 @@ impl Conn {
         match r {
             Ok(v) => Ok(v),
             Err(_) if dropped => {
-                Err(DataError::Format("the connection dropped during the save: it may have been saved, so check the table".into()))
+                Err(DataError::Format(format!("the connection dropped during the {during}: it may have been saved, so check the table")))
             }
             Err(e) => Err(redacted(&self.config, err(e))),
         }
@@ -1886,7 +1887,7 @@ impl PostgisSource {
         let rel = format!("{}.{}", ident(&self.table.schema), ident(&self.table.name));
         let column = ident(&self.table.column);
         let key_field = fields.iter().position(|f| f.name == key);
-        let outcome = self.conn.once(|c| {
+        let outcome = self.conn.once("save", |c| {
             let mut t = c.build_transaction().isolation_level(postgres::IsolationLevel::ReadCommitted).start()?;
             // The table's columns: their types, whether they are computed, and whether they have
             // a default.
