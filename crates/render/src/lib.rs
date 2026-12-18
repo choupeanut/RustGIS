@@ -22,6 +22,7 @@ mod gradient_fill;
 mod guide_labels;
 mod held_selection;
 mod inverted;
+mod label_census;
 mod label_line;
 mod label_places;
 pub mod layout;
@@ -54,6 +55,7 @@ pub mod terrain;
 pub mod testing;
 mod text;
 mod value_mask;
+pub use label_census::{CensusLeftOut, CensusPlaced, LabelCensus, label_census};
 pub use label_line::CALLOUT_DOT;
 pub use text::CALLOUT_WIDTH;
 mod frame_cache;
@@ -11886,6 +11888,8 @@ struct Placement {
     labels: Vec<PlacedLabel>,
     unplaced: Vec<PlacedLabel>,
     unplaced_layers: Vec<u32>,
+    /// The key of each label in `unplaced`, run alongside it.
+    unplaced_keys: Vec<rustgis_map::LabelKey>,
     /// The key of each placed label, and the place it took.
     keys: Vec<(rustgis_map::LabelKey, rustgis_map::LockedPlace)>,
     line_anchors: Vec<(rustgis_map::LabelKey, Coord)>,
@@ -12216,6 +12220,15 @@ fn place_labels_with_previews(
 ) -> Placement {
     let mut cands: Vec<Candidate> = cands.into_iter().map(Into::into).collect();
     cands.sort_by(placed_first);
+    // A census (#4883) counts what is left out too, whatever View Unplaced shows, and the labels
+    // past those a placement reads, which it has no room for.
+    let counting = label_census::active();
+    let show_unplaced = show_unplaced || counting;
+    let unreached: Vec<_> = if counting && cands.len() > MOST_HEADS {
+        cands.split_off(MOST_HEADS).into_iter().map(|c| (c.key, c.label.text)).collect()
+    } else {
+        Vec::new()
+    };
     // Repel (#4528): where the labels of classes that move theirs apart start, and every point
     // they keep off. A lock replays its labels where they were.
     let mut repelled = if locked { Repelled::default() } else { Repelled::of(&cands) };
@@ -12226,8 +12239,14 @@ fn place_labels_with_previews(
         let (text, icon) = label_boxes(l);
         text.iter().chain(&icon).for_each(|b| grid.insert(*b));
     }
-    let mut out =
-        Placement { labels: fixed, unplaced: Vec::new(), unplaced_layers: Vec::new(), keys: Vec::new(), line_anchors: Vec::new() };
+    let mut out = Placement {
+        labels: fixed,
+        unplaced: Vec::new(),
+        unplaced_layers: Vec::new(),
+        unplaced_keys: Vec::new(),
+        keys: Vec::new(),
+        line_anchors: Vec::new(),
+    };
     let outside = |b: &[f32; 4]| b[2] < 0.0 || b[3] < 0.0 || b[0] > w || b[1] > h;
     let (mut searches, mut spots) = (MAX_CALLOUT_SEARCHES, MAX_CALLOUT_SPOTS);
     // Same work bound as 20,000 heads with eight positions, shared across all bands.
@@ -12489,7 +12508,7 @@ fn place_labels_with_previews(
                 if repel.is_some() {
                     repelled.crowded.insert(key);
                 }
-                if show_unplaced && has_text && unplaced.len() < 2000 && pending.is_none() {
+                if show_unplaced && has_text && unplaced.len() < label_census::preview_room(MOST_HEADS) && pending.is_none() {
                     pending = Some((key, grouped, PlacedLabel { color: UNPLACED, halo: Some(halo_for(UNPLACED)), icon: None, ..l }));
                 }
                 continue;
@@ -12534,6 +12553,7 @@ fn place_labels_with_previews(
         {
             unplaced.push(preview);
             out.unplaced_layers.push(key.0);
+            out.unplaced_keys.push(key);
             repelled.unplaced.push(key);
         }
     }
@@ -12543,6 +12563,11 @@ fn place_labels_with_previews(
     #[cfg(test)]
     let looks = looks.min(LINE_LOOKS.get());
     draw_to_letters(&mut out, looks, w, h);
+    if counting {
+        let fixed = out.labels.len().saturating_sub(out.keys.len());
+        let left_out = out.unplaced_keys.iter().copied().zip(out.unplaced.iter().map(|l| l.text.clone()));
+        label_census::record(&out.labels, fixed, out.keys.iter().map(|(k, p)| (*k, p.callout.is_some())), left_out, unreached);
+    }
     out
 }
 
@@ -12944,6 +12969,8 @@ impl Repelled {
         out.unplaced.retain(|_| keep.next().copied().unwrap_or(true));
         let mut keep = shown.iter();
         out.unplaced_layers.retain(|_| keep.next().copied().unwrap_or(true));
+        let mut keep = shown.iter();
+        out.unplaced_keys.retain(|_| keep.next().copied().unwrap_or(true));
         for ((s, by), back) in part.iter().zip(moved).zip(back) {
             if back {
                 continue;
@@ -12951,9 +12978,10 @@ impl Repelled {
             let mut l = s.label.clone();
             l.collide.callout = None;
             let Some(repel::Spot { by: [dx, dy], lines, routes }) = by else {
-                if show_unplaced && !l.text.is_empty() && out.unplaced.len() < 2000 {
+                if show_unplaced && !l.text.is_empty() && out.unplaced.len() < label_census::preview_room(MOST_HEADS) {
                     out.unplaced.push(PlacedLabel { color: UNPLACED, halo: Some(halo_for(UNPLACED)), icon: None, ..l });
                     out.unplaced_layers.push(s.key.0);
+                    out.unplaced_keys.push(s.key);
                 }
                 continue;
             };
@@ -14262,6 +14290,7 @@ fn leave_out_over(
         ids.retain(|_| at.next().copied().unwrap_or(true));
     }
     if let Some(keys) = keys.filter(|k| k.len() == labels.len()) {
+        keys.iter().zip(&keep).filter(|(_, keep)| !**keep).for_each(|(key, _)| label_census::covered(*key));
         let mut at = keep.iter();
         keys.retain(|_| at.next().copied().unwrap_or(true));
     }
@@ -25233,6 +25262,8 @@ mod obstacle_labels_tests;
 #[cfg(test)]
 mod stack_labels_tests;
 
+#[cfg(test)]
+mod label_census_tests;
 #[cfg(test)]
 mod label_priority_tests;
 

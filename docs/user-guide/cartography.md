@@ -1320,6 +1320,27 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   most that length back to its feature (to its box: the line to an underline may be a little longer).
   A name moved by hand about as far as its class's callouts reach may lose its underline, as the
   annotation's lines keep to that length.
+- **Report** (`labels.report`, for scripts and agents; no button) says which names the map placed and
+  which it left out, by layer and class, without changing the project: it leaves no Undo step and
+  doesn't mark the project as changed. It places the labels as the view draws them, at the map
+  window's size or at `width` and `height` pixels, or, with `layout` (and `frame`, else the layout's
+  first map frame), as that frame draws them, at the frame's own scale, turn and size and with its
+  grid's labels taking out the names they cover. `layer` (one or a list) narrows it; with none,
+  every visible layer whose labels are on. The answer has `layers` (for each class: `placed`,
+  `unplaced`, and `moved`, the placed names a callout or repel put away from their feature), and
+  `unplaced`, the names left out with the layer, the feature's `_id`, the class and the text, up to
+  `limit` (100; at most 2000), with `truncated` true when more were left out than listed. `"placed": true`
+  adds the placed names with their centres in longitude/latitude. A name is one feature's label of
+  one class, and counts as placed when any of its repeats along a line is. The names of a tile
+  style, graphics text and the graticule are not counted, nor are those removed as duplicates; a
+  name over 200 characters is cut in the list. The map's lock and pause are followed (labels
+  paused is an error: there is nothing to count). A frame of a layer read in place is refused
+  (load it whole first). Example:
+  `labels.report={"layout": "A1", "frame": "Map", "layer": "Municipalities", "limit": 100}` answers, say,
+  `{"layers": [{"layer": "Municipalities", "class": "Default", "placed": 612, "unplaced": 241, "moved": 18}],
+  "unplaced": [{"layer": "Municipalities", "feature": 3106200, "class": "Default", "text": "Belo Horizonte"}],
+  "truncated": true}`. In the app the labels are placed on a thread of its own, with progress and
+  **Cancel**; the answer is the map as it was when the command was asked.
 - **Label classes** label different features differently, such as large cities in larger text.
   Each class has a SQL clause choosing its features, and its own field, text symbol, placement
   and visibility range. Each class labels every feature its clause matches, the **Default**
