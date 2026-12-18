@@ -2942,9 +2942,10 @@ fn snap(s: &mut Session, p: &Json) -> CmdResult {
 ///
 /// Point features and MultiPoint members are vertex targets only, never edges or line ends.
 /// The nearest of the points (every kind but an edge) wins, whatever its kind, and any of them beats
-/// an edge. Equal distances go to the first found: within one feature the kinds come in the order
-/// end, vertex, midpoint, circle center, quadrant, centroid; between features the original layer, row
-/// and member order decides; and crossings, found once every feature has been looked at, come last.
+/// an edge. Equal distances go to the first found: within each path the kinds come in the order end,
+/// vertex, midpoint, followed for polygons by circle center, quadrant, centroid; between features
+/// the original layer, row and member order decides; and crossings, found once every feature has
+/// been looked at, come last.
 pub fn snap_at(s: &mut Session, c: Coord) -> Option<(Coord, &'static str)> {
     snap_except(s, c, None)
 }
@@ -3008,7 +3009,14 @@ fn snap_excluding(
         for (row, g) in l.projected_cache().iter().enumerate() {
             let Some(g) = g.as_ref().filter(|_| skip != Some((id, row))) else { continue };
             // Its box as kept with the projected shape: a snap asks on every pointer move.
-            if !boxes.get(row).copied().unwrap_or_else(|| g.extent()).padded(0.0, tol).contains(m) {
+            // A circle's quadrant points can lie slightly outside its vertices' box.
+            let box_ = boxes.get(row).copied().unwrap_or_else(|| g.extent());
+            let pad = if sn.quadrant && matches!(g, Geometry::Polygon(_)) {
+                tol + snap_derived::quadrant_reach(box_.width(), box_.height())
+            } else {
+                tol
+            };
+            if !box_.padded(0.0, pad).contains(m) {
                 continue;
             }
             of.set((id, row));

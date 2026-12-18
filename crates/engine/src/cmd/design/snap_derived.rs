@@ -136,6 +136,19 @@ pub(super) fn centroid(rings: &[Vec<Coord>]) -> Option<Coord> {
 /// twice is not a circle). A few points spread round the ring turn most rings down before it is
 /// walked.
 pub(super) fn circle(ring: &[Coord]) -> Option<(Coord, f64)> {
+    // Reject rings that are too short or far larger than any circle before scanning for duplicates.
+    if ring.len() < *CIRCLE_POINTS.start() || ring.len() > *CIRCLE_POINTS.end() + 1 {
+        return None;
+    }
+    let deduped: Vec<Coord>;
+    let ring = if ring.windows(2).any(|w| w.first() == w.get(1)) {
+        let mut unique = ring.to_vec();
+        unique.dedup();
+        deduped = unique;
+        deduped.as_slice()
+    } else {
+        ring
+    };
     let ring = match (ring.first(), ring.last()) {
         (Some(f), Some(l)) if ring.len() > 1 && f == l => ring.get(..ring.len() - 1)?,
         _ => ring,
@@ -188,6 +201,20 @@ pub(super) fn quadrants(center: Coord, radius: f64) -> [Coord; 4] {
     ]
 }
 
+/// How far a circle's quadrant point can lie outside its vertices' bounding box: each step turns at
+/// most 45° (`turn.abs() <= dot`), so a vertex sits within 22.5° of each axis and every point stays
+/// within [`ROUND`] of the radius.
+pub(super) fn quadrant_reach(width: f64, height: f64) -> f64 {
+    let span = width.min(height);
+    if span.is_finite() && span > 0.0 {
+        // Worst-case overshoot over the smallest axis span:
+        // (1 - (1 - ROUND) * cos(PI/8)) / (2 * (1 - ROUND) * cos(PI/8)) ≈ 0.0417.
+        span * 0.05
+    } else {
+        0.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,6 +255,21 @@ mod tests {
         assert_eq!(twice.len(), 129);
         assert!(circle(&twice).is_none());
         assert!(circle(&ring(128, 10., (0., 0.))).is_some());
+    }
+
+    #[test]
+    fn a_round_ring_with_repeated_consecutive_points_is_still_a_circle() {
+        // Repeating the starting vertex enough times to land on index n/3 still resolves the circle.
+        let base = ring(24, 10., (5., 7.));
+        let mut repeated = vec![base[0]; 12];
+        repeated.extend_from_slice(&base);
+        let (c, r) = circle(&repeated).expect("consecutive duplicates should not reject a circle");
+        assert!((c.x - 5.).abs() < 1e-9 && (c.y - 7.).abs() < 1e-9 && (r - 10.).abs() < 1e-9, "{c:?} {r}");
+        // A ring with fewer than 16 distinct points stays rejected even when padded with duplicates.
+        let short = ring(15, 10., (0., 0.));
+        let mut padded = vec![short[0]; 3];
+        padded.extend_from_slice(&short);
+        assert!(circle(&padded).is_none());
     }
 
     #[test]

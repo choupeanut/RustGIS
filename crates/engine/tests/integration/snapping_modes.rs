@@ -246,3 +246,26 @@ fn long_diagonals_far_from_the_pointer_do_not_hide_a_crossing() {
     only(&mut s, &["intersection"]);
     hit(snap_at(&mut s, c(0.5, 0.5)), c(0., 0.), "intersection");
 }
+
+/// A phase-shifted circle's quadrant points lie outside its vertices' bounding box and are still
+/// found within the snapping tolerance.
+#[test]
+fn a_rotated_circle_snaps_to_quadrants_beyond_its_vertex_box() {
+    let n = 16;
+    let r = 1000.;
+    let shift = std::f64::consts::PI / n as f64;
+    let mut points: Vec<Coord> = (0..n)
+        .map(|i| {
+            let a = i as f64 * std::f64::consts::TAU / n as f64 + shift;
+            c(r * a.cos(), r * a.sin())
+        })
+        .collect();
+    points.extend(points.first().copied());
+    let mut s = session(vec![Geometry::Polygon(vec![vec![points]])]);
+    only(&mut s, &["quadrant"]);
+    // Vertex max x is 1000 * cos(PI/16) ≈ 980.785, well inside the east quadrant at 1000 even with tol=2.
+    hit(snap_at(&mut s, c(1000., 0.)), c(1000., 0.), "quadrant");
+    hit(snap_at(&mut s, c(0., 1001.)), c(0., 1000.), "quadrant");
+    hit(snap_at(&mut s, c(-1001., 0.)), c(-1000., 0.), "quadrant");
+    hit(snap_at(&mut s, c(0., -1001.)), c(0., -1000.), "quadrant");
+}
