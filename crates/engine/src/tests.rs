@@ -17127,6 +17127,91 @@ fn scopeguard_remove(path: &std::path::Path) -> impl Drop + use<'_> {
     Remove(path.to_path_buf())
 }
 
+/// Exploratory Analysis, Data Engineering and Domains answer from the features read for the view
+/// of a layer read in place, and say how many of the layer's they looked at (#4940). A layer read
+/// in full or loaded whole says nothing.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn explore_profile_and_domain_on_a_streamed_layer_say_how_much_they_looked_at() {
+    let path = grid_fgb("exploreprofile", 50);
+    let _file = scopeguard_remove(&path);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap();
+    let layer = s.map().layers[0].id;
+    let v = view_of(&mut s, rustgis_geom::Extent::new(0.0, 0.0, 60.0, 40.0));
+    crate::render::render_png(s.map_mut(), &v).unwrap();
+    let read = s.map().layer(layer).unwrap().dataset.features.len();
+    assert!(read > 0 && read < 2500, "part of the layer is read: {read}");
+    let commands = [
+        ("data.explore", json!({"layer": layer}), "analyzed"),
+        ("data.profile", json!({"layer": layer}), "analyzed"),
+        ("data.domain", json!({"layer": layer, "field": "x", "min": -200, "max": 200}), "checked"),
+    ];
+    for (command, params, verb) in &commands {
+        let mark = s.notice_mark();
+        s.run(command, params).unwrap_or_else(|e| panic!("{command}: {e}"));
+        let notices: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert_eq!(notices.len(), 1, "{command}: {notices:?}");
+        assert!(
+            notices[0].contains("exploreprofile")
+                && notices[0].contains(&format!("only {read} of its 2500 features read for the view were {verb}"))
+                && notices[0].contains("layer.loadAll"),
+            "{command}: {notices:?}"
+        );
+    }
+    // A refused call says what refused it and nothing of the part read.
+    let mark = s.notice_mark();
+    assert!(s.run("data.explore", &json!({"layer": layer, "fields": ["nothere"]})).is_err());
+    assert!(s.notices_since(mark).iter().all(|n| !n.text.contains("were analyzed")), "{:?}", s.notices_since(mark));
+    // All of it read for the view, or loaded whole: answered, and nothing said.
+    let v = view_of(&mut s, rustgis_geom::Extent::new(-180.0, -80.0, 180.0, 80.0));
+    crate::render::render_png(s.map_mut(), &v).unwrap();
+    assert_eq!(s.map().layer(layer).unwrap().dataset.features.len(), 2500);
+    for loaded in [false, true] {
+        if loaded {
+            s.run("layer.loadAll", &json!({"layer": layer})).unwrap();
+        }
+        for (command, params, _) in &commands {
+            let mark = s.notice_mark();
+            s.run(command, params).unwrap_or_else(|e| panic!("{command}: {e}"));
+            assert!(s.notices_since(mark).is_empty(), "{command} (loaded {loaded}): {:?}", s.notices_since(mark));
+        }
+    }
+    // A streamed layer whose total count isn't known reports the read count and that there may be more.
+    let unknown_id = s.map().layers.iter().map(|l| l.id).max().unwrap_or(0) + 1;
+    let mut unknown = rustgis_map::Layer::new_streamed(unknown_id, rustgis_map::source::SourceLayer::default());
+    unknown.name = "mystery".into();
+    unknown.dataset.fields.push(rustgis_data::Field::new("x", rustgis_data::FieldType::Integer));
+    s.map_mut().layers.push(unknown);
+    let unknown_commands = [
+        ("data.explore", json!({"layer": unknown_id}), "analyzed"),
+        ("data.profile", json!({"layer": unknown_id}), "analyzed"),
+        ("data.domain", json!({"layer": unknown_id, "field": "x", "min": -200, "max": 200}), "checked"),
+    ];
+    for (command, params, verb) in &unknown_commands {
+        let mark = s.notice_mark();
+        s.run(command, params).unwrap_or_else(|e| panic!("{command}: {e}"));
+        let notices: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert_eq!(notices.len(), 1, "{command}: {notices:?}");
+        assert!(
+            notices[0].contains("mystery")
+                && notices[0].contains(&format!("0 features read for the view were {verb}; its total isn't known, so there may be more"))
+                && notices[0].contains("layer.loadAll"),
+            "{command}: {notices:?}"
+        );
+    }
+    s.run("layer.definitionQuery", &json!({"layer": unknown_id, "where": "x > 0"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("data.explore", &json!({"layer": unknown_id})).unwrap();
+    let filtered_notices: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    assert_eq!(
+        filtered_notices,
+        [
+            "mystery: 0 features read for the view were considered; its total isn't known, so there may be more: Load All Features (layer.loadAll) to analyze all features the definition query keeps"
+        ]
+    );
+}
+
 /// Select By Attributes on a layer read in place tried the clause on the part read for the view
 /// only, and says so, instead of "0 features selected" alone (#4498).
 #[cfg(not(target_arch = "wasm32"))]
@@ -50447,6 +50532,85 @@ fn function_chain_refuses_non_local_held_cog_overviews_in_inputs_extras_and_resa
 }
 
 #[test]
+fn function_refuses_non_local_held_cog_overviews_in_band_math_extras() {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
+
+    let gt = GeoTransform { origin_x: 500_000.0, origin_y: 3_000_000.0, pixel_width: 100.0, pixel_height: -100.0 };
+    let utm = Crs::Epsg(32628);
+    let small = Raster::new("small", 2, 2, vec![vec![10.0; 4]], gt, utm, Some(-9999.0), ColorHint::Gray, "Float32").unwrap();
+    let local_extra = Raster::new("local_extra", 2, 2, vec![vec![3.0; 4]], gt, utm, Some(-9999.0), ColorHint::Gray, "Float32").unwrap();
+    let mut remote_ov = Raster::new("remote_ov", 2, 2, vec![vec![5.0; 4]], gt, utm, Some(-9999.0), ColorHint::Gray, "Float32").unwrap();
+    remote_ov.overview = Some((800, 600));
+    let mut rl = rustgis_map::raster::RasterLayer::from_path(remote_ov, "https://example.com/dem.tif".to_string());
+    rl.in_place = true;
+    rl.tiled = false;
+
+    let mut s = Session::new(Project::default());
+    s.map_mut().add_raster("small".to_string(), rustgis_map::raster::RasterLayer::from_path(small, "small.tif".to_string()));
+    s.map_mut()
+        .add_raster("local_extra".to_string(), rustgis_map::raster::RasterLayer::from_path(local_extra, "local_extra.tif".to_string()));
+    s.map_mut().add_raster("remote_ov".to_string(), rl);
+
+    // 1. Extra layer holding a remote COG overview is refused.
+    let err = s
+        .run("raster.function", &json!({"layer": "small", "function": "bandMath", "expression": "b1 + 'remote_ov'", "name": "out"}))
+        .unwrap_err();
+    assert!(
+        err.contains("remote_ov")
+            && err.contains("too large to read whole at its full size, which band math reading other layers needs")
+            && err.contains("clip"),
+        "{err}"
+    );
+    assert!(s.map().layer_by_name("out").is_none());
+
+    // 2. Primary layer holding a remote COG overview with bandMath extras is refused.
+    let err = s
+        .run("raster.function", &json!({"layer": "remote_ov", "function": "bandMath", "expression": "b1 + 'small'", "name": "out"}))
+        .unwrap_err();
+    assert!(
+        err.contains("remote_ov")
+            && err.contains("too large to read whole at its full size, which band math reading other layers needs")
+            && err.contains("clip"),
+        "{err}"
+    );
+    assert!(s.map().layer_by_name("out").is_none());
+
+    // 3. Resample target holding a remote COG overview is refused, while a plain local target succeeds.
+    let err =
+        s.run("raster.function", &json!({"layer": "small", "function": "resample", "target": "remote_ov", "name": "out"})).unwrap_err();
+    assert!(
+        err.contains("remote_ov")
+            && err.contains("too large to read whole at its full size, which resampling onto another layer needs")
+            && err.contains("clip"),
+        "{err}"
+    );
+    assert!(s.map().layer_by_name("out").is_none());
+
+    let resampled = s
+        .run("raster.function", &json!({"layer": "small", "function": "resample", "target": "local_extra", "name": "resampled_ok"}))
+        .unwrap();
+    let resampled_id = resampled["layer"].as_u64().unwrap() as u32;
+    let resampled_raster = s.map().layer(resampled_id).unwrap().raster.as_ref().unwrap().data.as_ref().unwrap();
+    assert_eq!(resampled_raster.bands[0].data, vec![10.0; 4]);
+
+    // 4. Plain local bandMath extra still works (no regression).
+    let ok = s
+        .run("raster.function", &json!({"layer": "small", "function": "bandMath", "expression": "b1 + 'local_extra'", "name": "local_ok"}))
+        .unwrap();
+    let ok_id = ok["layer"].as_u64().unwrap() as u32;
+    let ok_raster = s.map().layer(ok_id).unwrap().raster.as_ref().unwrap().data.as_ref().unwrap();
+    assert_eq!(ok_raster.bands[0].data, vec![13.0; 4]);
+
+    // 5. Without extras, standalone bandMath on a held overview keeps its previous behaviour.
+    let no_extras = s
+        .run("raster.function", &json!({"layer": "remote_ov", "function": "bandMath", "expression": "b1 * 2", "name": "no_extras_ok"}))
+        .unwrap();
+    let no_extras_id = no_extras["layer"].as_u64().unwrap() as u32;
+    let no_extras_raster = s.map().layer(no_extras_id).unwrap().raster.as_ref().unwrap().data.as_ref().unwrap();
+    assert_eq!(no_extras_raster.bands[0].data, vec![10.0; 4]);
+}
+
+#[test]
 fn function_chain_refuses_quoted_layer_replaced_after_binding() {
     use crate::policy::{Call, Effects, Outcome, Revocation, Scope};
     use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
@@ -51408,4 +51572,20 @@ fn publication_legend_checks_each_graticule_interval() {
     square(-45.5, -21.92909, -45.499, -21.92809);
     check(json!({"step": 0.001, "stepY": 0.0009}), 225);
     std::fs::remove_file(path).unwrap();
+}
+
+/// The view's extent in longitude/latitude (what a tool's "Map Extent" and a publication of the
+/// view read) and the map link measure a map in a system whose datum needs a transformation
+/// without converting data: no conversion is noted (#4903).
+#[test]
+fn measuring_the_view_notes_no_conversion() {
+    use rustgis_data::raster::crs::take_converted;
+    let mut s = Session::new(Project::default());
+    s.run("map.projection", &json!({"type": "EPSG:26717"})).unwrap();
+    s.run("map.zoomToExtent", &json!({"extent": [-81.4, 27.9, -80.4, 28.4]})).unwrap();
+    let _ = take_converted();
+    let e = crate::cmd::workspace::view_extent(&s);
+    assert!(e.min_x < -81.0 && e.max_x > -80.8 && e.min_y < 28.0 && e.max_y > 28.3, "{e:?}");
+    assert!(crate::cmd::navigate::link_of(s.map()).is_some());
+    assert_eq!(take_converted(), Vec::<String>::new());
 }

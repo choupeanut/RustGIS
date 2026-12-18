@@ -920,6 +920,14 @@
             "null"
           ]
         },
+        "definition_query": {
+          "default": null,
+          "description": "SQL where clause filtering the table's rows for tools and exports (`Table::definition_query`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "features": {
           "items": {
             "$ref": "#/$defs/Feature"
@@ -1466,7 +1474,8 @@
           "layout-ellipse-shadow",
           "keyframe-turn",
           "shaded-relief-z-scaling",
-          "empty-group-order"
+          "empty-group-order",
+          "table-definition-query"
         ],
         "type": "string"
       },
@@ -1694,7 +1703,8 @@
     "layout-ellipse-shadow",
     "keyframe-turn",
     "shaded-relief-z-scaling",
-    "empty-group-order"
+    "empty-group-order",
+    "table-definition-query"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2
