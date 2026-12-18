@@ -957,10 +957,42 @@ fn layers_that_are_not_a_list_of_names_are_refused() {
     // Null is left out.
     s.run("layer.addData", &json!({"path": path, "layers": null, "layer": "p30/c.geojson"})).unwrap();
     assert_eq!(names(&s), ["c"]);
-    // A hundred thousand names, mostly the same: one layer, quickly.
-    let many: Vec<&str> = (0..100_000).map(|i| if i % 2 == 0 { "p30/a.geojson" } else { "P30/A.geojson" }).collect();
+    // A hundred thousand names that aren't there, and one that is: that one added, the rest said once.
+    let mut many: Vec<String> = (0..100_000).map(|i| format!("p30/n{i}.geojson")).collect();
+    many.push("p30/a.geojson".into());
+    let mark = s.notice_mark();
     s.run("layer.addData", &json!({"path": path, "layers": many})).unwrap();
     assert_eq!(names(&s), ["a", "c"]);
+    let notices = s.notices_since(mark);
+    assert_eq!(notices.iter().filter(|n| n.text.contains("100000 of its datasets weren't added")).count(), 1, "{notices:?}");
+}
+
+/// A package of its own named in a list is said, with where it is, and the others are added.
+#[test]
+fn a_package_inside_a_package_named_in_a_list_is_said_and_not_unpacked() {
+    use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderMethod};
+    let dir = dir("package-layers-nested");
+    let path = dir.0.join("Outer.ppkx");
+    let mut w = ArchiveWriter::new(std::io::Cursor::new(Vec::new())).unwrap();
+    w.set_content_methods(vec![EncoderMethod::LZMA.into()]);
+    for (name, bytes) in [
+        ("esriinfo/item.pkinfo", PKINFO.as_bytes().to_vec()),
+        ("p30/towns.geojson", point("A", 1.0, 2.0).into_bytes()),
+        ("p30/nested.ppkx", chile()),
+    ] {
+        w.push_archive_entry(ArchiveEntry::new_file(name), Some(std::io::Cursor::new(bytes))).unwrap();
+    }
+    std::fs::write(&path, w.finish().unwrap().into_inner()).unwrap();
+    let mut s = session(&dir);
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "layers": ["p30/towns.geojson", "p30/nested.ppkx"]})).unwrap();
+    assert_eq!(names(&s), ["towns"]);
+    let inside = dir.0.join("Packages").join("Outer").join("p30").join("nested.ppkx");
+    let notices = s.notices_since(mark);
+    let said = notices.iter().find(|n| n.text.contains("p30/nested.ppkx wasn't added")).unwrap_or_else(|| panic!("{notices:?}"));
+    assert!(said.text.contains("a package of its own") && said.text.contains(&inside.display().to_string()), "{}", said.text);
+    assert_eq!(said.loss(), Some(LossCode::DroppedFeature));
+    assert!(!dir.0.join("Packages/nested").exists());
 }
 
 /// Only a package's datasets are named in a list: another file is refused, not added whole.

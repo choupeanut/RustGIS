@@ -39,8 +39,8 @@ struct Opened {
     contents: Contents,
     members: Vec<Member>,
     /// What `"layers"` named that isn't there or couldn't be listed, with why (only the first with
-    /// its reason, the rest by name): said by [`add`] with what else fails.
-    unresolved: Vec<(String, String)>,
+    /// its reason, `None` for the rest, which are counted by name): said by [`add`] with what else fails.
+    unresolved: Vec<(String, Option<String>)>,
 }
 
 /// One dataset to add: Add Data's parameters for it, and its read when one was made ahead (and
@@ -85,6 +85,8 @@ fn item_name(item: &Path) -> String {
 /// lists are its own, so no other name is one of its layers. Listed with `p`'s options (its `crs`,
 /// which a model file may need); a listing that fails is the error.
 fn layers_of(dataset: &Path, p: &Value) -> Result<Option<Vec<String>>, String> {
+    #[cfg(test)]
+    LISTINGS.with(|n| n.set(n.get() + 1));
     if dataset.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) || is_gdal_raster(dataset) {
         return Ok(None);
     }
@@ -161,13 +163,21 @@ fn file_inside(unpacked: &Path, want: &str) -> Option<PathBuf> {
     found.then_some(relative)
 }
 
-/// What `p` asks of a package by name: what `"layer"` gives, or what `"layers"` gives (several,
-/// each as `"layer"` takes it, in the order given, each once whatever its case). Empty for every
-/// dataset. The second is whether the names came as a list. `shown` names the package in an error.
-fn wanted(p: &Value, shown: &str) -> Result<(Vec<String>, bool), String> {
+/// What a request asks of a package by name.
+struct Wanted {
+    /// What `"layer"` gives, or what `"layers"` gives (several, each as `"layer"` takes it, in the
+    /// order given, each once whatever its case). Empty for every dataset.
+    names: Vec<String>,
+    /// Whether they came as `"layers"`: one that isn't there is said with what else fails, not
+    /// the error of the request.
+    list: bool,
+}
+
+/// What `p` asks of a package by name. `shown` names the package in an error.
+fn wanted(p: &Value, shown: &str) -> Result<Wanted, String> {
     let normal = |name: &str| name.trim().replace('\\', "/");
     let one = ps(p, "layer").map(normal).filter(|l| !l.is_empty());
-    let Some(list) = p.get("layers").filter(|l| !l.is_null()) else { return Ok((one.into_iter().collect(), false)) };
+    let Some(list) = p.get("layers").filter(|l| !l.is_null()) else { return Ok(Wanted { names: one.into_iter().collect(), list: false }) };
     if one.is_some() {
         return Err(format!("{shown}: \"layer\" and \"layers\" were both given; give one"));
     }
@@ -189,7 +199,7 @@ fn wanted(p: &Value, shown: &str) -> Result<(Vec<String>, bool), String> {
             names.push(name);
         }
     }
-    Ok((names, true))
+    Ok(Wanted { names, list: true })
 }
 
 /// Why a name asked for isn't added.
@@ -213,7 +223,7 @@ fn resolve(
     index: &Index,
     want: &str,
     p: &Value,
-    listed: &mut std::collections::HashMap<PathBuf, Option<Vec<String>>>,
+    listed: &mut std::collections::HashMap<PathBuf, Result<Option<Vec<String>>, String>>,
 ) -> Result<(PathBuf, String, Option<String>), Miss> {
     let parts: Vec<&str> = want.split('/').collect();
     let found = index.find(&parts).and_then(|at| contents.items.get(at).zip(names.get(at))).map(|(item, name)| {
@@ -225,12 +235,14 @@ fn resolve(
         // whose reader would pass it over, it names nothing.
         Some((item, name, Some(layer))) => {
             let dataset = unpacked.join(&item);
-            if !listed.contains_key(&dataset) {
-                listed.insert(dataset.clone(), layers_of(&dataset, p).map_err(Miss::Failed)?);
+            // Listed once, whether it lists or fails, however many of its layers are named.
+            match listed.entry(dataset).or_insert_with_key(|dataset| layers_of(dataset, p)) {
+                Err(e) => Err(Miss::Failed(e.clone())),
+                Ok(own) if own.as_ref().is_none_or(|own| own.iter().any(|n| n.eq_ignore_ascii_case(&layer))) => {
+                    Ok((item, name, Some(layer)))
+                }
+                Ok(_) => Err(Miss::Absent),
             }
-            let names_it =
-                listed.get(&dataset).is_some_and(|own| own.as_ref().is_none_or(|own| own.iter().any(|n| n.eq_ignore_ascii_case(&layer))));
-            if names_it { Ok((item, name, Some(layer))) } else { Err(Miss::Absent) }
         }
         Some(found) => Ok(found),
         // A file the package holds that isn't added with the rest (a text file), by itself. Not a
@@ -276,7 +288,7 @@ fn open(path: &str, packages: &Path, p: &Value) -> Result<Opened, String> {
     // Each error names the package or the file it is about; its cause's code goes in front.
     let in_words = |e: rustgis_data::DataError| e.code().map_or_else(|| e.to_string(), |code| code.message(&e));
     let shown = Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
-    let (wanted, listed_by_name) = wanted(p, &shown)?;
+    let Wanted { names: wanted, list: listed_by_name } = wanted(p, &shown)?;
     let unpacked = package::unpack_within(Path::new(path), packages, package::Limits::default()).map_err(in_words)?;
     #[cfg(test)]
     LOOKS.with(|n| n.set(n.get() + 1));
@@ -304,7 +316,7 @@ fn open(path: &str, packages: &Path, p: &Value) -> Result<Opened, String> {
     }
     // The datasets and layers to add: each with the item it is in and the layer of it, if one.
     let mut picks: Vec<(PathBuf, String, Option<String>)> = Vec::new();
-    let mut unresolved: Vec<(String, String)> = Vec::new();
+    let mut unresolved: Vec<(String, Option<String>)> = Vec::new();
     if wanted.is_empty() {
         picks.extend(contents.items.iter().zip(&names).map(|(item, name)| (item.clone(), name.clone(), None)));
     } else {
@@ -318,6 +330,7 @@ fn open(path: &str, packages: &Path, p: &Value) -> Result<Opened, String> {
             holds
         };
         for want in &wanted {
+            rustgis_data::progress::check().map_err(|e| e.to_string())?;
             match resolve(&unpacked.folder, &contents, &names, &index, want, p, &mut listed) {
                 Ok(pick) => picks.push(pick),
                 Err(miss) if !listed_by_name => {
@@ -332,16 +345,15 @@ fn open(path: &str, packages: &Path, p: &Value) -> Result<Opened, String> {
                 }
                 // Said with what else fails, the first with its reason; the others by name.
                 Err(miss) => {
-                    let why = match miss {
-                        Miss::Absent if !unresolved.is_empty() => String::new(),
+                    let why = unresolved.is_empty().then(|| match miss {
                         Miss::Absent => format!("no layer of that name in the package (it holds: {})", holds()),
                         Miss::Nested(inside) => format!(
                             "a package of its own, which isn't unpacked with this one; add it by itself with Add Data: {}",
                             inside.display()
                         ),
                         Miss::Failed(e) => e,
-                    };
-                    unresolved.push((want.clone(), if unresolved.is_empty() { why } else { String::new() }));
+                    });
+                    unresolved.push((want.clone(), why));
                 }
             }
         }
@@ -386,6 +398,8 @@ thread_local! {
     static FLOOR: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     /// How many times [`open`] looked through a package on this thread.
     static LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many times [`layers_of`] listed a dataset on this thread.
+    static LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The memory a package's datasets are sized against when the computer's isn't known (an
@@ -543,7 +557,7 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> CmdResult {
     }
     let mut added = Vec::new();
     let mut layers = Vec::new();
-    let mut failed = unresolved;
+    let mut failed: Vec<(String, String)> = unresolved.into_iter().map(|(name, why)| (name, why.unwrap_or_default())).collect();
     for Member { item, params, ready, geodatabase } in members {
         let add = |s: &mut Session| match (geodatabase, ps(&params, "path")) {
             (Some(read), Some(gdb)) => {
@@ -858,6 +872,84 @@ mod tests {
             "{:?}",
             s.notices_since(mark)
         );
+    }
+
+    /// A package of `files` (name, bytes), written to `dir`.
+    fn package_of(dir: &Path, files: &[(&str, &[u8])]) -> PathBuf {
+        use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderMethod};
+        let mut w = ArchiveWriter::new(std::io::Cursor::new(Vec::new())).unwrap();
+        w.set_content_methods(vec![EncoderMethod::LZMA.into()]);
+        for (name, bytes) in files {
+            w.push_archive_entry(ArchiveEntry::new_file(name), Some(std::io::Cursor::new(bytes.to_vec()))).unwrap();
+        }
+        let path = dir.join("P.mpkx");
+        std::fs::write(&path, w.finish().unwrap().into_inner()).unwrap();
+        path
+    }
+
+    const INFO: &[u8] = b"<pkinfo><name>P</name><version>3.1</version><type>Map Package</type></pkinfo>";
+    /// A CityJSON model that lists two layers, `m Road` and `m Building`.
+    const MODEL: &[u8] = br#"{"type":"CityJSON","version":"2.0","transform":{"scale":[1,1,1],"translate":[0,0,0]},"vertices":[[0,0,0],[10,0,0],[10,10,0],[0,10,0]],"CityObjects":{"r":{"type":"Road","geometry":[{"type":"MultiPoint","lod":"0","boundaries":[0,1]}]},"b":{"type":"Building","geometry":[{"type":"MultiSurface","lod":"0","boundaries":[[[0,1,2,3]]]}]}}}"#;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rustgis-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A dataset holding several layers is listed once for all the layers of it named, and a
+    /// dataset named whole holds the layers of it named too: it is added once (#4652).
+    #[test]
+    fn a_selection_lists_each_dataset_once_and_adds_it_once() {
+        let dir = scratch("package-layers-listed");
+        let path = package_of(&dir, &[("esriinfo/item.pkinfo", INFO), ("p30/m.city.json", MODEL)]);
+        let mut s = Session::new(crate::Project::default());
+        s.set_packages_folder(Some(dir.join("Packages")));
+        let named = |layers: Value| json!({"path": path.display().to_string(), "layers": layers});
+        LISTINGS.with(|n| n.set(0));
+        let result =
+            add(&mut s, &named(json!(["p30/m.city.json/m Road", "p30/m.city.json/m Building", "p30/m.city.json/M ROAD"]))).unwrap();
+        assert_eq!(LISTINGS.with(std::cell::Cell::get), 1, "the model listed once for its layers");
+        assert_eq!(result["added"].as_array().map(Vec::len), Some(2), "{result}");
+        // The model whole, and a layer of it, in either order: its layers once.
+        let whole = add(&mut Session::new(crate::Project::default()), &json!({"path": path.display().to_string()}));
+        let whole = whole.map(|w| w["layers"].as_array().map(Vec::len)).unwrap_or_default();
+        assert!(whole.is_some_and(|n| n >= 2));
+        for layers in [json!(["p30/m.city.json", "p30/m.city.json/m Road"]), json!(["p30/m.city.json/m Road", "p30/m.city.json"])] {
+            let mut s = Session::new(crate::Project::default());
+            s.set_packages_folder(Some(dir.join("Packages")));
+            let result = add(&mut s, &named(layers.clone())).unwrap();
+            assert_eq!(result["added"].as_array().map(Vec::len), Some(1), "{layers}");
+            assert_eq!(result["layers"].as_array().map(Vec::len), whole, "{layers}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A dataset that can't be listed fails the same once, however many of its layers are named
+    /// (a hostile list of names can't make it list again and again); the others are added.
+    #[test]
+    fn a_dataset_whose_listing_fails_is_listed_once() {
+        let dir = scratch("package-layers-unlistable");
+        let towns = br#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#;
+        let path = package_of(&dir, &[("esriinfo/item.pkinfo", INFO), ("p30/bad.gpkg", b"not a GeoPackage"), ("p30/towns.geojson", towns)]);
+        let mut s = Session::new(crate::Project::default());
+        s.set_packages_folder(Some(dir.join("Packages")));
+        let mut layers: Vec<String> = (0..2000).map(|i| format!("p30/bad.gpkg/n{i}")).collect();
+        layers.push("p30/towns.geojson".into());
+        let p = json!({"path": path.display().to_string(), "layers": layers});
+        LISTINGS.with(|n| n.set(0));
+        let mark = s.notice_mark();
+        let result = add(&mut s, &p).unwrap();
+        assert_eq!(LISTINGS.with(std::cell::Cell::get), 1, "listed once, and failed once");
+        assert_eq!(result["layers"].as_array().map(Vec::len), Some(1), "the GeoJSON added");
+        let notices = s.notices_since(mark);
+        let said = notices
+            .iter()
+            .find(|n| n.text.contains("2000 of its datasets weren't added; the first, p30/bad.gpkg/n0: "))
+            .unwrap_or_else(|| panic!("{notices:?}"));
+        assert!(said.loss().is_some() && !said.text.ends_with("n0: "), "{}", said.text);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A selection of datasets looks through the package once, however many it names; a later
