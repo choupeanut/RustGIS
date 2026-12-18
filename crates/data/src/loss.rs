@@ -518,8 +518,8 @@ loss_codes! {
     ApproximatedLabelReport => (
         "approximated.label-report",
         Approximated,
-        "A label report placed names on a map that also shows layers read in place, whose features weren't read from their sources; only rows already in memory were drawn, so their names and obstacles may differ from the full layers.",
-        "Load those layers whole first (`layer.loadAll`) or hide them before running `labels.report`.",
+        "A label report placed names approximately: either the map also shows layers read in place whose features weren't read from their sources (only rows already in memory were drawn, so their names and obstacles may differ from the full layers), or the layout's map frame has a non-rectangular shape and the report counts pre-clip placement inside its bounding box.",
+        "Load layers read in place whole first (`layer.loadAll`) or hide them before running `labels.report`; for a shaped map frame, check the rendered page to see which labels the frame's shape clips.",
     ),
     ApproximatedDatum => (
         "approximated.datum",

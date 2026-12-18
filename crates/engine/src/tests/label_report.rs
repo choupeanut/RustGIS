@@ -398,3 +398,22 @@ fn render_notices_keep_obstacles_repel_and_grid_step_but_drop_other_styling() {
     assert!(kept[1].loss.is_none() && kept[1].text.contains("aren't kept off by labels") && kept[1].text.starts_with("The labels: "));
     assert!(kept[2].loss == Some(LossCode::ChangedGridStep) && kept[2].text.starts_with("The labels: "));
 }
+
+#[test]
+fn a_shaped_frame_emits_approximated_label_report_notice() {
+    let mut s = towns();
+    let frame = framed(&mut s, 500_000.0);
+    // Unshaped (rectangular) frame emits no notice.
+    let mark = s.notice_mark();
+    s.run("labels.report", &json!({"layout": "Page", "frame": frame})).unwrap();
+    assert!(s.notices_since(mark).is_empty(), "{:?}", s.notices_since(mark));
+    // Shaped (circle) frame emits ApproximatedLabelReport.
+    s.run("layout.update", &json!({"element": frame, "shape": "circle"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("labels.report", &json!({"layout": "Page", "frame": frame})).unwrap();
+    let said = s.notices_since(mark);
+    assert!(
+        said.iter().any(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedLabelReport) && n.text.contains("shaped map frame")),
+        "{said:?}"
+    );
+}

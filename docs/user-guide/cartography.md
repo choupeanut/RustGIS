@@ -1326,7 +1326,7 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   window's size or at `width` and `height` pixels (together at most 16 million), or, with `layout`
   (and `frame`, else the layout's first map frame), as that frame draws them, at the frame's own
   scale, turn and size and with its grid's labels taking out the names they cover (a shaped frame
-  reports pre-clip placement inside its frame box). `layer` (one or a
+  reports pre-clip placement inside its frame box, with an `approximated.label-report` notice). `layer` (one or a
   list) narrows it; with none, every visible layer whose labels are on. The answer has `layers` (for
   each class: `layerId`, `placed`, `unplaced`, and `moved`, the placed names a callout or repel put
   away from their feature), and `unplaced`, the names left out with the layer (and its `layerId`, to

@@ -103,6 +103,7 @@ impl Job {
         if layout && (width.is_some() || height.is_some()) {
             return Err("width and height size the view; a layout frame has its own size".into());
         }
+        let mut notes = Vec::new();
         let (map, target) = if layout {
             let (layout, frame, map) = super::layout::frame_for_labels(s, p)?;
             let (w, h) = (frame.w * rustgis_map::layout::PT_PER_MM, frame.h * rustgis_map::layout::PT_PER_MM);
@@ -112,6 +113,19 @@ impl Job {
                     frame.w,
                     frame.h,
                     MOST_PIXELS / 1e6
+                ));
+            }
+            if matches!(
+                &frame.kind,
+                rustgis_map::layout::ElementKind::MapFrame { shape, .. }
+                    if !matches!(shape, rustgis_map::layout::FrameShape::Rectangle)
+            ) {
+                let label = if frame.name.trim().is_empty() { format!("Map frame {}", frame.id) } else { frame.name.clone() };
+                notes.push(Note::loss(
+                    LossCode::ApproximatedLabelReport,
+                    format!(
+                        "{label}: shaped map frame reports pre-clip placement inside its bounding box; labels clipped by the frame's shape on the page are still counted"
+                    ),
                 ));
             }
             (map, Target::Frame(Box::new((layout, frame))))
@@ -155,7 +169,6 @@ impl Job {
             ));
         }
         // One not counted is drawn from its rows in memory too, where it takes up room.
-        let mut notes = Vec::new();
         if asked {
             let hidden: Vec<&str> = layers.iter().filter_map(|id| map.layer(*id)).filter(|l| !l.visible).map(|l| l.name.as_str()).collect();
             if !hidden.is_empty() {
