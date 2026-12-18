@@ -11,6 +11,9 @@
 //! What a server sends is hostile input: geometry is decoded by [`wkb`], reads are bounded by
 //! `LIMIT`, and statements time out.
 
+mod export;
+pub use export::{ExportTarget, Exported, MAX_NAME_BYTES, check_name, export_columns, export_new_table};
+
 use super::client_pool::{Lease, Pool};
 use super::edits::{Conflict, Edits, Saved};
 use super::pg_where::{self, Kind, Where};

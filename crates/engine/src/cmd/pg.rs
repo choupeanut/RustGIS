@@ -10,17 +10,28 @@
 //! `pg.saveEdits` writes what changed in such a layer back to its table in one transaction, and
 //! saves nothing when a row changed or deleted there was changed or deleted by someone else
 //! since, or a new row's key is taken. `pg.discardEdits` loads the rows again as they are now.
+//!
+//! `pg.exportLayer` writes a layer to a table that doesn't exist yet, in one transaction, on a
+//! thread of its own in the desktop app (an export, with progress and Cancel). It leaves the
+//! layers as they are; `pg.addLayer` loads the new table.
 
 use serde_json::Value;
 #[cfg(not(target_arch = "wasm32"))]
 use serde_json::json;
 
+use super::exports::Work;
 #[cfg(not(target_arch = "wasm32"))]
 use super::{f, ps};
 use crate::{CmdResult, CommandSpec as C, Session};
 
 /// Why a command needs a connection first.
 pub(crate) const NOT_CONNECTED: &str = "connect to a PostGIS database first (Home › Add Data › Database…, Load for editing)";
+
+/// Why `pg.exportLayer` needs a connection first.
+pub(crate) const NOT_CONNECTED_TO_EXPORT: &str = "connect to a PostGIS database first with pg.connect (or Home › Add Data › Database…)";
+
+/// Why `pg.exportLayer` isn't there in the browser.
+const EXPORT_DESKTOP_ONLY: &str = "PostGIS databases are edited in the desktop app";
 
 /// `sslmode`s a connection may name, as libpq's.
 #[cfg(not(target_arch = "wasm32"))]
@@ -42,6 +53,16 @@ pub fn commands() -> Vec<C> {
         C::new("pg.pendingEdits", "PostGIS Edits", "Edit › Manage Edits", pending_edits).roles(&[]).effects(crate::policy::Effects::NONE).view().params(r#"{"layer"?: "a layer added with pg.addLayer (default: the active one)"}"#),
         C::new("pg.saveEdits", "Save to PostGIS", "Edit › Manage Edits", save_edits).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved).with(crate::policy::Effect::Network).with(crate::policy::Effect::Files))
             .params(r#"{"layer"?: "a layer added with pg.addLayer (default: the active one)"}"#),
+        C::new("pg.exportLayer", "Export to PostGIS", "Publish › Output", |s, p| super::exports::write_here(s, p, "pg.exportLayer"))
+            .inputs(super::whole::read_inputs)
+            .roles(&[])
+            .effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved).with(crate::policy::Effect::Network).with(crate::policy::Effect::Files))
+            .export("Export to PostGIS", export_work)
+            .view()
+            .when(super::need_layer)
+            .params(
+                r#"{"layer"?: "name|id (default: the active layer)", "table": "the new table's name (the schema goes in schema)", "schema"?: "default: public", "replace"?: "true to drop a table of that name that holds a geometry column and write the layer in its place (default: a name already taken is refused)"} Writes the layer's features, after its definition query, to a new table of the database pg.connect connected to, in one transaction: an integer primary key id, the layer's fields with PostgreSQL types, a geometry column geom of the layer's type and SRID, and a GiST index. A field name PostgreSQL can't take as it is (capitals, a reserved word, more than 63 bytes) is changed, and the notice lists each change. Nothing is created when it fails or is cancelled. pg.addLayer loads the new table"#,
+            ),
         C::new("pg.discardEdits", "Discard PostGIS Edits", "Edit › Manage Edits", discard_edits).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network).with(crate::policy::Effect::Files))
             .params(r#"{"layer"?: "a layer added with pg.addLayer (default: the active one)"}"#),
         C::new("pg.addLayer", "Add PostGIS Layer", "Home › Add › Add Data", add_layer).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network).with(crate::policy::Effect::Files)).when(need_connection).params(
@@ -460,6 +481,141 @@ fn add_layer(s: &mut Session, p: &Value) -> CmdResult {
     }
 }
 
+/// The text of a field-name change notice: how many names were changed, and the first few.
+#[cfg(not(target_arch = "wasm32"))]
+fn renamed_text(layer: &str, table: &str, renamed: &[(String, String)]) -> String {
+    use rustgis_data::io::dbf_notice_name as shown;
+    const LISTED: usize = 10;
+    let what = match renamed.len() {
+        1 => "1 field name was changed".to_string(),
+        n => format!("{n} field names were changed"),
+    };
+    let mut list: Vec<String> = renamed.iter().take(LISTED).map(|(from, to)| format!("{} to {}", shown(from), shown(to))).collect();
+    if renamed.len() > LISTED {
+        list.push(format!("and {} more", renamed.len() - LISTED));
+    }
+    format!("{layer}: {what} to fit PostgreSQL in {table}: {}", list.join(", "))
+}
+
+/// Whether layer `l` reads the PostGIS table `schema.table` of the database `label` (as loaded
+/// for editing or read in place), which dropping it would pull from under the layer.
+#[cfg(not(target_arch = "wasm32"))]
+fn reads_table(l: &rustgis_map::Layer, label: &str, schema: &str, table: &str) -> bool {
+    let named = |origin: &rustgis_map::source::PostgisOrigin| {
+        let name = origin.table.rsplit_once(':').map_or(origin.table.as_str(), |(t, _)| t);
+        let (s, t) = name.split_once('.').unwrap_or(("public", name));
+        origin.database == label && s.eq_ignore_ascii_case(schema) && t.eq_ignore_ascii_case(table)
+    };
+    l.postgis.as_ref().is_some_and(|edit| named(&edit.origin)) || l.source.as_ref().and_then(|src| src.postgis.as_ref()).is_some_and(named)
+}
+
+/// `pg.exportLayer`'s work, its inputs taken from the session ([`super::exports`]): writes layer
+/// `p` names to a new table of the database `pg.connect` connected to
+/// ([`rustgis_data::source::postgis::export_new_table`]), in the system the layer holds its
+/// coordinates in, which needs an EPSG code. A layer read in place is read whole first, within
+/// the memory planned for it; a definition query is applied and its exclusions said. Its work
+/// grows with the layer, so the desktop app runs it on a thread of its own with progress and
+/// Cancel; the index is built in one statement that doesn't look at Cancel. The database keeps
+/// the table: Undo doesn't reach it.
+pub(crate) fn export_work(s: &Session, p: &Value) -> Result<Work, String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (s, p);
+        Err(EXPORT_DESKTOP_ONLY.into())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use super::exports::Wrote;
+        use rustgis_data::loss::{LossCode, Note, Notes};
+        use rustgis_data::source::{duckdb::Database, postgis};
+        if s.downloads_files() {
+            return Err(EXPORT_DESKTOP_ONLY.into());
+        }
+        let dsn = s.postgis.clone().ok_or_else(|| rustgis_data::error::ErrorCode::DatabaseNotConnected.message(NOT_CONNECTED_TO_EXPORT))?;
+        let id = s.layer_id(p)?;
+        let layer = s.map().layer(id).ok_or("the layer no longer exists")?.clone();
+        if layer.is_raster() {
+            return Err(format!("{}: {}", layer.name, super::FEATURE_LAYER_REQUIRED));
+        }
+        let table = ps(p, "table").map(str::trim).filter(|t| !t.is_empty()).ok_or("table is required")?.to_string();
+        let schema = ps(p, "schema").map(str::trim).filter(|t| !t.is_empty()).unwrap_or("public").to_string();
+        let replace = super::b(p, "replace").unwrap_or(false);
+        postgis::check_name("schema", &schema).map_err(|e| e.to_string())?;
+        postgis::check_name("table", &table).map_err(|e| e.to_string())?;
+        let db = Database::Postgres(dsn.clone());
+        let label = db.short();
+        if replace && reads_table(&layer, &db.label(), &schema, &table) {
+            return Err(format!(
+                "{}: the layer reads {schema}.{table}, so it can't be exported over it: export to another table name",
+                layer.name
+            ));
+        }
+        Ok(Box::new(move || {
+            let shown = format!("{schema}.{table}");
+            let conn =
+                postgis::connect_writable(&dsn, true).map_err(|e| format!("{} (connect again: pg.connect)", e.with_context(&label)))?;
+            let refusal = format!(
+                "{}: the layer needs more memory than an export to PostGIS may take; filter it or clip it first (Make Layer From Selected Features), then export that layer",
+                layer.name
+            );
+            let budget = rustgis_data::memory::planned(256 << 20, usize::try_from(16u64 << 30).unwrap_or(usize::MAX), 1) as u64;
+            let (mut ds, unreadable) = if layer.is_streamed() {
+                let (read, unreadable) = layer.load_all_counted_up_to(budget, &refusal)?;
+                (std::borrow::Cow::Owned(read), unreadable)
+            } else {
+                (std::borrow::Cow::Borrowed(&layer.dataset), rustgis_map::Unreadable::default())
+            };
+            let query = rustgis_data::export::filter_dataset(&mut ds, layer.definition_query.as_deref())
+                .map_err(|e| e.with_context(&layer.name))?;
+            let crs = ds.coord_crs();
+            let srid = i32::from(crs.epsg());
+            if srid == 0 {
+                return Err(format!(
+                    "{}: its coordinate system ({}) has no EPSG code, so PostGIS can't be told which it is; reproject the layer to one that has (Reproject Layer) and export that",
+                    layer.name,
+                    crs.label()
+                ));
+            }
+            let into = postgis::ExportTarget { schema: &schema, table: &table, replace, srid };
+            let done = postgis::export_new_table(&conn, &ds, &into).map_err(|e| e.with_context(&label))?;
+            let mut notes = Notes::new();
+            if !done.renamed.is_empty() {
+                notes.push(Note::loss(LossCode::ChangedFieldName, renamed_text(&layer.name, &shown, &done.renamed)));
+            }
+            notes.extend(postgis::saved_dates_notes(&ds.fields, &done.saved, &super::saved_target(&layer.name, &shown)));
+            notes.extend(rustgis_data::zm_export_note([ds.as_ref()], &shown));
+            notes.extend(super::share::read_notes(&shown, &layer.name, &unreadable));
+            let query_note = super::share::query_export_note(&shown, &layer.name, &query).map(|n| n.english());
+            let (name, features, replaced) = (layer.name.clone(), done.features, done.replaced);
+            let renamed: Vec<Value> = done.renamed.iter().map(|(from, to)| json!({"from": from, "to": to})).collect();
+            let then: super::exports::Then = Box::new(move |s: &mut Session, _: &mut Value| {
+                if let Some(note) = query_note {
+                    s.notify(note, false);
+                }
+                let text = match (features, replaced) {
+                    (0, _) => format!("{name}: exported to {shown}: no features, the table is empty"),
+                    (n, true) => format!("{name}: exported to {shown}, replacing the table that was there: {n} features"),
+                    (n, false) => format!("{name}: exported to {shown}: {n} features"),
+                };
+                s.notify(text, false);
+                Ok(())
+            });
+            Ok(Wrote {
+                answer: json!({"layer": id, "table": format!("{schema}.{table}"), "features": features, "replaced": replaced, "renamed": renamed}),
+                notes,
+                diagnostics: Vec::new(),
+                refused_notes: Vec::new(),
+                written_path: None,
+                download: None,
+                then: Some(then),
+                owner: None,
+                crs_used: Vec::new(),
+                crs_converted: Vec::new(),
+            })
+        }))
+    }
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use serde_json::json;
@@ -482,5 +638,17 @@ mod tests {
         for bad in [json!({}), json!({"host": " "}), json!({"host": "h", "sslmode": "bogus"}), json!({"connection": "mysql://u@h/db"})] {
             assert!(super::connection_param(&bad).is_err(), "{bad}");
         }
+    }
+
+    /// Without a connection the export is refused, naming `pg.connect`, with nothing changed.
+    #[test]
+    fn exporting_without_a_connection_is_refused_naming_pg_connect() {
+        let mut s = crate::Session::new(crate::Project::default());
+        s.run("layer.template", &json!({"template": "points", "name": "Points"})).unwrap_or_else(|e| panic!("{e}"));
+        let (layers, undo) = (s.map().layers.len(), s.undo_depth());
+        let e = s.run_detailed("pg.exportLayer", &json!({"layer": "Points", "table": "points_copy"})).unwrap_err();
+        assert!(e.to_string().contains("pg.connect"), "{e}");
+        assert_eq!(e.code(), Some(rustgis_data::error::ErrorCode::DatabaseNotConnected), "{e}");
+        assert_eq!((s.map().layers.len(), s.undo_depth()), (layers, undo));
     }
 }

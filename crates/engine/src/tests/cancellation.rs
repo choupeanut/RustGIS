@@ -205,6 +205,10 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
             "share.publishGeoLens",
             "swept at every check against a GeoLens stand-in in geolens_publish: it needs a logged-in connection and a saved project",
         ),
+        (
+            "pg.exportLayer",
+            "swept against a live database in postgis_export_layer_cancelled_creates_nothing_live: it needs a PostGIS connection",
+        ),
     ];
     for (command, why) in exempt {
         assert!(!listed(&exports).contains(command), "{command} is run here: take it out of the exemptions ({why})");
