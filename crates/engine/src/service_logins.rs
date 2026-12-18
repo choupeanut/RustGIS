@@ -671,7 +671,7 @@ pub(crate) fn bind_logged_in(s: &Session, connection: &str, url: &str) -> Result
         return Ok(url.to_string());
     }
     let Some(active) = s.web_logins.active.get(&c.id) else { return Ok(url.to_string()) };
-    logins::bind(&active.binding, url).map_err(|_| cannot_carry(url))
+    logins::bind(&active.binding, url).map_err(|e| bind_error(url, e))
 }
 
 /// Whether `url` is at `origin`. By its text too: an address that doesn't parse (a space in it)
@@ -682,11 +682,18 @@ fn names_origin(origin: &str, url: &str) -> bool {
     named || logins::origin(url).as_deref() == Some(origin)
 }
 
-fn cannot_carry(url: &str) -> String {
-    crate::sources::message_with_address(
-        url,
-        "this address can't carry the connection's login (it has a space, a control character or a backslash)",
-    )
+/// Why `logins::bind` refused `url`, which is at the login's origin by its text: the address can't
+/// carry a login (it has no readable origin), or the login itself is no longer usable (ended,
+/// replaced, an expired ArcGIS token), which its own sentence says.
+fn bind_error(url: &str, e: &str) -> String {
+    if e == rustgis_data::login_address::BAD || e == logins::NOT_COVERED {
+        crate::sources::message_with_address(
+            url,
+            "this address can't carry the connection's login (it has a space, a control character or a backslash)",
+        )
+    } else {
+        e.to_string()
+    }
 }
 
 /// A logged-in connection's login as a thread without the session carries it: the origin it goes
@@ -708,7 +715,7 @@ impl Carried {
         if !names_origin(&self.origin, url) || rustgis_data::login_address::is_wrapper(url) {
             return Ok(url.to_string());
         }
-        logins::bind(&self.binding, url).map_err(|_| cannot_carry(url))
+        logins::bind(&self.binding, url).map_err(|e| bind_error(url, e))
     }
 }
 

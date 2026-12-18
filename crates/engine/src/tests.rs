@@ -18190,9 +18190,16 @@ fn serve_stac_items_behind_a_key(
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut s) = stream else { continue };
-            let mut buf = [0u8; 4096];
-            let read = s.read(&mut buf).unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..read]).to_string();
+            // The whole head: a request may arrive in pieces.
+            let mut head = Vec::new();
+            let mut buf = [0u8; 1024];
+            while head.len() < 16384 && !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => head.extend_from_slice(buf.get(..n).unwrap_or_default()),
+                }
+            }
+            let req = String::from_utf8_lossy(&head).to_string();
             let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
             let sent =
                 key.as_ref().is_some_and(|k| req.lines().any(|l| l.to_ascii_lowercase() == format!("x-key: {}", k.to_ascii_lowercase())));
@@ -18279,6 +18286,23 @@ fn stac_download_sends_the_connections_login_to_its_own_address() {
     let landed = crate::cmd::exports::export_land(&mut s, started, wrote).unwrap();
     assert_eq!(landed["downloaded"], 1, "{landed}");
     assert!(asked.lock().unwrap().iter().all(|(_, sent)| *sent), "{asked:?}");
+    // A bound item that fails says so without the key or the wrapper: the run goes on and names it.
+    asked.lock().unwrap().clear();
+    let mark = s.notice_mark();
+    let r = s.run("stac.download", &json!({"items": [url("a"), url("gone")], "folder": dir, "connection": connection})).unwrap();
+    assert_eq!((r["reused"].as_u64(), r["failed"].as_u64()), (Some(1), Some(1)), "{r}");
+    let said = format!("{r} {:?}", s.notices_since(mark));
+    assert!(said.contains("1 of 2 items were not downloaded: item 2"), "{said}");
+    assert!(!said.contains(KEY) && !said.contains(rustgis_data::login_address::PREFIX), "{said}");
+    // A login that ended after the export started (the pane's way) is refused as the run starts,
+    // before anything is sent.
+    asked.lock().unwrap().clear();
+    let params = json!({"items": [url("b")], "folder": dir.join("ended"), "connection": connection});
+    let run = crate::cmd::exports::export_start(&mut s, "stac.download", &params).unwrap();
+    s.run("connection.logout", &json!({"id": connection})).unwrap();
+    let why = run.run(&rustgis_analysis::control::Control::new()).err().expect("an ended login was used");
+    assert!(why.contains("account changed") && !why.contains(KEY) && !why.contains(rustgis_data::login_address::PREFIX), "{why}");
+    assert!(asked.lock().unwrap().is_empty(), "{:?}", asked.lock().unwrap());
     // Refused before any request.
     asked.lock().unwrap().clear();
     let fresh = dir.join("refused");
@@ -18292,11 +18316,17 @@ fn stac_download_sends_the_connections_login_to_its_own_address() {
         let why = s.run("stac.download", &p).unwrap_err();
         assert!(why.contains(wanted), "{p}: {why}");
     }
+    // In an anonymous scope (a plugin's) a connection is refused too.
+    let p = json!({"items": [url("a")], "folder": fresh, "connection": connection});
+    let why = crate::service_logins::anonymously(&mut s, true, |s| s.run("stac.download", &p)).unwrap().unwrap_err();
+    assert!(why.contains("can't both be given"), "{why}");
     assert!(asked.lock().unwrap().is_empty() && !fresh.exists(), "{:?}", asked.lock().unwrap());
-    // A blank connection is none: nothing is sent.
-    let why = s.run("stac.download", &json!({"items": [url("a")], "folder": dir, "connection": "  "})).unwrap_err();
-    assert!(why.contains("nothing was downloaded"), "{why}");
-    assert!(asked.lock().unwrap().iter().all(|(_, sent)| !sent), "{:?}", asked.lock().unwrap());
+    // A null or blank connection is none: nothing is sent.
+    for none in [json!(null), json!("  ")] {
+        let why = s.run("stac.download", &json!({"items": [url("a")], "folder": dir, "connection": none})).unwrap_err();
+        assert!(why.contains("nothing was downloaded"), "{none}: {why}");
+        assert!(asked.lock().unwrap().iter().all(|(_, sent)| !sent), "{:?}", asked.lock().unwrap());
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

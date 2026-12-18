@@ -75,11 +75,6 @@ mod desktop {
         }
     }
 
-    /// Whether the run reads without any login, which a connection's login contradicts.
-    fn is_anonymous(s: &Session, p: &Value) -> bool {
-        s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true)
-    }
-
     const NOT_BOTH: &str = "connection and anonymous can't both be given: an anonymous read sends no login";
 
     /// Opens the login of `connection` where the export starts, as a request to it would (a saved
@@ -89,7 +84,7 @@ mod desktop {
             return Ok(());
         }
         let Some(id) = connection_key(p)? else { return Ok(()) };
-        if is_anonymous(s, p) {
+        if s.web_logins.is_anonymous() || crate::cmd::asks_anonymous(p) {
             return Err(NOT_BOTH.into());
         }
         let c = s.connections.connections.iter().find(|c| c.id == id && crate::service_logins::is_service(c)).cloned();
@@ -120,7 +115,7 @@ mod desktop {
                 name => Some(list_name(name.unwrap_or_default())?),
             },
         };
-        let anonymous = is_anonymous(s, p);
+        let anonymous = s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true);
         let login = match connection_key(p)? {
             None => None,
             Some(_) if anonymous => return Err(NOT_BOTH.into()),
