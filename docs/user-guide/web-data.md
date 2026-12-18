@@ -123,10 +123,11 @@ how many. A very long name is cut short, and a notice says so. Items that fail a
 a notice and the others are saved. A file over 16 GiB is not downloaded. Each file is written to
 disk as it arrives, so a large one doesn't fill memory, and Cancel is looked at between its chunks.
 A file may take 30 minutes at most, so a very large one needs a fast link (16 GiB in that time is
-about 9 MB a second). The file being received is readable by you alone until it is whole. If the app
-is closed in the middle of one, its unfinished file stays in the folder under a name that starts
-with a dot and ends in `.tmp`: delete it. An item on a private network that has no address of its
-own can't be ticked. The files are saved, not added to the map: add them with **Add Data**.
+about 9 MB a second). On macOS and Linux, each file is created readable by you alone (on Windows it
+inherits the folder's access rules). If the app is closed in the middle of one, its unfinished file
+stays in the folder under a name that starts with a dot and ends in `.tmp`: delete it. An item on a
+private network that has no address of its own can't be ticked. The files are saved, not added to
+the map: add them with **Add Data**.
 
 From the command line or Python it is `stac.download`, with `items` (as `stac.search` returns
 them, or `{"url": …}`), an optional `asset` key and a `folder`. Add `"list": "mosaic.json"` and it

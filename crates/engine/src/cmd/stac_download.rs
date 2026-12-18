@@ -200,23 +200,6 @@ mod desktop {
         })
     }
 
-    /// Makes `file` readable by its owner alone, returning the permissions it had (a new file's usual ones, which
-    /// the file kept gets back once it is whole). None where there is no such mode to give.
-    fn private(file: &std::fs::File) -> std::io::Result<Option<std::fs::Permissions>> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let usual = file.metadata()?.permissions();
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-            Ok(Some(usual))
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = file;
-            Ok(None)
-        }
-    }
-
     /// Why a file wasn't kept, or the error of writing it.
     struct Refused(String);
 
@@ -267,19 +250,12 @@ mod desktop {
         let signed = stac::sign_blocking(&href, item.signs_with_planetary_computer()).map_err(fail)?;
         let url = crate::service_logins::fetch_url(anonymous, &signed);
         let ceiling = if item.origin_reach == Reach::Public { Reach::Public } else { cache::ceiling_for(&url) };
-        // Written through a temporary file, renamed into place when whole: a failure or a Cancel leaves none.
-        rustgis_data::io::write_atomic_with(&path, |out| {
-            // The answer, and a login's last check, come after the bytes: until then they are the owner's alone.
-            let usual = private(out.get_ref())?;
+        // Written through an owner-only temporary file, renamed into place when whole: a failure or a Cancel leaves none.
+        rustgis_data::io::write_atomic_private_with(&path, |out| {
             match cache::download_blocking_into(&url, MAX_FILE, FILE_WAIT, ceiling, out) {
                 // Kept, an empty file would count as downloaded on every later run.
                 Ok(0) => Err(Refused(format!("the server sent no bytes for its {key} asset"))),
-                Ok(_) => {
-                    if let Some(mode) = usual {
-                        out.get_ref().set_permissions(mode)?;
-                    }
-                    Ok(())
-                }
+                Ok(_) => Ok(()),
                 // The cache's own refusal, word for word (a server's answer comes with its address or status).
                 Err(e) if e == format!("larger than {MAX_FILE} bytes") => {
                     Err(Refused(format!("its {key} asset is larger than {} GiB, the most one file takes", MAX_FILE >> 30)))
@@ -571,11 +547,11 @@ mod desktop {
             let _ = std::fs::remove_dir_all(&folder);
         }
 
-        /// While a file arrives its temporary file is for its owner alone (the answer, and a login's last
-        /// check, come at the end), and the file kept has the mode any new file there has.
+        /// On Unix, a file is created owner-only while it arrives (without a post-open chmod race)
+        /// and keeps that owner-only mode once renamed into place.
         #[cfg(unix)]
         #[test]
-        fn a_file_is_private_while_it_arrives_and_usual_once_kept() {
+        fn a_file_is_private_while_it_arrives_and_once_kept() {
             use std::os::unix::fs::PermissionsExt;
             let folder = std::env::temp_dir().join(format!("rustgis-stac-private-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&folder);
@@ -604,10 +580,8 @@ mod desktop {
             assert_eq!(modes.len(), 1, "{modes:?}");
             assert_eq!(modes[0] & 0o077, 0, "the file was open to others while it arrived: {:o}", modes[0]);
             let kept = done.answer["files"][0].as_str().unwrap().to_string();
-            let ordinary = folder.join("ordinary");
-            std::fs::write(&ordinary, b"x").unwrap();
-            let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode(Path::new(&kept)), mode(&ordinary));
+            let kept_mode = std::fs::metadata(&kept).unwrap().permissions().mode() & 0o777;
+            assert_eq!(kept_mode & 0o077, 0, "the kept file was open to others: {kept_mode:o}");
             let _ = std::fs::remove_dir_all(&folder);
         }
 

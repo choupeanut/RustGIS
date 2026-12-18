@@ -4451,7 +4451,7 @@ mod native {
 
     /// Copies a body to `sink`, looking at Cancel before each chunk, and refusing one past the cap
     /// (before writing any when its length said so).
-    fn save_body(
+    pub(super) fn save_body(
         body: impl std::io::Read,
         total: Option<u64>,
         sink: &mut Sink<'_>,
@@ -4470,7 +4470,12 @@ mod native {
             if rustgis_data::progress::check().is_err() {
                 return Err(super::CANCELLED_READ.into());
             }
-            let n = body.read(&mut chunk).map_err(cut)?;
+            let n = match body.read(&mut chunk) {
+                Ok(n) => n,
+                // As `read_to_end` does: an interrupted read is tried again, not a failed download.
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(cut(e)),
+            };
             let Some(part) = chunk.get(..n).filter(|p| !p.is_empty()) else { return Ok(()) };
             written = written.saturating_add(n as u64);
             if written > cap {
@@ -4527,6 +4532,9 @@ mod native {
             let max = limit.unwrap_or(MAX_BYTES);
             let (url, mut tail) = super::split_tail(url);
             let (url, mut range) = super::split_range(url);
+            if sink.is_some() && (range.is_some() || tail.is_some()) {
+                return Err("a download kept on disk is of the whole file".into());
+            }
             if let Some((a, b)) = range
                 && super::range_len(a, b).is_none()
             {
@@ -6008,6 +6016,46 @@ mod tests {
         let (writes, _, answer) = saved(&serve_bytes(vec![partial]), 100);
         assert!(answer.is_err_and(|e| e.contains("HTTP 206")));
         assert!(writes.is_empty(), "{writes:?}");
+    }
+
+    /// A range or tail address passed to [`download_blocking_into`] is refused before response
+    /// handling, even when the server answers HTTP 204.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn download_into_refuses_range_and_tail_even_on_204() {
+        let _turn = turn();
+        let empty = b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_vec();
+        let base = serve_bytes(vec![empty.clone(), empty]);
+        let range_url = format!("{base}{RANGE}0-3");
+        let tail_url = format!("{base}{TAIL}4");
+        assert_eq!(saved(&range_url, 100).2, Err("a download kept on disk is of the whole file".into()));
+        assert_eq!(saved(&tail_url, 100).2, Err("a download kept on disk is of the whole file".into()));
+    }
+
+    /// An interrupted read (`EINTR`) in `save_body` is retried rather than failing the download.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn save_body_retries_interrupted_reads() {
+        struct Flaky(u8);
+        impl std::io::Read for Flaky {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                match self.0 {
+                    1 => Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "signal")),
+                    2 => {
+                        let data = b"hello";
+                        let n = data.len().min(buf.len());
+                        buf[..n].copy_from_slice(&data[..n]);
+                        Ok(n)
+                    }
+                    _ => Ok(0),
+                }
+            }
+        }
+        let mut out = Vec::new();
+        let mut sink = native::Sink { out: &mut out, cap: 64 };
+        native::save_body(Flaky(0), Some(5), &mut sink, &|e| Failure::from(e.to_string())).unwrap();
+        assert_eq!(out, b"hello");
     }
 
     /// Cancel is looked at before each chunk: a run stopped before the first writes nothing.
