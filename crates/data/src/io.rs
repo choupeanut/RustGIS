@@ -2147,6 +2147,7 @@ fn open_staged(path: std::path::PathBuf, buffer: usize) -> std::io::Result<(Stag
 /// [`StagedWrite::take_destination_mode`], which give it the destination's mode) makes a file
 /// replacing another owner-only (0600) while it is written, as a long write leaves time for the
 /// destination's mode to be narrowed meanwhile.
+#[cfg(not(target_arch = "wasm32"))]
 fn open_staged_with(
     path: std::path::PathBuf,
     buffer: usize,
