@@ -1,7 +1,8 @@
 //! `stac.download`: one asset of each of several STAC items, saved to a folder (#4543). It runs as
 //! an export: off the window, with progress by file and Cancel between files and between the chunks
 //! of one. Each file is written to disk as it arrives, so none is held in memory and one may be as
-//! large as `MAX_FILE`. With `list` it also writes a STAC ItemCollection of what it saved beside the files, which `stac.addMosaic` reads as one layer.
+//! large as `MAX_FILE`. With `list` it also writes a STAC ItemCollection of what it saved beside the
+//! files, which `stac.addMosaic` reads as one layer.
 
 use serde_json::Value;
 
@@ -142,11 +143,7 @@ mod desktop {
                         shortened += usize::from(cut);
                     }
                 }
-                Err((name, why)) => {
-                    // A Cancel in the middle of a file stops the run: the item didn't fail.
-                    rustgis_data::progress::check().map_err(|e| e.to_string())?;
-                    failed.push(format!("{}: {why}", name.unwrap_or_else(|| format!("item {}", n + 1))))
-                }
+                Err((name, why)) => failed.push(format!("{}: {why}", name.unwrap_or_else(|| format!("item {}", n + 1)))),
             }
             rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
         }
@@ -260,7 +257,8 @@ mod desktop {
                 // Kept, an empty file would count as downloaded on every later run.
                 Ok(0) => Err(Refused(format!("the server sent no bytes for its {key} asset"))),
                 Ok(_) => Ok(()),
-                Err(e) if e.starts_with("larger than ") => {
+                // The cache's own refusal, word for word (a server's answer comes with its address or status).
+                Err(e) if e == format!("larger than {MAX_FILE} bytes") => {
                     Err(Refused(format!("its {key} asset is larger than {} GiB, the most one file takes", MAX_FILE >> 30)))
                 }
                 Err(e) => Err(Refused(e)),
@@ -415,16 +413,39 @@ mod desktop {
         /// Serves STAC items `<id>.json` whose `data` asset `<id>.tif` is 1 KiB, except that of `slow`: 64
         /// MiB, of which it sends the first MiB, says so on `reached`, waits on `go`, then sends the rest in
         /// chunks until the reader goes away. What it sent in all is said on `sent`.
-        fn serve(ids: &[&str], slow: &str, reached: mpsc::Sender<()>, go: mpsc::Receiver<()>, sent: mpsc::Sender<usize>) -> String {
+        /// The address of that server, which stops its thread when dropped.
+        struct Server {
+            base: String,
+            addr: std::net::SocketAddr,
+            done: Arc<AtomicBool>,
+        }
+
+        impl Drop for Server {
+            fn drop(&mut self) {
+                self.done.store(true, Ordering::Relaxed);
+                // Wakes the thread out of `accept`, to see it.
+                let _ = std::net::TcpStream::connect(self.addr);
+            }
+        }
+
+        /// How long a wait for the other thread may take before the test fails instead of hanging.
+        const PATIENCE: std::time::Duration = std::time::Duration::from_secs(20);
+
+        fn serve(ids: &[&str], slow: &str, reached: mpsc::Sender<()>, go: mpsc::Receiver<()>, sent: mpsc::Sender<usize>) -> Server {
             const BIG: usize = 64 << 20;
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let base = format!("http://{}", listener.local_addr().unwrap());
+            let addr = listener.local_addr().unwrap();
+            let done = Arc::new(AtomicBool::new(false));
+            let stopped = done.clone();
             let ids: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
             let slow = slow.to_string();
             std::thread::Builder::new()
                 .spawn(move || {
                     for stream in listener.incoming() {
                         let Ok(mut s) = stream else { continue };
+                        if stopped.load(Ordering::Relaxed) {
+                            return;
+                        }
                         let mut buf = [0u8; 4096];
                         let read = s.read(&mut buf).unwrap_or(0);
                         let req = String::from_utf8_lossy(&buf[..read]).to_string();
@@ -438,6 +459,9 @@ mod desktop {
                             "assets": {"data": {"href": format!("./{id}.tif"), "type": "image/tiff"}}});
                             let body = item.to_string();
                             let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                        } else if id == "huge" {
+                            // Says it has a byte past the most one file takes, and sends none.
+                            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 17179869185\r\nConnection: close\r\n\r\n");
                         } else if id != slow {
                             let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n");
                             let _ = s.write_all(&[7u8; 1024]);
@@ -449,7 +473,7 @@ mod desktop {
                                 total += chunk.len();
                                 if total == 1 << 20 {
                                     let _ = reached.send(());
-                                    let _ = go.recv();
+                                    let _ = go.recv_timeout(PATIENCE); // test-wait: the test releases it; the timeout only ends a failed test
                                 }
                             }
                             let _ = sent.send(total);
@@ -457,7 +481,7 @@ mod desktop {
                     }
                 })
                 .unwrap();
-            base
+            Server { base: format!("http://{addr}"), addr, done }
         }
 
         /// What a folder holds, so a leftover temporary file shows.
@@ -473,13 +497,16 @@ mod desktop {
             let (reached, seen) = mpsc::channel();
             let (release, go) = mpsc::channel();
             let (sent, sent_in_all) = mpsc::channel();
-            let base = serve(ids, slow, reached, go, sent);
+            let server = serve(ids, slow, reached, go, sent);
+            let base = &server.base;
             let stop = Arc::new(Stop::default());
             let flag = stop.clone();
             let helper = std::thread::Builder::new()
                 .spawn(move || {
-                    let _ = seen.recv();
-                    flag.0.store(true, Ordering::Relaxed);
+                    // test-wait: the server says when its first MiB is out; the timeout only ends a failed test
+                    if seen.recv_timeout(PATIENCE).is_ok() {
+                        flag.0.store(true, Ordering::Relaxed);
+                    }
                     let _ = release.send(());
                 })
                 .unwrap();
@@ -490,7 +517,8 @@ mod desktop {
             let done = work();
             drop(installed);
             let _ = helper.join();
-            (done, sent_in_all.recv().unwrap_or(usize::MAX))
+            // test-wait: the server says what it sent once the reader is gone; the timeout only ends a failed test
+            (done, sent_in_all.recv_timeout(PATIENCE).unwrap_or(usize::MAX))
         }
 
         /// Cancel acts while a file is arriving, not after it: the run stops as cancelled, and neither
@@ -507,7 +535,8 @@ mod desktop {
             let _ = std::fs::remove_dir_all(&folder);
         }
 
-        /// A cancel during the last file is not that item failing: nothing of the run is kept either.
+        /// A cancel during the last file ends the run as cancelled and keeps nothing (a regression check: the
+        /// run's next step looked at Cancel before this change too).
         #[test]
         fn cancel_in_the_last_file_cancels_the_run() {
             let folder = std::env::temp_dir().join(format!("rustgis-stac-cancel-last-{}", std::process::id()));
@@ -516,6 +545,32 @@ mod desktop {
             assert_eq!(done.err().as_deref(), Some("cancelled"));
             assert!(sent < 32 << 20, "{sent} bytes were sent");
             assert!(left(&folder).is_empty(), "{:?}", left(&folder));
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+
+        /// A file past the most one takes is refused, saying so and which item it is, before any of it is
+        /// written; the item with a small file is saved.
+        #[test]
+        fn a_file_past_the_most_one_takes_is_named_and_refused() {
+            let folder = std::env::temp_dir().join(format!("rustgis-stac-huge-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&folder);
+            let (reached, _) = mpsc::channel();
+            let (_, go) = mpsc::channel();
+            let (sent, _) = mpsc::channel();
+            let server = serve(&["huge", "small"], "", reached, go, sent);
+            let s = Session::new(crate::Project::default());
+            let run = |ids: &[&str]| {
+                let items: Vec<Value> = ids.iter().map(|id| json!({"url": format!("{}/{id}.json", server.base)})).collect();
+                download_work(&s, &json!({"items": items, "folder": folder})).unwrap()()
+            };
+            let why = run(&["huge"]).err().expect("a file past the cap was kept");
+            assert!(why.contains("huge: its data asset is larger than 16 GiB, the most one file takes"), "{why}");
+            assert!(left(&folder).is_empty(), "{:?}", left(&folder));
+            // With another item the run goes on and says which one it left.
+            let done = run(&["huge", "small"]).unwrap();
+            assert_eq!(done.answer["downloaded"], 1, "{:?}", done.answer);
+            assert_eq!(done.answer["failed"], 1, "{:?}", done.answer);
+            assert!(done.notes.iter().any(|n| n.text.contains("huge: its data asset is larger than 16 GiB")));
             let _ = std::fs::remove_dir_all(&folder);
         }
 

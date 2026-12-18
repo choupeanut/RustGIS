@@ -121,7 +121,9 @@ in a short code made from its address, so files from different places don't over
 a file already downloaded from the same address is kept and not fetched again, and a notice says
 how many. A very long name is cut short, and a notice says so. Items that fail are named in
 a notice and the others are saved. A file over 16 GiB is not downloaded. Each file is written to
-disk as it arrives, so a large one doesn't fill memory, and Cancel stops it within a moment. An item
+disk as it arrives, so a large one doesn't fill memory, and Cancel is looked at between its chunks.
+A file may take 30 minutes at most, so a very large one needs a fast link (16 GiB in that time is
+about 9 MB a second). An item
 on a private network that has no address of its own can't be ticked.
 The files are saved, not added to the map: add them with **Add Data**.
 
