@@ -182,13 +182,31 @@ fn insert_sql(schema: &str, table: &str, columns: &[(String, &str)], rows: usize
     format!("INSERT INTO {}.{} ({}) VALUES {}", ident(schema), ident(table), names.join(", "), values.join(", "))
 }
 
+/// Why a relation of `kind` (`pg_class.relkind`) that `spatial` says holds a geometry column
+/// isn't replaced, or `None` when it is: only an ordinary table is.
+fn replace_refusal(schema: &str, table: &str, kind: &str, spatial: bool) -> Option<String> {
+    let rest = "so it isn't replaced; give another table name, or drop it in the database";
+    if kind != "r" {
+        let what = match kind {
+            "p" => "a partitioned table",
+            "v" | "m" => "a view",
+            "f" => "a foreign table",
+            _ => "not an ordinary table",
+        };
+        let is = if what.starts_with("not") { what.to_string() } else { format!("{what}, not an ordinary table") };
+        return Some(format!("{schema}.{table} is {is}, {rest}"));
+    }
+    (!spatial).then(|| format!("{schema}.{table} holds no geometry column, {rest}"))
+}
+
 /// Writes `ds`, whose coordinates are in the system with EPSG code `target.srid`, to the new
 /// table `target` names, within one transaction: the table with an integer primary key `id`, the
 /// layer's fields and a geometry column `geom`, its rows, and a GiST index on `geom`. A name
 /// taken is refused unless `target.replace`, which drops an ordinary table that holds a geometry
-/// column (never a partitioned table, and never with `CASCADE`: a view that uses it stops the drop) and makes the new one. Needs a
-/// connection from [`super::connect_writable`]. Cancel stops it between batches of rows and
-/// leaves nothing; the index is built in one statement with no check for Cancel.
+/// column (never a partitioned table, and never with `CASCADE`: a view that uses it stops the
+/// drop) and makes the new one. Needs a connection from [`super::connect_writable`]. Cancel stops
+/// it between batches of rows and leaves nothing; the index is built in one statement with no
+/// check for Cancel.
 pub fn export_new_table(conn: &Conn, ds: &Dataset, target: &ExportTarget<'_>) -> Result<Exported> {
     check_name("schema", target.schema)?;
     check_name("table", target.table)?;
@@ -223,7 +241,7 @@ pub fn export_new_table(conn: &Conn, ds: &Dataset, target: &ExportTarget<'_>) ->
     }
     let (geometry, multi) = geometry_column(ds);
     let (schema, table, srid) = (target.schema, target.table, target.srid);
-    conn.once("export", |c| {
+    conn.once(("export", "exported"), |c| {
         let mut t = c.build_transaction().start()?;
         if t.query_opt("SELECT 1 FROM pg_namespace WHERE nspname = $1", &[&schema])?.is_none() {
             return Ok(Err(DataError::Format(format!("the schema '{schema}' doesn't exist"))));
@@ -246,17 +264,15 @@ pub fn export_new_table(conn: &Conn, ds: &Dataset, target: &ExportTarget<'_>) ->
                 ))));
             }
             // An ordinary table only: dropping a partitioned table drops its partitions with it.
-            let spatial = kind == "r"
-                && t.query_opt(
+            let spatial = t
+                .query_opt(
                     "SELECT 1 FROM geometry_columns WHERE f_table_schema = $1 AND f_table_name = $2 \
                      UNION ALL SELECT 1 FROM geography_columns WHERE f_table_schema = $1 AND f_table_name = $2 LIMIT 1",
                     &[&schema, &table],
                 )?
                 .is_some();
-            if !spatial {
-                return Ok(Err(DataError::Format(format!(
-                    "{schema}.{table} holds no geometry column, so it isn't replaced; give another table name, or drop it in the database"
-                ))));
+            if let Some(refusal) = replace_refusal(schema, table, &kind, spatial) {
+                return Ok(Err(DataError::Format(refusal)));
             }
             t.batch_execute(&format!("DROP TABLE {}.{}", ident(schema), ident(table)))?;
             replaced = true;
@@ -355,6 +371,26 @@ mod tests {
         let (columns, renamed) = export_columns(&names(&["name", "n", "x", "born_on", "seen2", "_ok"]), &reserved());
         assert_eq!(columns, ["name", "n", "x", "born_on", "seen2", "_ok"]);
         assert!(renamed.is_empty(), "{renamed:?}");
+    }
+
+    #[test]
+    fn replace_names_the_real_reason_a_table_is_left_alone() {
+        let said = |kind, spatial| replace_refusal("public", "t", kind, spatial);
+        assert_eq!(said("r", true), None);
+        let plain = said("r", false).unwrap_or_default();
+        assert!(plain.contains("holds no geometry column"), "{plain}");
+        // A partitioned table or a view that has a geometry column isn't said to have none.
+        for (kind, what) in
+            [("p", "a partitioned table"), ("v", "a view"), ("m", "a view"), ("f", "a foreign table"), ("S", "not an ordinary table")]
+        {
+            for spatial in [true, false] {
+                let text = said(kind, spatial).unwrap_or_default();
+                assert!(
+                    text.contains(what) && text.contains("isn't replaced") && !text.contains("no geometry"),
+                    "{kind} {spatial}: {text}"
+                );
+            }
+        }
     }
 
     #[test]
