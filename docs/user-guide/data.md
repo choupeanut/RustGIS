@@ -709,7 +709,7 @@ rustgis-cli run --data permits.geojson \
   and the notice says how many features it left out. A layer read in place is read whole first,
   and refused when that wouldn't fit the memory planned for it: filter or clip it first.
 - A table name already taken is refused. With `"replace": true`, a table of that name that holds
-  a geometry column is dropped and made again; a table without one, a view, a partitioned or
+  a geometry (or geography) column is dropped and made again; a table without one, a view, a partitioned or
   foreign table (each said for what it is), or a table that a view uses (the drop never cascades),
   is left alone, and the export stops. The database needs the PostGIS extension, or the export
   says so and stops. A layer can't replace the table it reads.

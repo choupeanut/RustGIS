@@ -1157,10 +1157,18 @@ impl<'a> Builder<'a> {
         }
         if n.id() == "pg.exportLayer" {
             if let Some(dsn) = &self.s.postgis {
-                self.charge(dsn)?;
-                n.display.places.push(dsn.clone());
+                let shown = if dsn.contains("://") {
+                    rustgis_data::source::pgconn::public_label(dsn)
+                } else {
+                    rustgis_data::source::pgconn::public_label(&format!("postgres:{dsn}"))
+                }
+                .unwrap_or_else(|| "PostGIS".to_string());
+                self.charge(&shown)?;
+                n.display.places.push(shown.clone());
+                n.places.push(json!({"postgis": shown}));
+            } else {
+                n.places.push(json!({"postgis": Value::Null}));
             }
-            n.places.push(json!({"postgis": self.s.postgis}));
         }
         if crate::cmd::time::follows_sources(n.id()) {
             n.targets.push(Target::TimeSources(

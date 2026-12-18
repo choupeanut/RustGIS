@@ -14,10 +14,44 @@
 mod export;
 pub use export::{ExportTarget, Exported, MAX_NAME_BYTES, check_name, export_columns, export_new_table};
 
-/// Whether two PostgreSQL connections (saved `Database::label()` values or raw DSNs) address the
-/// same database: same normalized host/port endpoint and same database name, regardless of keyword
-/// order, URI vs keyword syntax, host case, default port, or loopback spelling.
+/// Whether two PostgreSQL connections (saved `Database::label()` values or raw DSNs) may address
+/// the same database: same database name and either a shared normalized host/port endpoint or an
+/// ambiguous pair on the same port (a hostname vs an IP address, or a Unix socket vs a host),
+/// failing safe so `replace: true` refuses when identity cannot be proven distinct.
 pub fn same_database(a: &str, b: &str) -> bool {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum HostKind {
+        Loopback,
+        Ip(std::net::IpAddr),
+        Name(String),
+        #[cfg(unix)]
+        Unix(std::path::PathBuf),
+    }
+    impl HostKind {
+        fn parse_tcp(raw: &str) -> Self {
+            let lower = raw.to_ascii_lowercase();
+            if lower == "localhost" {
+                return Self::Loopback;
+            }
+            if let Ok(ip) = lower.parse::<std::net::IpAddr>() {
+                return if ip.is_loopback() { Self::Loopback } else { Self::Ip(ip) };
+            }
+            Self::Name(lower)
+        }
+        fn may_match(&self, other: &Self) -> bool {
+            if self == other {
+                return true;
+            }
+            match (self, other) {
+                // A hostname may resolve to a literal IP address (including loopback).
+                (Self::Name(_), Self::Ip(_) | Self::Loopback) | (Self::Ip(_) | Self::Loopback, Self::Name(_)) => true,
+                // A Unix socket may serve the same local PostgreSQL server reached over TCP.
+                #[cfg(unix)]
+                (Self::Unix(_), _) | (_, Self::Unix(_)) => true,
+                _ => false,
+            }
+        }
+    }
     fn dsn(raw: &str) -> &str {
         let t = raw.trim();
         t.get(..9)
@@ -37,37 +71,33 @@ pub fn same_database(a: &str, b: &str) -> bool {
     if dbname(&ca) != dbname(&cb) {
         return false;
     }
-    let endpoints = |c: &postgres::Config| -> Vec<(String, u16)> {
+    let endpoints = |c: &postgres::Config| -> Vec<(HostKind, u16)> {
         let ports = c.get_ports();
         let port_for = |i: usize| ports.get(i).or_else(|| ports.first()).copied().unwrap_or(5432);
-        let norm_host = |h: &str| {
-            let lower = h.to_ascii_lowercase();
-            if matches!(lower.as_str(), "localhost" | "127.0.0.1" | "::1") { "localhost".to_string() } else { lower }
-        };
         if !c.get_hostaddrs().is_empty() {
             return c
                 .get_hostaddrs()
                 .iter()
                 .enumerate()
-                .map(|(i, ip)| (if ip.is_loopback() { "localhost".to_string() } else { ip.to_string() }, port_for(i)))
+                .map(|(i, ip)| (if ip.is_loopback() { HostKind::Loopback } else { HostKind::Ip(*ip) }, port_for(i)))
                 .collect();
         }
         // No host named: libpq's default local server, the same one either way.
         if c.get_hosts().is_empty() {
-            return vec![("localhost".to_string(), port_for(0))];
+            return vec![(HostKind::Loopback, port_for(0))];
         }
         c.get_hosts()
             .iter()
             .enumerate()
             .map(|(i, host)| {
                 let h = match host {
-                    postgres::config::Host::Tcp(name) => norm_host(name),
+                    postgres::config::Host::Tcp(name) => HostKind::parse_tcp(name),
                     #[cfg(unix)]
                     postgres::config::Host::Unix(dir) if !DEFAULT_SOCKET_DIRS.iter().any(|d| dir == std::path::Path::new(d)) => {
-                        format!("unix:{}", dir.display())
+                        HostKind::Unix(dir.clone())
                     }
                     #[cfg(unix)]
-                    postgres::config::Host::Unix(_) => "localhost".to_string(),
+                    postgres::config::Host::Unix(_) => HostKind::Loopback,
                 };
                 (h, port_for(i))
             })
@@ -75,7 +105,7 @@ pub fn same_database(a: &str, b: &str) -> bool {
     };
     let ea = endpoints(&ca);
     let eb = endpoints(&cb);
-    ea.iter().any(|x| eb.contains(x))
+    ea.iter().any(|(ha, pa)| eb.iter().any(|(hb, pb)| pa == pb && ha.may_match(hb)))
 }
 
 use super::client_pool::{Lease, Pool};

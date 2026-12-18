@@ -184,18 +184,17 @@ fn insert_sql(schema: &str, table: &str, columns: &[(String, &str)], rows: usize
     format!("INSERT INTO {}.{} ({}) VALUES {}", ident(schema), ident(table), names.join(", "), values.join(", "))
 }
 
-/// Why a relation of `kind` (`pg_class.relkind`) that `spatial` says holds a geometry column
-/// isn't replaced, or `None` when it is: only an ordinary table is.
+/// Why a relation of `kind` (`pg_class.relkind`) that `spatial` says holds a geometry or geography
+/// column isn't replaced, or `None` when it is: only an ordinary table is.
 fn replace_refusal(schema: &str, table: &str, kind: &str, spatial: bool) -> Option<String> {
     let rest = "so it isn't replaced; give another table name, or drop it in the database";
     if kind != "r" {
-        let what = match kind {
-            "p" => "a partitioned table",
-            "v" | "m" => "a view",
-            "f" => "a foreign table",
+        let is = match kind {
+            "p" => "a partitioned table, not an ordinary table",
+            "v" | "m" => "a view, not an ordinary table",
+            "f" => "a foreign table, not an ordinary table",
             _ => "not an ordinary table",
         };
-        let is = if what.starts_with("not") { what.to_string() } else { format!("{what}, not an ordinary table") };
         return Some(format!("{schema}.{table} is {is}, {rest}"));
     }
     (!spatial).then(|| format!("{schema}.{table} holds no geometry column, {rest}"))
@@ -537,9 +536,21 @@ mod tests {
         assert!(super::super::same_database("postgres:host=h1,h2 dbname=gis", "postgres:host=h2 dbname=gis"));
         assert!(super::super::same_database("postgres:host=h user=alice", "postgres:host=h user=alice dbname=alice"));
         assert!(super::super::same_database("postgres:dbname=gis user=postgres", "postgres:dbname=gis user=gisadmin"));
-        assert!(super::super::same_database("postgres:dbname=gis", "postgres:host=localhost dbname=gis"));
+        let default_host = std::env::var("PGHOST").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "localhost".into());
+        assert!(super::super::same_database("postgres:dbname=gis", &format!("postgres:host={default_host} dbname=gis")));
+        // Ambiguous endpoints on the same port and database (hostname vs IP, socket vs host) fail safe.
+        assert!(super::super::same_database("postgres:host=db.example dbname=gis", "postgres:host=10.0.0.12 dbname=gis"));
+        assert!(super::super::same_database("postgres:host=db.internal dbname=gis", "postgres:hostaddr=10.0.0.10 dbname=gis"));
+        #[cfg(unix)]
+        assert!(super::super::same_database("postgres:host=/custom/pg dbname=gis", "postgres:host=localhost dbname=gis"));
+        // Distinct database name, port, IP addresses or hostnames are not the same database.
         assert!(!super::super::same_database("postgres:host=h dbname=gis", "postgres:host=h dbname=other"));
         assert!(!super::super::same_database("postgres:host=h port=5432 dbname=gis", "postgres:host=h port=5433 dbname=gis"));
+        assert!(!super::super::same_database(
+            "postgres:host=db.example port=5432 dbname=gis",
+            "postgres:host=10.0.0.12 port=5433 dbname=gis"
+        ));
+        assert!(!super::super::same_database("postgres:host=10.0.0.10 dbname=gis", "postgres:host=10.0.0.11 dbname=gis"));
         assert!(!super::super::same_database("postgres:host=a dbname=gis", "postgres:host=b dbname=gis"));
     }
 }

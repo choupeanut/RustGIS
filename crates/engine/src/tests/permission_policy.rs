@@ -3858,12 +3858,14 @@ fn scoped_shape_preview_conditions_keep_the_owner_default_for_arrays() {
 #[test]
 fn changing_the_postgis_connection_invalidates_an_approved_export() {
     let mut s = world();
-    s.postgis = Some("host=dev.invalid dbname=gis user=u".into());
+    s.postgis = Some("postgresql://u:inline_secret@dev.invalid/gis?sslpassword=key_secret".into());
     let (full, _) = full_and_ask(4886);
     let call = Call::command("pg.exportLayer", json!({"layer": "Cities", "table": "cities_out", "replace": true}));
     let approved = pending(&s, &full, &call);
     assert!(!approved.review().remember);
-    s.postgis = Some("host=prod.invalid dbname=gis user=u".into());
+    let shown = serde_json::to_string(&approved.review().details).unwrap();
+    assert!(!shown.contains("inline_secret") && !shown.contains("key_secret"), "{shown}");
+    s.postgis = Some("postgresql://u@prod.invalid/gis".into());
     let err = s.run_permitted(full.clone(), approved.allow(), &call).unwrap_err();
     assert!(err.contains("changed since you approved it"), "{err}");
 
