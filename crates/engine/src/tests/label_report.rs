@@ -189,10 +189,29 @@ fn a_long_name_is_cut_in_the_list() {
     let mut s = towns();
     let id = s.map().layer_by_name("towns").unwrap().id;
     let long = "x".repeat(500);
-    s.map_mut().layer_mut(id).unwrap().dataset.push(Some(Geometry::Point(rustgis_geom::Coord::new(0.00005, 0.0))), vec![Cell::Text(long)]);
-    let report = s.run("labels.report", &json!({"limit": 2000})).unwrap();
-    let text = report["unplaced"].as_array().unwrap().iter().map(|n| n["text"].as_str().unwrap().chars().count()).max().unwrap();
-    assert!(text <= 201, "{text}");
+    // One long unplaced name (crowding Ouro) and one long placed name (clear to the right).
+    let ds = &mut s.map_mut().layer_mut(id).unwrap().dataset;
+    ds.push(Some(Geometry::Point(rustgis_geom::Coord::new(0.00005, 0.0))), vec![Cell::Text(long.clone())]);
+    ds.push(Some(Geometry::Point(rustgis_geom::Coord::new(0.25, 0.05))), vec![Cell::Text(long)]);
+    let mark = s.notice_mark();
+    let report = s.run("labels.report", &json!({"limit": 2000, "placed": true})).unwrap();
+    let long_unplaced = report["unplaced"].as_array().unwrap().iter().find_map(|n| {
+        let t = n["text"].as_str().unwrap();
+        t.starts_with("xxxx").then_some(t)
+    });
+    let long_placed = report["placed"].as_array().unwrap().iter().find_map(|n| {
+        let t = n["text"].as_str().unwrap();
+        t.starts_with("xxxx").then_some(t)
+    });
+    for t in [long_unplaced.expect("cut unplaced name"), long_placed.expect("cut placed name")] {
+        assert_eq!(t.chars().count(), 200, "ellipsis fits within 200 chars: {t}");
+        assert!(t.ends_with('…'), "{t}");
+    }
+    let said = s.notices_since(mark);
+    assert!(
+        said.iter().any(|n| n.loss() == Some(rustgis_data::loss::LossCode::ChangedCut) && n.text.contains("2 label name(s)")),
+        "{said:?}"
+    );
 }
 
 /// Removes the files of a layer read in place when the test ends, a failed one included.
@@ -245,8 +264,10 @@ fn a_layer_read_in_place_that_is_not_counted_is_said() {
     assert_eq!(counts(&report), (2, 1));
     let said = s.notices_since(mark);
     assert!(
-        said.iter()
-            .any(|n| n.text.contains("Pending") && n.text.contains("its names aren't counted") && n.text.contains("can cover other names")),
+        said.iter().any(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedLabelReport)
+            && n.text.contains("Pending")
+            && n.text.contains("its names aren't counted")
+            && n.text.contains("can cover other names")),
         "{said:?}"
     );
     // Hidden, it takes up no room and says nothing.
@@ -267,6 +288,11 @@ fn a_picture_too_large_to_place_in_is_refused() {
     s.view_size = (2000.0, 2000.0);
     let said = s.run("labels.report", &json!({"width": 8192})).unwrap_err().to_string();
     assert!(said.contains("width times height is 16384000 pixels"), "{said}");
+    // Even with both sides omitted, an oversized viewport is refused.
+    s.view_size = (5000.0, 4000.0);
+    let said = s.run("labels.report", &json!({})).unwrap_err().to_string();
+    assert!(said.contains("width times height is 20000000 pixels"), "{said}");
+    s.view_size = (800.0, 600.0);
     // A frame as large as a poster at a point a pixel.
     let frame = framed(&mut s, 500_000.0);
     s.run("layout.update", &json!({"element": frame, "w": 9000, "h": 9000})).unwrap();
@@ -335,4 +361,40 @@ fn a_name_the_frames_grid_covers_is_left_out() {
     assert_eq!(before.0 + before.1, 60, "{plain}");
     assert_eq!(after.0 + after.1, 60, "every name is counted, covered or not: {gridded}");
     assert!(before.1 < after.1 && after.0 < before.0, "the grid's labels take names out: {before:?} then {after:?}");
+}
+
+#[test]
+fn a_named_hidden_layer_emits_a_notice() {
+    let mut s = towns();
+    s.run("layer.visibility", &json!({"layer": "towns", "visible": false})).unwrap();
+    let mark = s.notice_mark();
+    let report = s.run("labels.report", &json!({"layer": "towns"})).unwrap();
+    assert_eq!(counts(&report), (0, 0), "{report}");
+    let said = s.notices_since(mark);
+    assert!(said.iter().any(|n| n.text.contains("towns") && n.text.contains("hidden")), "{said:?}");
+}
+
+#[test]
+fn render_notices_keep_obstacles_repel_and_grid_step_but_drop_other_styling() {
+    use rustgis_data::loss::{LossCode, Note};
+    let said = rustgis_render::ShadowsSaid {
+        notices: vec![
+            Note::loss(LossCode::ApproximatedLabelRepel, "crowded labels fell back"),
+            Note::plain("Roads: 5 points, lines or polygons in view aren't kept off by labels"),
+            Note::loss(LossCode::ChangedGridStep, "grid step widened"),
+            Note::plain("Roads: dashed lines drawn solid"),
+        ],
+        keys: vec![
+            "approximated\0repel_bounded".into(),
+            "approximated\0Roads\0obstacles".into(),
+            "approximated\0\0graticule step widened false ".into(),
+            "approximated\0Roads\0dashes".into(),
+        ],
+        ..Default::default()
+    };
+    let kept = crate::cmd::label_report::label_notices(said);
+    assert_eq!(kept.len(), 3, "{kept:?}");
+    assert!(kept[0].loss == Some(LossCode::ApproximatedLabelRepel) && kept[0].text.starts_with("The labels: "));
+    assert!(kept[1].loss.is_none() && kept[1].text.contains("aren't kept off by labels") && kept[1].text.starts_with("The labels: "));
+    assert!(kept[2].loss == Some(LossCode::ChangedGridStep) && kept[2].text.starts_with("The labels: "));
 }

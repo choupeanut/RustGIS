@@ -17,12 +17,38 @@ fn a_census_counts_every_name_left_out_past_what_view_unplaced_keeps() {
     assert_eq!((p.labels.len(), p.unplaced.len()), (1, 2000));
     assert!(!label_census::active());
     let (p, census) = label_census(|| place_labels(crowd(2500), Vec::new(), 300.0, 120.0, false));
-    assert_eq!(p.unplaced.len(), 2499, "the previews are kept for the census to count");
+    assert_eq!(p.unplaced.len(), 2000, "View Unplaced keeps its 2000-preview cap");
     assert_eq!((census.placed.len(), census.left_out.len()), (1, 2499));
     assert_eq!(census.placed[0].key, (1, 0, 0, 0), "the first by weight is the one placed");
     assert!(!census.placed[0].moved);
     assert_eq!(census.left_out[0].key.0, 1);
     assert_eq!(census.left_out[0].text, "Name 1");
+    // Without View Unplaced, no preview PlacedLabels are built at all, while the census still counts all 2499.
+    let (p, census) = label_census(|| place_labels_with_previews(crowd(2500), Vec::new(), Vec::new(), 300.0, 120.0, false, false));
+    assert!(p.unplaced.is_empty(), "no previews built when show_unplaced is false");
+    assert_eq!((census.placed.len(), census.left_out.len()), (1, 2499));
+}
+
+#[test]
+fn a_census_counts_names_past_compaction_limit() {
+    let mut d = rustgis_data::Dataset::new("p", GeometryType::Point, vec![rustgis_data::Field::new("name", rustgis_data::FieldType::Text)]);
+    for i in 0..40_005 {
+        d.push(Some(Geometry::Point(Coord::new(5.0, 3.0))), vec![rustgis_data::Value::Text(format!("f{i}"))]);
+    }
+    let mut m = Map::new("t");
+    let id = m.add_dataset(d);
+    let l = m.layer_mut(id).unwrap();
+    l.labels.enabled = true;
+    l.labels.default.field = "name".into();
+    let camera = rustgis_map::Camera::new(rustgis_geom::lonlat_to_merc(Coord::new(5.0, 3.0)), 1200.0);
+    m.camera = camera;
+    let view = View { width: 1200.0, height: 800.0, pixels_per_point: 1.0, camera, sky: false };
+    PEAK_CANDIDATES.set(0);
+    let (frame, census) = label_census(|| render_offscreen(&mut m, &view).unwrap());
+    assert_eq!(frame.labels.len(), 1);
+    let peak = PEAK_CANDIDATES.get();
+    assert!((40_000..=40_001).contains(&peak), "compaction still ran at peak {peak}");
+    assert_eq!(census.placed.len() + census.left_out.len(), 40_005, "every candidate is counted past compaction");
 }
 
 #[test]

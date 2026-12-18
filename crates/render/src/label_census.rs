@@ -127,8 +127,15 @@ pub(crate) fn covered(key: LabelKey) {
     });
 }
 
-/// How many labels left out of a placement keep a preview: what View Unplaced draws, or every one a
-/// census is open to count (at most the labels a placement reads).
-pub(crate) fn preview_room(most_heads: usize) -> usize {
-    if active() { most_heads } else { 2000 }
+/// Appends names discarded before placement (by candidate compaction) to the active census.
+pub(crate) fn add_left_out(extra: impl IntoIterator<Item = (LabelKey, String)>) {
+    OPEN.with_borrow_mut(|open| {
+        let Some(census) = open else { return };
+        census.left_out.extend(
+            extra
+                .into_iter()
+                .filter(|(key, text)| key.0 != u32::MAX && !text.is_empty())
+                .map(|(key, text)| CensusLeftOut { key, text: one_line(&text) }),
+        );
+    });
 }

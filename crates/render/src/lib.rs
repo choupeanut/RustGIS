@@ -3460,13 +3460,18 @@ thread_local! {
 
 /// Keep exactly the candidates the upstream placement limit can consider, with stable ties. The
 /// same labels are placed whenever it runs: placement sorts by the same order and keeps the first
-/// 20,000, so what is dropped here could never have been among them.
-fn compact_label_candidates(candidates: &mut Vec<Candidate>) {
+/// 20,000, so what is dropped here could never have been among them. When a label census is open,
+/// the discarded candidates' keys and texts are kept in `compacted` so every candidate is counted.
+fn compact_label_candidates(candidates: &mut Vec<Candidate>, compacted: &mut Vec<(rustgis_map::LabelKey, String)>) {
     #[cfg(test)]
     PEAK_CANDIDATES.set(PEAK_CANDIDATES.get().max(candidates.len()));
     if candidates.len() > 40_000 {
         candidates.sort_by(placed_first);
-        candidates.truncate(20_000);
+        if label_census::active() {
+            compacted.extend(candidates.drain(20_000..).map(|c| (c.key, c.label.text)));
+        } else {
+            candidates.truncate(20_000);
+        }
     }
 }
 
@@ -6489,6 +6494,7 @@ fn render_frame_attempt(
 
     // Layers, bottom first.
     let mut label_candidates: Vec<Candidate> = Vec::new();
+    let mut compacted_labels: Vec<(rustgis_map::LabelKey, String)> = Vec::new();
     let mut label_obstacles: Vec<Obstacle> = Vec::new();
     // How many obstacles a frame may hold, asked of the system once a frame, when a layer needs it.
     let mut obstacle_room: Option<usize> = None;
@@ -9997,7 +10003,7 @@ fn render_frame_attempt(
                             // A layer held in memory gives its candidates up as they are
                             // gathered, not after the last, when nothing keeps them for a later frame.
                             if !keeps_labels && over_mark.is_none() && matches!(labels_to, Labels::Own | Labels::Turned(_)) {
-                                compact_label_candidates(&mut label_candidates);
+                                compact_label_candidates(&mut label_candidates, &mut compacted_labels);
                             }
                         }
                     }
@@ -10011,7 +10017,7 @@ fn render_frame_attempt(
                 gave_labels = Some(Gathered { candidates: candidates.to_vec(), obstacles: obstacles.to_vec(), ..Default::default() });
             }
             if complete_source && matches!(labels_to, Labels::Own | Labels::Turned(_)) {
-                compact_label_candidates(&mut label_candidates);
+                compact_label_candidates(&mut label_candidates, &mut compacted_labels);
             }
             Ok(())
         };
@@ -10556,6 +10562,9 @@ fn render_frame_attempt(
         lock.is_some(),
         display.show_unplaced,
     );
+    if !compacted_labels.is_empty() {
+        label_census::add_left_out(compacted_labels);
+    }
     let keep_label_layers = full_res_rasters || pm.is_recording();
     let mut label_layers = LabelLayers::of(&placed, keep_label_layers);
     // (The lock is never taken from a tilted view: its labels' places out of sight are dropped,
@@ -11888,8 +11897,6 @@ struct Placement {
     labels: Vec<PlacedLabel>,
     unplaced: Vec<PlacedLabel>,
     unplaced_layers: Vec<u32>,
-    /// The key of each label in `unplaced`, run alongside it.
-    unplaced_keys: Vec<rustgis_map::LabelKey>,
     /// The key of each placed label, and the place it took.
     keys: Vec<(rustgis_map::LabelKey, rustgis_map::LockedPlace)>,
     line_anchors: Vec<(rustgis_map::LabelKey, Coord)>,
@@ -12220,10 +12227,9 @@ fn place_labels_with_previews(
 ) -> Placement {
     let mut cands: Vec<Candidate> = cands.into_iter().map(Into::into).collect();
     cands.sort_by(placed_first);
-    // A census (#4883) counts what is left out too, whatever View Unplaced shows, and the labels
-    // past those a placement reads, which it has no room for.
+    // A census (#4883) counts what is left out as lightweight (key, text) pairs without building
+    // View Unplaced previews past View Unplaced's cap, plus the labels past MOST_HEADS.
     let counting = label_census::active();
-    let show_unplaced = show_unplaced || counting;
     let unreached: Vec<_> = if counting && cands.len() > MOST_HEADS {
         cands.split_off(MOST_HEADS).into_iter().map(|c| (c.key, c.label.text)).collect()
     } else {
@@ -12239,14 +12245,8 @@ fn place_labels_with_previews(
         let (text, icon) = label_boxes(l);
         text.iter().chain(&icon).for_each(|b| grid.insert(*b));
     }
-    let mut out = Placement {
-        labels: fixed,
-        unplaced: Vec::new(),
-        unplaced_layers: Vec::new(),
-        unplaced_keys: Vec::new(),
-        keys: Vec::new(),
-        line_anchors: Vec::new(),
-    };
+    let mut out =
+        Placement { labels: fixed, unplaced: Vec::new(), unplaced_layers: Vec::new(), keys: Vec::new(), line_anchors: Vec::new() };
     let outside = |b: &[f32; 4]| b[2] < 0.0 || b[3] < 0.0 || b[0] > w || b[1] > h;
     let (mut searches, mut spots) = (MAX_CALLOUT_SEARCHES, MAX_CALLOUT_SPOTS);
     // Same work bound as 20,000 heads with eight positions, shared across all bands.
@@ -12254,10 +12254,12 @@ fn place_labels_with_previews(
     let mut placed_groups = std::collections::HashSet::new();
     let mut placed_texts = PlacedTexts::default();
     let mut unplaced = Vec::new();
+    let mut left_out: Vec<(rustgis_map::LabelKey, String)> = Vec::new();
     for mut head in cands.into_iter().take(MOST_HEADS) {
         let fallbacks = head.line.as_mut().map(|line| std::mem::take(&mut line.fallbacks)).unwrap_or_default();
         // Siblings are contiguous: hold just one temporary preview until the group finishes.
         let mut pending = None;
+        let mut census_pending: Option<(rustgis_map::LabelKey, bool, String)> = None;
         for Candidate {
             label: mut l,
             key,
@@ -12508,7 +12510,10 @@ fn place_labels_with_previews(
                 if repel.is_some() {
                     repelled.crowded.insert(key);
                 }
-                if show_unplaced && has_text && unplaced.len() < label_census::preview_room(MOST_HEADS) && pending.is_none() {
+                if counting && has_text && census_pending.is_none() {
+                    census_pending = Some((key, grouped, l.text.clone()));
+                }
+                if show_unplaced && has_text && unplaced.len() < 2000 && pending.is_none() {
                     pending = Some((key, grouped, PlacedLabel { color: UNPLACED, halo: Some(halo_for(UNPLACED)), icon: None, ..l }));
                 }
                 continue;
@@ -12553,20 +12558,23 @@ fn place_labels_with_previews(
         {
             unplaced.push(preview);
             out.unplaced_layers.push(key.0);
-            out.unplaced_keys.push(key);
             repelled.unplaced.push(key);
+        }
+        if let Some((key, grouped, text)) = census_pending
+            && (!grouped || !placed_groups.contains(&key))
+        {
+            left_out.push((key, text));
         }
     }
     out.unplaced = unplaced;
-    repelled.apply(&mut out, &obstacles, w, h, show_unplaced);
+    repelled.apply(&mut out, &obstacles, w, h, show_unplaced, counting.then_some(&mut left_out));
     let looks = MOST_LINE_LOOKS;
     #[cfg(test)]
     let looks = looks.min(LINE_LOOKS.get());
     draw_to_letters(&mut out, looks, w, h);
     if counting {
         let fixed = out.labels.len().saturating_sub(out.keys.len());
-        let left_out = out.unplaced_keys.iter().copied().zip(out.unplaced.iter().map(|l| l.text.clone()));
-        label_census::record(&out.labels, fixed, out.keys.iter().map(|(k, p)| (*k, p.callout.is_some())), left_out, unreached);
+        label_census::record(&out.labels, fixed, out.keys.iter().map(|(k, p)| (*k, p.callout.is_some())), left_out.into_iter(), unreached);
     }
     out
 }
@@ -12744,7 +12752,15 @@ impl Repelled {
     /// Moves apart the labels left out or taken off their own place and those round them, when
     /// that shows more of them than the placement did: their places in `out` then, with a line
     /// back to the feature of each that ends away from it, and the rest shown as unplaced.
-    fn apply(self, out: &mut Placement, obstacles: &Obstacles, w: f32, h: f32, show_unplaced: bool) {
+    fn apply(
+        self,
+        out: &mut Placement,
+        obstacles: &Obstacles,
+        w: f32,
+        h: f32,
+        show_unplaced: bool,
+        mut left_out: Option<&mut Vec<(rustgis_map::LabelKey, String)>>,
+    ) {
         // Crowded ones the pass can't move are left out as one at a time leaves them: counted
         // (but one a tilted view's other band placed).
         let unmoved = self.crowded.intersection(&self.unstarted).filter(|k| !self.placed.contains_key(k)).count();
@@ -12969,8 +12985,9 @@ impl Repelled {
         out.unplaced.retain(|_| keep.next().copied().unwrap_or(true));
         let mut keep = shown.iter();
         out.unplaced_layers.retain(|_| keep.next().copied().unwrap_or(true));
-        let mut keep = shown.iter();
-        out.unplaced_keys.retain(|_| keep.next().copied().unwrap_or(true));
+        if let Some(left_out) = left_out.as_deref_mut() {
+            left_out.retain(|(key, _)| !parted.contains(key));
+        }
         for ((s, by), back) in part.iter().zip(moved).zip(back) {
             if back {
                 continue;
@@ -12978,10 +12995,14 @@ impl Repelled {
             let mut l = s.label.clone();
             l.collide.callout = None;
             let Some(repel::Spot { by: [dx, dy], lines, routes }) = by else {
-                if show_unplaced && !l.text.is_empty() && out.unplaced.len() < label_census::preview_room(MOST_HEADS) {
+                if let Some(left_out) = left_out.as_deref_mut()
+                    && !l.text.is_empty()
+                {
+                    left_out.push((s.key, l.text.clone()));
+                }
+                if show_unplaced && !l.text.is_empty() && out.unplaced.len() < 2000 {
                     out.unplaced.push(PlacedLabel { color: UNPLACED, halo: Some(halo_for(UNPLACED)), icon: None, ..l });
                     out.unplaced_layers.push(s.key.0);
-                    out.unplaced_keys.push(s.key);
                 }
                 continue;
             };

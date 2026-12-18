@@ -287,8 +287,7 @@ fn a_line_that_no_route_is_known_to_be_clear_for_stays_as_placed() {
     let name = PlacedLabel { collide: rustgis_tiles::Collide { callout: Some(relative), ..name.collide }, ..name };
     let drawn = |others: &[(f32, f32)], most: Option<f32>, looks: u64| {
         let (labels, unplaced, unplaced_layers) = (vec![name.clone()], Vec::new(), Vec::new());
-        let mut out =
-            Placement { labels, unplaced, unplaced_layers, unplaced_keys: Vec::new(), keys: Vec::new(), line_anchors: Vec::new() };
+        let mut out = Placement { labels, unplaced, unplaced_layers, keys: Vec::new(), line_anchors: Vec::new() };
         out.labels[0].collide.callout_reach = most.unwrap_or(0.0);
         out.labels.extend(others.iter().map(|&(x, y)| PlacedLabel { y, ..crate::tests::label("Vau", x, None, 0.0) }));
         draw_to_letters(&mut out, looks, 600.0, 400.0);
@@ -486,14 +485,7 @@ fn an_underline_is_drawn_only_clear_of_the_other_names_and_within_its_longest() 
         l.collide.callout_reach = most.map_or(90.0, |t| near + (long - near) * t);
         let others = other.map(|(name, x)| PlacedLabel { y, ..crate::tests::label(name, x, None, 0.0) });
         let labels = std::iter::once(l).chain(others).collect();
-        let mut out = Placement {
-            labels,
-            unplaced: Vec::new(),
-            unplaced_layers: Vec::new(),
-            unplaced_keys: Vec::new(),
-            keys: Vec::new(),
-            line_anchors: Vec::new(),
-        };
+        let mut out = Placement { labels, unplaced: Vec::new(), unplaced_layers: Vec::new(), keys: Vec::new(), line_anchors: Vec::new() };
         draw_to_letters(&mut out, 10_000, 600.0, 400.0);
         out.labels[0].collide.underline.is_some()
     };
@@ -518,14 +510,8 @@ fn an_underline_is_drawn_only_clear_of_the_other_names_and_within_its_longest() 
         let long = (from[0] - end).hypot(from[1] - y);
         assert!(near <= reach && long > reach, "reach={reach}, near={near}, long={long}");
         l.collide.callout = Some([line[0] - l.x, line[1] - l.y, line[2] - l.x, line[3] - l.y]);
-        let mut out = Placement {
-            labels: vec![l],
-            unplaced: Vec::new(),
-            unplaced_layers: Vec::new(),
-            unplaced_keys: Vec::new(),
-            keys: Vec::new(),
-            line_anchors: Vec::new(),
-        };
+        let mut out =
+            Placement { labels: vec![l], unplaced: Vec::new(), unplaced_layers: Vec::new(), keys: Vec::new(), line_anchors: Vec::new() };
         draw_to_letters(&mut out, 10_000, 600.0, 400.0);
         out.labels[0].collide.underline.is_some()
     };
