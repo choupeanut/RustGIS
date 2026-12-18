@@ -207,12 +207,24 @@ fn named_table(s: &Session, p: &Value) -> Result<Option<usize>, String> {
 }
 
 /// Selects rows of a standalone table by a where clause: the same engine and modes as a layer's,
-/// kept in memory with the table, and undone and redone with the project. A table has no
-/// definition query, time window or display filters, so every row is a candidate.
+/// kept in memory with the table, and undone and redone with the project. Only rows kept by the
+/// table's definition query are selected; hidden matches are reported, as for a layer.
 fn table_by_attributes(s: &mut Session, i: usize, p: &Value) -> CmdResult {
     let w = ps(p, "where").ok_or("where is required")?;
     let table = s.project.tables.get(i).ok_or("no such table")?;
-    let rows = rustgis_data::query::select_with_diagnostics(w, &table.dataset)?;
+    let resolved = table.resolve_rows(&table.dataset, rustgis_map::rows::Policy::Query);
+    let query_error = resolved.query_error;
+    let mut rows = rustgis_data::query::select_with_diagnostics(w, &table.dataset)?;
+    let mut hidden = Vec::new();
+    if let rustgis_map::rows::Rows::Subset(kept) = resolved.rows {
+        rows.retain(|r| {
+            let shown = kept.binary_search(r).is_ok();
+            if !shown {
+                hidden.push(*r);
+            }
+            shown
+        });
+    }
     let applied = rows.len();
     s.selection_intent = s.selection_intent.max(s.selection_epoch());
     let table = s.project.tables.get_mut(i).ok_or("no such table")?;
@@ -230,9 +242,28 @@ fn table_by_attributes(s: &mut Session, i: usize, p: &Value) -> CmdResult {
     table.selection.sort_unstable();
     table.selection.dedup();
     let selected = table.selection.len();
+    let unselected = hidden.iter().filter(|r| table.selection.binary_search(r).is_err()).count();
     let name = table.dataset.name.clone();
+    if let Some(error) = query_error {
+        s.notify_loss(
+            rustgis_data::loss::LossCode::AssumedNoQuery,
+            NoticeText::format(
+                "1 table with an unreadable definition query; selecting without that query: {name}: {error}",
+                [("name", name.clone().into()), ("error", error.into())],
+            ),
+        );
+    }
     // A template, so a translated interface says it in its language; the table's name stays literal.
     s.notify_text(NoticeText::format("{n} rows selected in {name}", [("n", selected.to_string().into()), ("name", name.into())]), false);
+    if unselected > 0 {
+        s.notify_text(
+            NoticeText::format(
+                "{n} more rows match but are hidden by the table's definition query, and aren't selected",
+                [("n", unselected.to_string().into())],
+            ),
+            false,
+        );
+    }
     Ok(json!({"selected": selected, "matched": applied}))
 }
 
@@ -601,7 +632,7 @@ fn say_streamed_searched(s: &mut Session) {
 
 /// A layer read in place that holds only part of its features: its name, how many it holds and,
 /// when known, how many it has. `None` for a layer read whole or in full for the view.
-fn partly_read(l: &rustgis_map::Layer) -> Option<(String, u64, Option<u64>)> {
+pub(super) fn partly_read(l: &rustgis_map::Layer) -> Option<(String, u64, Option<u64>)> {
     let src = l.source.as_ref()?;
     let read = l.dataset.features.len() as u64;
     let total = src.exact_count();
@@ -643,6 +674,51 @@ fn say_streamed_covered(s: &mut Session, id: u32, what: Covered) {
         ),
         (Covered::Switched, None) => NoticeText::format(
             "{layer}: {read} features read for the view were switched; its total isn't known, so there may be more: Load All Features (layer.loadAll) to switch them all",
+            [("layer", layer), ("read", read)],
+        ),
+    };
+    s.notify_text(text, false);
+}
+
+/// What looked at the features of a layer read in place ([`say_streamed_checked`]).
+#[derive(Clone, Copy)]
+pub(super) enum Checked {
+    /// A domain's count of the values outside it.
+    Domain,
+    /// Data Engineering, or Exploratory Analysis without a definition query.
+    Analysis,
+    /// Exploratory Analysis when a definition query filters the layer.
+    FilteredAnalysis,
+}
+
+/// Says that a check or an analysis of layer `id`'s values looked only at the features read for the
+/// view (#4940); nothing for a layer read whole or in full.
+pub(super) fn say_streamed_checked(s: &mut Session, id: u32, what: Checked) {
+    let Some((layer, read, total)) = s.map().layer(id).and_then(partly_read) else { return };
+    let (layer, read) = (layer.into(), read.to_string().into());
+    let text = match (what, total) {
+        (Checked::Domain, Some(total)) => NoticeText::format(
+            "{layer}: only {read} of its {total} features read for the view were checked: Load All Features (layer.loadAll) to check them all",
+            [("layer", layer), ("read", read), ("total", total.to_string().into())],
+        ),
+        (Checked::Domain, None) => NoticeText::format(
+            "{layer}: {read} features read for the view were checked; its total isn't known, so there may be more: Load All Features (layer.loadAll) to check them all",
+            [("layer", layer), ("read", read)],
+        ),
+        (Checked::Analysis, Some(total)) => NoticeText::format(
+            "{layer}: only {read} of its {total} features read for the view were analyzed: Load All Features (layer.loadAll) to analyze them all",
+            [("layer", layer), ("read", read), ("total", total.to_string().into())],
+        ),
+        (Checked::Analysis, None) => NoticeText::format(
+            "{layer}: {read} features read for the view were analyzed; its total isn't known, so there may be more: Load All Features (layer.loadAll) to analyze them all",
+            [("layer", layer), ("read", read)],
+        ),
+        (Checked::FilteredAnalysis, Some(total)) => NoticeText::format(
+            "{layer}: only {read} of its {total} features read for the view were considered: Load All Features (layer.loadAll) to analyze all features the definition query keeps",
+            [("layer", layer), ("read", read), ("total", total.to_string().into())],
+        ),
+        (Checked::FilteredAnalysis, None) => NoticeText::format(
+            "{layer}: {read} features read for the view were considered; its total isn't known, so there may be more: Load All Features (layer.loadAll) to analyze all features the definition query keeps",
             [("layer", layer), ("read", read)],
         ),
     };
