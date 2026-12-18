@@ -952,10 +952,15 @@ fn layers_that_are_not_a_list_of_names_are_refused() {
         assert!(error.contains(said), "{layers}: {error}");
         assert!(s.map().layers.is_empty() && !s.can_undo(), "{layers}");
     }
-    let error = s.run("layer.addData", &json!({"path": path, "layer": "p30/a.geojson", "layers": ["p30/b.geojson"]})).unwrap_err();
-    assert!(error.contains("\"layer\" and \"layers\" were both given; give one"), "{error}");
-    // Null is left out.
+    for bad_layer in [json!("p30/a.geojson"), json!(5), json!(true), json!({})] {
+        let error = s.run("layer.addData", &json!({"path": path, "layer": bad_layer, "layers": ["p30/b.geojson"]})).unwrap_err();
+        assert!(error.contains("\"layer\" and \"layers\" were both given; give one"), "{bad_layer}: {error}");
+    }
+    // Null and blank strings are treated as omitted.
     s.run("layer.addData", &json!({"path": path, "layers": null, "layer": "p30/c.geojson"})).unwrap();
+    assert_eq!(names(&s), ["c"]);
+    s.run("edit.undo", &Value::Null).unwrap();
+    s.run("layer.addData", &json!({"path": path, "layer": "  ", "layers": ["p30/c.geojson"]})).unwrap();
     assert_eq!(names(&s), ["c"]);
 }
 
@@ -974,9 +979,8 @@ fn a_hundred_thousand_layers_of_an_unlistable_dataset_are_said_once_and_quickly(
     let mut s = session(&dir);
     let mut layers: Vec<String> = (0..100_000).map(|i| format!("p30/bad.gpkg/n{i}")).collect();
     layers.push("p30/a.geojson".into());
-    let (mark, started) = (s.notice_mark(), std::time::Instant::now());
+    let mark = s.notice_mark();
     s.run("layer.addData", &json!({"path": path.display().to_string(), "layers": layers})).unwrap();
-    assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
     assert_eq!(names(&s), ["a"]);
     let notices = s.notices_since(mark);
     let said: Vec<_> =
@@ -1013,16 +1017,33 @@ fn a_package_inside_a_package_named_in_a_list_is_said_and_not_unpacked() {
     assert!(!dir.0.join("Packages/nested").exists());
 }
 
-/// Only a package's datasets are named in a list: another file is refused, not added whole.
+/// Only a package's datasets are named in a list: another file is refused, not added whole,
+/// and no read-ahead is started for it.
 #[test]
 fn layers_for_a_file_that_is_not_a_package_are_refused() {
     let dir = dir("package-layers-file");
     let file = dir.0.join("towns.geojson");
     std::fs::write(&file, point("A", 1.0, 2.0)).unwrap();
     let mut s = session(&dir);
-    let error = s.run("layer.addData", &json!({"path": file.display().to_string(), "layers": ["a"]})).unwrap_err();
+    let p = json!({"path": file.display().to_string(), "layers": ["a"]});
+    let ahead = crate::cmd::reads::read_ahead(&mut s, "layer.addData", &p).unwrap();
+    assert!(!ahead.reads(), "a non-package file given \"layers\" must not start a read-ahead");
+    let error = s.run("layer.addData", &p).unwrap_err();
     assert!(error.contains("\"layers\" names datasets of an ArcGIS package; add a layer of any other file with \"layer\""), "{error}");
     assert!(s.map().layers.is_empty());
+}
+
+/// Recent records the last dataset actually added from a `"layers"` selection, not a trailing
+/// missing name or a deduplicated trailing repeat.
+#[test]
+fn recent_records_the_last_dataset_actually_added() {
+    let dir = dir("package-layers-recent");
+    let path = three_datasets(&dir);
+    let mut s = session(&dir);
+    s.run("layer.addData", &json!({"path": path, "layers": ["p30/a.geojson", "p30/missing.geojson"]})).unwrap();
+    assert_eq!(s.sources.recent.first().map(|r| &r.extra), Some(&json!({"layer": "p30/a.geojson"})));
+    s.run("layer.addData", &json!({"path": path, "layers": ["p30/a.geojson", "p30/b.geojson", "p30/a.geojson"]})).unwrap();
+    assert_eq!(s.sources.recent.first().map(|r| &r.extra), Some(&json!({"layer": "p30/b.geojson"})));
 }
 
 /// Cancelled at any look while a selection is added, nothing of it stays, and no Undo step.

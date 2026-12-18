@@ -3098,6 +3098,9 @@ fn add_data_prepare(s: &mut Session, p: &Value, _: super::reads::ReadContext) ->
     if ps(p, "path").is_some_and(super::packages::is_package) {
         return Ok(with_style_beside_ahead(p, super::packages::ahead(s, p, !s.in_place_wait)).into());
     }
+    if p.get("layers").is_some_and(|layers| !layers.is_null()) {
+        return Ok(None.into());
+    }
     Ok(with_style_beside_ahead(p, add_data_ahead(p, !s.in_place_wait)).into())
 }
 
