@@ -15,9 +15,10 @@ pub fn commands() -> Vec<C> {
             .roles(&[])
             .effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network).with(crate::policy::Effect::Files))
             .export("Download STAC Assets", download_work)
+            .opens(open_login)
             .view()
             .params(
-                r#"{"items": [STAC items as stac.search returns them, or {"url": an item's address}, each with its own "asset"?: key], "asset"?: key for those without one (default: each item's, as stac.addAsset picks it), "folder": where the files are saved (made when missing; a file already downloaded there from the same address is kept and not fetched again), "list"?: a .json file name in the folder (a STAC ItemCollection of the items saved, naming their files, for stac.addMosaic; replaces an earlier list of that name, and is refused if the name holds anything else), "anonymous"?: bool (read without any saved login or implicit credentials)}"#,
+                r#"{"items": [STAC items as stac.search returns them, or {"url": an item's address}, each with its own "asset"?: key], "asset"?: key for those without one (default: each item's, as stac.addAsset picks it), "folder": where the files are saved (made when missing; a file already downloaded there from the same address is kept and not fetched again), "list"?: a .json file name in the folder (a STAC ItemCollection of the items saved, naming their files, for stac.addMosaic; replaces an earlier list of that name, and is refused if the name holds anything else), "connection"?: "as service.add: the saved web-service connection whose login the items and files at its own address are read with (others are read without it; none is sent when it is left out)", "anonymous"?: bool (read without any saved login or implicit credentials)}"#,
             ),
     ]
 }
@@ -27,8 +28,14 @@ fn download_work(_: &Session, _: &Value) -> Result<Work, String> {
     Err("the web app can't save to a folder; download STAC assets in the desktop app".into())
 }
 
+/// The web app saves nothing: its work says so.
+#[cfg(target_arch = "wasm32")]
+fn open_login(_: &mut Session, _: &Value) -> Result<(), String> {
+    Ok(())
+}
+
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use desktop::download_work;
+pub(crate) use desktop::{download_work, open_login};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod desktop {
@@ -44,6 +51,7 @@ mod desktop {
     use crate::cmd::{b, ps};
     use crate::render::rustgis_tiles::address::Reach;
     use crate::render::rustgis_tiles::{cache, logins, stac};
+    use crate::service_logins::Carried;
 
     /// The most bytes one file may have. It goes to disk as it arrives, so the limit is not memory's.
     const MAX_FILE: u64 = 16 << 30;
@@ -56,6 +64,41 @@ mod desktop {
     const NAMED: usize = 3;
     /// The most bytes of a file name before its digest and extension: file systems limit bytes.
     const MAX_NAME: usize = 150;
+
+    /// The saved connection `connection` names, by its id: none when it is left out, null or blank.
+    fn connection_key(p: &Value) -> Result<Option<&str>, String> {
+        match p.get("connection") {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(id)) if id.trim().is_empty() => Ok(None),
+            Some(Value::String(id)) => Ok(Some(id.as_str())),
+            Some(_) => Err(crate::service_logins::CONNECTION_TEXT.into()),
+        }
+    }
+
+    /// Whether the run reads without any login, which a connection's login contradicts.
+    fn is_anonymous(s: &Session, p: &Value) -> bool {
+        s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true)
+    }
+
+    const NOT_BOTH: &str = "connection and anonymous can't both be given: an anonymous read sends no login";
+
+    /// Opens the login of `connection` where the export starts, as a request to it would (a saved
+    /// login is read): the work has no session to do it with. Nothing is fetched if it can't.
+    pub(crate) fn open_login(s: &mut Session, p: &Value) -> Result<(), String> {
+        if s.downloads_files() {
+            return Ok(());
+        }
+        let Some(id) = connection_key(p)? else { return Ok(()) };
+        if is_anonymous(s, p) {
+            return Err(NOT_BOTH.into());
+        }
+        let c = s.connections.connections.iter().find(|c| c.id == id && crate::service_logins::is_service(c)).cloned();
+        let c = c.ok_or(crate::service_logins::NO_SUCH_CONNECTION)?;
+        if !c.auth.is_empty() {
+            crate::service_logins::request(s, Some(&c.id), &c.address)?;
+        }
+        Ok(())
+    }
 
     pub(crate) fn download_work(s: &Session, p: &Value) -> Result<Work, String> {
         if s.downloads_files() {
@@ -77,9 +120,14 @@ mod desktop {
                 name => Some(list_name(name.unwrap_or_default())?),
             },
         };
-        let anonymous = s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true);
+        let anonymous = is_anonymous(s, p);
+        let login = match connection_key(p)? {
+            None => None,
+            Some(_) if anonymous => return Err(NOT_BOTH.into()),
+            Some(id) => crate::service_logins::carried(s, id)?,
+        };
         let items = items.clone();
-        Ok(Box::new(move || download(&items, asset.as_deref(), &folder, anonymous, list.as_deref())))
+        Ok(Box::new(move || download(&items, asset.as_deref(), &folder, anonymous, login.as_ref(), list.as_deref())))
     }
 
     /// The file name a list is saved as: a plain `.json` name, which can't climb out of the folder.
@@ -113,7 +161,14 @@ mod desktop {
         }
     }
 
-    fn download(items: &[Value], asset: Option<&str>, folder: &Path, anonymous: bool, list: Option<&str>) -> Result<Wrote, String> {
+    fn download(
+        items: &[Value],
+        asset: Option<&str>,
+        folder: &Path,
+        anonymous: bool,
+        login: Option<&Carried>,
+        list: Option<&str>,
+    ) -> Result<Wrote, String> {
         rustgis_data::progress::begin(items.len());
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
         rustgis_data::open_guard::check(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
@@ -128,7 +183,7 @@ mod desktop {
         let (mut reused, mut shortened) = (0usize, 0usize);
         for (n, given) in items.iter().enumerate() {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
-            match one(given, asset, folder, anonymous) {
+            match one(given, asset, folder, anonymous, login) {
                 Ok((path, had, cut, entry)) => {
                     let saved = path.display().to_string();
                     // Two ticked items may name one address: one file, counted once.
@@ -224,9 +279,18 @@ mod desktop {
         asset: Option<&str>,
         folder: &Path,
         anonymous: bool,
+        login: Option<&Carried>,
     ) -> Result<(PathBuf, bool, bool, Value), (Option<String>, String)> {
         // An item given whole is read as `stac.addAsset` reads one: its assets may only be public.
-        let wrapped = if given.get("url").is_some() && given.get("assets").is_none() { given.clone() } else { json!({"item": given}) };
+        let mut wrapped = if given.get("url").is_some() && given.get("assets").is_none() { given.clone() } else { json!({"item": given}) };
+        // An item's address at the connection's own origin is read with its login.
+        if let Some(login) = login
+            && let Some(slot) = wrapped.get_mut("url")
+            && let Some(url) = slot.as_str()
+        {
+            let bound = login.bind(url).map_err(|e| (None, e))?;
+            *slot = json!(bound);
+        }
         let item = crate::cmd::stac::item(&wrapped, anonymous).map_err(|e| (None, e))?;
         let fail = |e: String| (Some(item.id.clone()), e);
         // An item may name its own asset, as the STAC Search pane's choice on each card does.
@@ -248,6 +312,10 @@ mod desktop {
         }
         rustgis_data::open_guard::check(folder).map_err(|e| fail(e.to_string()))?;
         let signed = stac::sign_blocking(&href, item.signs_with_planetary_computer()).map_err(fail)?;
+        let signed = match login {
+            Some(login) => login.bind(&signed).map_err(fail)?,
+            None => signed,
+        };
         let url = crate::service_logins::fetch_url(anonymous, &signed);
         let ceiling = if item.origin_reach == Reach::Public { Reach::Public } else { cache::ceiling_for(&url) };
         // Written through an owner-only temporary file, renamed into place when whole: a failure or a Cancel leaves none.

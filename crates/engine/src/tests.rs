@@ -18171,6 +18171,135 @@ fn stac_download_saves_each_items_asset() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Serves STAC items `<id>.json` and their assets `<id>.tif` (the id's bytes), as `serve_stac_items`
+/// does, but answers 401 to a request without the header `X-Key: <key>` when a key is given. The
+/// item `far` points its asset at `far_base` instead. Returns the base address and what was asked,
+/// as (path, whether it carried the key).
+fn serve_stac_items_behind_a_key(
+    ids: &[&str],
+    key: Option<&str>,
+    far_base: &str,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = asked.clone();
+    let ids: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
+    let (key, far_base) = (key.map(str::to_string), far_base.to_string());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut s) = stream else { continue };
+            let mut buf = [0u8; 4096];
+            let read = s.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..read]).to_string();
+            let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+            let sent =
+                key.as_ref().is_some_and(|k| req.lines().any(|l| l.to_ascii_lowercase() == format!("x-key: {}", k.to_ascii_lowercase())));
+            log.lock().unwrap().push((path.clone(), sent));
+            let id = path.trim_start_matches('/').split('.').next().unwrap_or_default().to_string();
+            if key.is_some() && !sent {
+                let _ = write!(s, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            } else if !ids.contains(&id) {
+                let _ = write!(s, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            } else {
+                let body = if path.ends_with(".json") {
+                    let href = if id == "far" { format!("{far_base}/far.tif") } else { format!("./{id}.tif") };
+                    json!({"type": "Feature", "stac_version": "1.0.0", "id": id, "geometry": null,
+                        "properties": {"datetime": "2025-01-01T00:00:00Z"}, "links": [],
+                        "assets": {"data": {"href": href, "type": "image/tiff", "roles": ["data"]}}})
+                    .to_string()
+                    .into_bytes()
+                } else {
+                    id.into_bytes()
+                };
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = s.write_all(&body);
+            }
+        }
+    });
+    (base, asked)
+}
+
+/// `stac.download` with `connection` (#4662) sends the saved connection's login for the items and
+/// files at the connection's own address, and for no other address, whether it runs through
+/// `Session::run` or starts as the pane starts it; it is refused with `anonymous`, with a
+/// connection that isn't one, or whose login isn't open, before anything is fetched. No secret is
+/// said anywhere.
+#[test]
+fn stac_download_sends_the_connections_login_to_its_own_address() {
+    const KEY: &str = "RGSYNTH_stac_download_4662";
+    let dir = std::env::temp_dir().join(format!("rustgis-stac-login-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (open_base, open_asked) = serve_stac_items_behind_a_key(&["far"], None, "");
+    let (base, asked) = serve_stac_items_behind_a_key(&["a", "b", "far", "c"], Some(KEY), &open_base);
+    let url = |id: &str| json!({"url": format!("{base}/{id}.json")});
+    let mut s = Session::new(Project::default());
+    let connection = s
+        .run("connection.new", &json!({"kind": "stac", "name": "Private", "address": base, "auth": "header", "keyName": "X-Key"}))
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Not logged in: refused before a request, whatever the way in.
+    let why = s.run("stac.download", &json!({"items": [url("a")], "folder": dir, "connection": connection})).unwrap_err();
+    assert!(!why.contains(KEY) && asked.lock().unwrap().is_empty(), "{why}: {asked:?}");
+    s.run("connection.login", &json!({"id": connection, "apiKey": KEY, "allowInsecure": true})).unwrap();
+    // Without the connection nothing is sent, and the items are refused, as before.
+    let why = s.run("stac.download", &json!({"items": [url("a")], "folder": dir})).unwrap_err();
+    assert!(why.contains("nothing was downloaded"), "{why}");
+    assert!(asked.lock().unwrap().iter().all(|(_, sent)| !sent), "{asked:?}");
+    asked.lock().unwrap().clear();
+    // With it: the item and its asset go with the key, the asset of `far` (another address) without.
+    let mark = s.notice_mark();
+    let r = s.run("stac.download", &json!({"items": [url("a"), url("b"), url("far")], "folder": dir, "connection": connection})).unwrap();
+    assert_eq!((r["downloaded"].as_u64(), r["failed"].as_u64()), (Some(3), Some(0)), "{r}");
+    let saved: Vec<_> = r["files"].as_array().unwrap().iter().map(|f| std::fs::read(f.as_str().unwrap()).unwrap()).collect();
+    assert_eq!(saved, [b"a".to_vec(), b"b".to_vec(), b"far".to_vec()], "{r}");
+    let asked_here = asked.lock().unwrap().clone();
+    let paths: Vec<_> = asked_here.iter().map(|(p, _)| p.as_str()).collect();
+    for wanted in ["/a.json", "/a.tif", "/b.json", "/b.tif", "/far.json"] {
+        assert!(asked_here.iter().any(|(p, sent)| p == wanted && *sent), "{wanted} went without the login: {asked_here:?}");
+    }
+    assert!(!paths.contains(&"/far.tif"), "the other address's file was asked of the login's server: {asked_here:?}");
+    let elsewhere = open_asked.lock().unwrap().clone();
+    assert!(elsewhere.iter().any(|(p, _)| p == "/far.tif") && elsewhere.iter().all(|(_, sent)| !sent), "{elsewhere:?}");
+    // The secret and its wrapper are said nowhere: not in the answer, a notice or a file name.
+    let said = format!("{r} {:?}", s.notices_since(mark));
+    let names: Vec<_> =
+        std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).map(|f| f.file_name().to_string_lossy().into_owned()).collect();
+    for text in [said, names.join(" ")] {
+        assert!(!text.contains(KEY) && !text.contains(rustgis_data::login_address::PREFIX), "{text}");
+    }
+    // Started as the pane starts it: the login is opened and sent too.
+    asked.lock().unwrap().clear();
+    let params = json!({"items": [url("c")], "folder": dir, "connection": connection});
+    let run = crate::cmd::exports::export_start(&mut s, "stac.download", &params).unwrap();
+    let (started, wrote) = (run.started(), run.run(&rustgis_analysis::control::Control::new()));
+    let landed = crate::cmd::exports::export_land(&mut s, started, wrote).unwrap();
+    assert_eq!(landed["downloaded"], 1, "{landed}");
+    assert!(asked.lock().unwrap().iter().all(|(_, sent)| *sent), "{asked:?}");
+    // Refused before any request.
+    asked.lock().unwrap().clear();
+    let fresh = dir.join("refused");
+    for (extra, wanted) in [
+        (json!({"connection": 5}), "connection must be a saved web-service connection id"),
+        (json!({"connection": "nope"}), "No saved web-service connection"),
+        (json!({"connection": connection, "anonymous": true}), "can't both be given"),
+    ] {
+        let mut p = json!({"items": [url("a")], "folder": fresh});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let why = s.run("stac.download", &p).unwrap_err();
+        assert!(why.contains(wanted), "{p}: {why}");
+    }
+    assert!(asked.lock().unwrap().is_empty() && !fresh.exists(), "{:?}", asked.lock().unwrap());
+    // A blank connection is none: nothing is sent.
+    let why = s.run("stac.download", &json!({"items": [url("a")], "folder": dir, "connection": "  "})).unwrap_err();
+    assert!(why.contains("nothing was downloaded"), "{why}");
+    assert!(asked.lock().unwrap().iter().all(|(_, sent)| !sent), "{:?}", asked.lock().unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `stac.download` with `list` (#4543) saves a STAC ItemCollection of what it saved beside the files:
 /// each item names its file in the folder, an earlier list is replaced, and nothing else is.
 #[test]

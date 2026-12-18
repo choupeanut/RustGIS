@@ -80,16 +80,19 @@ pub(crate) type Work = Box<dyn FnOnce() -> Result<Wrote, String> + Send>;
 /// What an export reads of the session, and the work that writes its file.
 pub(crate) type Start = fn(&Session, &Value) -> Result<Work, String>;
 
-fn background_export(command: &str) -> Option<(&'static str, &'static str, Start)> {
+/// What an export changes in the session before [`Start`] reads it, such as opening a login.
+pub(crate) type Opens = fn(&mut Session, &Value) -> Result<(), String>;
+
+fn background_export(command: &str) -> Option<(&'static str, &'static str, Start, Option<Opens>)> {
     let spec = super::spec(command)?;
-    let OffTheWindow::Export { name, start } = spec.off_the_window else { return None };
-    Some((spec.id, name, start))
+    let OffTheWindow::Export { name, start, opens } = spec.off_the_window else { return None };
+    Some((spec.id, name, start, opens))
 }
 
 /// `command` and what it is called, when the app writes its file on another thread (see
 /// [`export_start`]).
 pub fn runs_in_background(command: &str) -> Option<(&'static str, &'static str)> {
-    background_export(command).map(|(id, name, _)| (id, name))
+    background_export(command).map(|(id, name, ..)| (id, name))
 }
 
 /// The parameter naming the file a command or tool writes, and that file as given (#4005): its
@@ -515,7 +518,7 @@ fn cjk_scan_pending() -> bool {
 /// ([`Session::downloads_files`]) it answers that the download is pending instead, and says what
 /// it wrote when the front end acknowledges it.
 pub(crate) fn write_here(s: &mut Session, p: &Value, command: &str) -> CmdResult {
-    let (_, name, start) = background_export(command).ok_or_else(|| format!("{command} isn't an export"))?;
+    let (_, name, start, opens) = background_export(command).ok_or_else(|| format!("{command} isn't an export"))?;
     if uses_fonts(command) && cjk_scan_pending() {
         return Err(CJK_PENDING.into());
     }
@@ -530,6 +533,9 @@ pub(crate) fn write_here(s: &mut Session, p: &Value, command: &str) -> CmdResult
     // The probe keeps authority checks at file commit even when the user cannot cancel this run.
     let control = if s.stoppable { rustgis_analysis::control::Control::stoppable() } else { rustgis_analysis::control::Control::new() };
     let (mut wrote, pending_cjk) = crate::render::rustgis_tiles::cache::with_still(still, || {
+        if let Some(opens) = opens {
+            opens(s, &p)?;
+        }
         let work = start(s, &p)?;
         let (res, hit) = built_with_fonts(command, || written_under(name, &control, work));
         Ok::<_, String>((res?, hit))
@@ -1078,7 +1084,7 @@ pub(crate) fn export_start_raw(s: &mut Session, op: crate::policy::Authorized<cr
     let crate::policy::CommandOp::Registered { spec, params } = op.op() else { return Err("not a registered export".into()) };
     let inputs = s.capture_project_inputs().then(rustgis_data::provenance::Capture::start);
     let (command, p) = (spec.id, params);
-    let (_, name, start) = background_export(command).ok_or_else(|| format!("{command} doesn't run in the background"))?;
+    let (_, name, start, opens) = background_export(command).ok_or_else(|| format!("{command} doesn't run in the background"))?;
     let owner = s.continuation()?;
     owner.check()?;
     let current = owner.clone();
@@ -1094,7 +1100,12 @@ pub(crate) fn export_start_raw(s: &mut Session, op: crate::policy::Authorized<cr
         inputs: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         capture_inputs: s.capture_project_inputs(),
     };
-    let work = crate::render::rustgis_tiles::cache::with_still(still, || start(s, p))?;
+    let work = crate::render::rustgis_tiles::cache::with_still(still, || {
+        if let Some(opens) = opens {
+            opens(s, p)?;
+        }
+        start(s, p)
+    })?;
     if let Some(inputs) = inputs {
         *started.inputs.lock().unwrap_or_else(|e| e.into_inner()) = inputs.inputs();
     }
