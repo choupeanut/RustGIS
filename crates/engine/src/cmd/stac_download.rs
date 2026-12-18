@@ -200,6 +200,23 @@ mod desktop {
         })
     }
 
+    /// Makes `file` readable by its owner alone, returning the permissions it had (a new file's usual ones, which
+    /// the file kept gets back once it is whole). None where there is no such mode to give.
+    fn private(file: &std::fs::File) -> std::io::Result<Option<std::fs::Permissions>> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let usual = file.metadata()?.permissions();
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            Ok(Some(usual))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = file;
+            Ok(None)
+        }
+    }
+
     /// Why a file wasn't kept, or the error of writing it.
     struct Refused(String);
 
@@ -253,10 +270,17 @@ mod desktop {
         rustgis_data::open_guard::check(folder).map_err(|e| fail(e.to_string()))?;
         // Written through a temporary file, renamed into place when whole: a failure or a Cancel leaves none.
         rustgis_data::io::write_atomic_with(&path, |out| {
+            // The answer, and a login's last check, come after the bytes: until then they are the owner's alone.
+            let usual = private(out.get_ref())?;
             match cache::download_blocking_into(&url, MAX_FILE, FILE_WAIT, ceiling, out) {
                 // Kept, an empty file would count as downloaded on every later run.
                 Ok(0) => Err(Refused(format!("the server sent no bytes for its {key} asset"))),
-                Ok(_) => Ok(()),
+                Ok(_) => {
+                    if let Some(mode) = usual {
+                        out.get_ref().set_permissions(mode)?;
+                    }
+                    Ok(())
+                }
                 // The cache's own refusal, word for word (a server's answer comes with its address or status).
                 Err(e) if e == format!("larger than {MAX_FILE} bytes") => {
                     Err(Refused(format!("its {key} asset is larger than {} GiB, the most one file takes", MAX_FILE >> 30)))
@@ -545,6 +569,46 @@ mod desktop {
             assert_eq!(done.err().as_deref(), Some("cancelled"));
             assert!(sent < 32 << 20, "{sent} bytes were sent");
             assert!(left(&folder).is_empty(), "{:?}", left(&folder));
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+
+        /// While a file arrives its temporary file is for its owner alone (the answer, and a login's last
+        /// check, come at the end), and the file kept has the mode any new file there has.
+        #[cfg(unix)]
+        #[test]
+        fn a_file_is_private_while_it_arrives_and_usual_once_kept() {
+            use std::os::unix::fs::PermissionsExt;
+            let folder = std::env::temp_dir().join(format!("rustgis-stac-private-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&folder);
+            let (reached, seen) = mpsc::channel();
+            let (release, go) = mpsc::channel();
+            let (sent, _) = mpsc::channel();
+            let server = serve(&["big"], "big", reached, go, sent);
+            let looked = folder.clone();
+            let modes = std::thread::Builder::new()
+                .spawn(move || {
+                    // test-wait: the server says when its first MiB is out; the timeout only ends a failed test
+                    let _ = seen.recv_timeout(PATIENCE);
+                    let modes: Vec<u32> = std::fs::read_dir(&looked)
+                        .map(|d| {
+                            d.filter_map(|e| e.ok()).filter_map(|e| e.metadata().ok()).map(|m| m.permissions().mode() & 0o777).collect()
+                        })
+                        .unwrap_or_default();
+                    let _ = release.send(());
+                    modes
+                })
+                .unwrap();
+            let s = Session::new(crate::Project::default());
+            let items = json!([{"url": format!("{}/big.json", server.base)}]);
+            let done = download_work(&s, &json!({"items": items, "folder": folder})).unwrap()().unwrap();
+            let modes = modes.join().unwrap();
+            assert_eq!(modes.len(), 1, "{modes:?}");
+            assert_eq!(modes[0] & 0o077, 0, "the file was open to others while it arrived: {:o}", modes[0]);
+            let kept = done.answer["files"][0].as_str().unwrap().to_string();
+            let ordinary = folder.join("ordinary");
+            std::fs::write(&ordinary, b"x").unwrap();
+            let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(Path::new(&kept)), mode(&ordinary));
             let _ = std::fs::remove_dir_all(&folder);
         }
 
