@@ -28,7 +28,7 @@ const LISTED: usize = 100;
 /// The sides of a view `width` and `height` may give (pixels).
 const SIDES: std::ops::RangeInclusive<f64> = 64.0..=8192.0;
 
-/// The most pixels a view or a frame may be placed in (16 megapixels, as a 4096 by 4096 picture):
+/// The most pixels a view or a frame may be placed in (16 megapixels, about a 4000 by 4000 picture):
 /// the picture is drawn in memory, and a larger one could take more than there is.
 const MOST_PIXELS: f64 = 16_000_000.0;
 
@@ -168,7 +168,7 @@ impl Job {
             let more = aside.len().saturating_sub(3);
             let more = if more > 0 { format!(" and {more} more") } else { String::new() };
             notes.push(Note::plain(format!(
-                "{shown}{more}: read in place, so only the features already read are drawn with the names counted; the room they take up may be incomplete (layer.loadAll first)"
+                "{shown}{more}: read in place, so its names aren't counted, but the rows already read are drawn and can cover other names (layer.loadAll first)"
             )));
         }
         Ok(Job { map, layers, target, limit, placed, memory: place_limit(), notes })

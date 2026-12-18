@@ -244,7 +244,11 @@ fn a_layer_read_in_place_that_is_not_counted_is_said() {
     let report = s.run("labels.report", &json!({"layer": "towns"})).unwrap();
     assert_eq!(counts(&report), (2, 1));
     let said = s.notices_since(mark);
-    assert!(said.iter().any(|n| n.text.contains("Pending") && n.text.contains("read in place")), "{said:?}");
+    assert!(
+        said.iter()
+            .any(|n| n.text.contains("Pending") && n.text.contains("its names aren't counted") && n.text.contains("can cover other names")),
+        "{said:?}"
+    );
     // Hidden, it takes up no room and says nothing.
     s.run("layer.visibility", &json!({"layer": "Pending", "visible": false})).unwrap();
     let mark = s.notice_mark();
@@ -261,7 +265,8 @@ fn a_picture_too_large_to_place_in_is_refused() {
     }
     // One side given: the other is the window's.
     s.view_size = (2000.0, 2000.0);
-    assert!(s.run("labels.report", &json!({"width": 8192})).is_err());
+    let said = s.run("labels.report", &json!({"width": 8192})).unwrap_err().to_string();
+    assert!(said.contains("width times height is 16384000 pixels"), "{said}");
     // A frame as large as a poster at a point a pixel.
     let frame = framed(&mut s, 500_000.0);
     s.run("layout.update", &json!({"element": frame, "w": 9000, "h": 9000})).unwrap();
