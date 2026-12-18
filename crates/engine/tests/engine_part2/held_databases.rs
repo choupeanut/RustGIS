@@ -5,6 +5,13 @@
 use rustgis_engine::{Project, Session};
 use serde_json::json;
 
+/// Reads `RUSTGIS_TEST_POSTGIS`, stripping a `postgres:` label prefix without touching `postgres://` URIs.
+#[cfg(not(target_arch = "wasm32"))]
+fn test_postgis_url() -> Option<String> {
+    let url = std::env::var("RUSTGIS_TEST_POSTGIS").ok()?;
+    Some(url.strip_prefix("postgres:").filter(|r| !r.starts_with("//")).unwrap_or(&url).to_string())
+}
+
 /// A table in LV95 is loaded for editing held in LV95, with the table's coordinates exactly; an
 /// attribute edit leaves its geometry as it was, to the bit, and a feature added lands in LV95
 /// where `cs2cs` puts it. A layer held in longitude/latitude, as a project saved by an older
@@ -24,8 +31,7 @@ fn postgis_lv95_live() {
             }
         }
     }
-    let Ok(url) = std::env::var("RUSTGIS_TEST_POSTGIS") else { return };
-    let url = url.trim_start_matches("postgres:").to_string();
+    let Some(url) = test_postgis_url() else { return };
     let mut db = postgres::Client::connect(&url, postgres::NoTls).unwrap();
     let table = format!("rustgis_lv95_test_{}", std::process::id());
     let _cleanup = Cleanup(url.clone(), table.clone());
@@ -334,8 +340,7 @@ fn postgis_srid_zero_with_a_crs_live() {
             }
         }
     }
-    let Ok(url) = std::env::var("RUSTGIS_TEST_POSTGIS") else { return };
-    let url = url.trim_start_matches("postgres:").to_string();
+    let Some(url) = test_postgis_url() else { return };
     let mut db = postgres::Client::connect(&url, postgres::NoTls).unwrap();
     let table = format!("rustgis_srid0_test_{}", std::process::id());
     let _cleanup = Cleanup(url.clone(), table.clone());
@@ -388,8 +393,7 @@ struct ExportDb {
 impl ExportDb {
     /// The database, and `names` made unique to this run; `None` when no database is given.
     fn open(names: &[&str]) -> Option<ExportDb> {
-        let url = std::env::var("RUSTGIS_TEST_POSTGIS").ok()?;
-        let url = url.trim_start_matches("postgres:").to_string();
+        let url = test_postgis_url()?;
         let db = postgres::Client::connect(&url, postgres::NoTls).unwrap();
         let tables = names.iter().map(|n| format!("rustgis_{n}_{}", std::process::id())).collect();
         let mut live = ExportDb { url, db, tables };
@@ -448,7 +452,7 @@ fn squares(s: &mut Session, name: &str, field: &str, rows: &[&str]) {
             Value::Int(i as i64 * 10),
             Value::Float(i as f64 + 0.5),
             rustgis_data::date::Date::parse("2020-01-05").map_or(Value::Null, Value::Date),
-            rustgis_data::date::DateTime::parse("2026-03-05T14:30:00").map_or(Value::Null, Value::DateTime),
+            rustgis_data::date::DateTime::parse("2026-03-05T14:30:00Z").map_or(Value::Null, Value::DateTime),
         ];
         ds.push(Some(square), attrs);
     }
@@ -477,7 +481,7 @@ fn postgis_export_layer_round_trips_live() {
         .unwrap()
         .get(0);
     assert_eq!(indexed, 1);
-    let back = s.run("pg.addLayer", &json!({"table": format!("public.\"{table}\""), "name": "Back"})).unwrap();
+    let back = s.run("pg.addLayer", &json!({"table": format!("public.{table}"), "name": "Back"})).unwrap();
     let back = s.map().layer(back["layers"][0].as_u64().unwrap() as u32).unwrap();
     let was = s.map().layers.iter().find(|l| l.name == "Squares").unwrap();
     assert_eq!(back.dataset.features.len(), 3);

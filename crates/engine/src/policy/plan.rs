@@ -1651,6 +1651,7 @@ impl Session {
                 .iter()
                 .map(|c| json!({"definition":c,"password":self.database_logins.known_password(&c.id).map(|p|p.expose())}))
                 .collect::<Vec<_>>(),
+            "postgis": self.postgis,
             "web":{"selected":self.database_logins.web_selections(),"active":self.web_logins.active_ids()}
         })
     }

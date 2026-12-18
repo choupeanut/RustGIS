@@ -62,7 +62,7 @@ pub fn commands() -> Vec<C> {
             .view()
             .when(super::need_layer)
             .params(
-                r#"{"layer"?: "name|id (default: the active layer)", "table": "the new table's name (the schema goes in schema)", "schema"?: "default: public", "replace"?: "true to drop a table of that name that holds a geometry column and write the layer in its place (default: a name already taken is refused)"} Writes the layer's features, after its definition query, to a new table of the database pg.connect connected to, in one transaction: an integer primary key id, the layer's fields with PostgreSQL types, a geometry column geom of the layer's type and SRID, and a GiST index. A field name PostgreSQL can't take as it is (capitals, a reserved word, more than 63 bytes) is changed, and the notice lists each change. Nothing is created when it fails or is cancelled. pg.addLayer loads the new table"#,
+                r#"{"layer"?: "name|id (default: the active layer)", "table": "the new table's name (the schema goes in schema)", "schema"?: "default: public", "replace"?: "true to drop a table of that name that holds a geometry column and write the layer in its place (default: a name already taken is refused)"} Writes the layer's features, after its definition query, to a new table of the database pg.connect connected to, in one transaction: an integer primary key id, the layer's fields with PostgreSQL types, a geometry column geom of the layer's type and SRID, and a GiST index. A field name PostgreSQL can't take as it is (capitals, a reserved word, more than 63 bytes) is changed, and the notice lists each change. Nothing is created when it fails or is cancelled before commit; if the connection drops during commit, check the table. pg.addLayer loads the new table"#,
             ),
         C::new("pg.discardEdits", "Discard PostGIS Edits", "Edit › Manage Edits", discard_edits).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network).with(crate::policy::Effect::Files))
             .params(r#"{"layer"?: "a layer added with pg.addLayer (default: the active one)"}"#),
@@ -498,14 +498,27 @@ fn renamed_text(layer: &str, table: &str, renamed: &[(String, String)]) -> Strin
     format!("{layer}: {what} to fit PostgreSQL in {table}: {}", list.join(", "))
 }
 
+/// Whether a saved `PostgisOrigin::table` display label (`table`, `schema.table`, or either with
+/// `:column` when a table has several geometry columns) names `(schema, table)`. Matches the full
+/// `schema.table` (and bare `table` for `public`) with an optional `:column` suffix so colons in
+/// a table name (`roads:2026`) and dots in a schema name (`my.schema`) are never misread.
+#[cfg(not(target_arch = "wasm32"))]
+fn matches_table(origin_table: &str, schema: &str, table: &str) -> bool {
+    let matches_base = |base: &str| {
+        origin_table.eq_ignore_ascii_case(base)
+            || (origin_table.len() > base.len()
+                && origin_table.get(..base.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(base))
+                && origin_table.as_bytes().get(base.len()) == Some(&b':'))
+    };
+    matches_base(&format!("{schema}.{table}")) || (schema.eq_ignore_ascii_case("public") && matches_base(table))
+}
+
 /// Whether layer `l` reads the PostGIS table `schema.table` of the database `label` (as loaded
 /// for editing or read in place), which dropping it would pull from under the layer.
 #[cfg(not(target_arch = "wasm32"))]
 fn reads_table(l: &rustgis_map::Layer, label: &str, schema: &str, table: &str) -> bool {
     let named = |origin: &rustgis_map::source::PostgisOrigin| {
-        let name = origin.table.rsplit_once(':').map_or(origin.table.as_str(), |(t, _)| t);
-        let (s, t) = name.split_once('.').unwrap_or(("public", name));
-        origin.database == label && s.eq_ignore_ascii_case(schema) && t.eq_ignore_ascii_case(table)
+        rustgis_data::source::postgis::same_database(&origin.database, label) && matches_table(&origin.table, schema, table)
     };
     l.postgis.as_ref().is_some_and(|edit| named(&edit.origin)) || l.source.as_ref().and_then(|src| src.postgis.as_ref()).is_some_and(named)
 }
@@ -593,6 +606,8 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<Work, String> {
             notes.extend(rustgis_data::zm_export_note([ds.as_ref()], &shown));
             notes.extend(super::share::read_notes(&shown, &layer.name, &unreadable));
             let query_note = super::share::query_export_note(&shown, &layer.name, &query).map(|n| n.english());
+            let refused_notes: Vec<String> = query_note.clone().into_iter().collect();
+            let written_target = format!("{label}: {shown}");
             let (name, features, replaced) = (layer.name.clone(), done.features, done.replaced);
             let renamed: Vec<Value> = done.renamed.iter().map(|(from, to)| json!({"from": from, "to": to})).collect();
             let then: super::exports::Then = Box::new(move |s: &mut Session, _: &mut Value| {
@@ -611,8 +626,8 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<Work, String> {
                 answer: json!({"layer": id, "table": format!("{schema}.{table}"), "features": features, "replaced": replaced, "renamed": renamed}),
                 notes,
                 diagnostics: Vec::new(),
-                refused_notes: Vec::new(),
-                written_path: None,
+                refused_notes,
+                written_path: Some(written_target),
                 download: None,
                 then: Some(then),
                 owner: None,
@@ -704,6 +719,31 @@ mod tests {
             // The column of a table with several geometry columns is no part of its name.
             assert!(super::reads_table(&reading(DB, "gis.parcels:centroid", edit), DB, "gis", "parcels"), "edit {edit}");
             assert!(super::reads_table(&reading(DB, "parcels:geom", edit), DB, "public", "parcels"), "edit {edit}");
+            // Colons in a table name and dots in a schema name are preserved.
+            assert!(super::reads_table(&reading(DB, "roads:2026", edit), DB, "public", "roads:2026"), "edit {edit}");
+            assert!(super::reads_table(&reading(DB, "roads:2026:geom", edit), DB, "public", "roads:2026"), "edit {edit}");
+            assert!(super::reads_table(&reading(DB, "public.roads:2026", edit), DB, "public", "roads:2026"), "edit {edit}");
+            assert!(super::reads_table(&reading(DB, "my.schema.roads", edit), DB, "my.schema", "roads"), "edit {edit}");
+            assert!(super::reads_table(&reading(DB, "my.schema.roads:geom", edit), DB, "my.schema", "roads"), "edit {edit}");
+            // Reordered keywords or equivalent URI syntax still resolve to the same database.
+            assert!(
+                super::reads_table(
+                    &reading("postgres:host=h dbname=gis user=u", "parcels", edit),
+                    "postgres:dbname=gis user=u host=h",
+                    "public",
+                    "parcels"
+                ),
+                "edit {edit}"
+            );
+            assert!(
+                super::reads_table(
+                    &reading("postgres:host=h dbname=gis user=u", "parcels", edit),
+                    "postgresql://u@h/gis",
+                    "public",
+                    "parcels"
+                ),
+                "edit {edit}"
+            );
             // Another table, another schema, or another database is not it.
             assert!(!super::reads_table(&reading(DB, "gis.parcels", edit), DB, "public", "parcels"), "edit {edit}");
             assert!(!super::reads_table(&reading(DB, "parcels", edit), DB, "public", "parcels_copy"), "edit {edit}");

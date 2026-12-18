@@ -699,8 +699,10 @@ rustgis-cli run --data permits.geojson \
   identity; the layer's fields as `bigint`, `double precision`, `text`, `boolean`, `date` and
   `timestamptz` columns; a geometry column `geom` of the layer's type (lines and polygons as `MultiLineString` and `MultiPolygon`) and SRID;
   a layer of mixed geometry types gets a generic `geometry` column), writes the rows
-  and builds a GiST index on `geom`. A failed or cancelled export leaves nothing behind. It runs
-  with progress and Cancel; building the index is one step that doesn't look at Cancel.
+  and builds a GiST index on `geom`. A failure or Cancel before commit leaves nothing behind; if
+  the connection drops during commit, the export may have committed, so check the table. It runs
+  with progress and Cancel; building the index is one step that doesn't look at Cancel, followed
+  by a check before commit.
 - The layer's coordinates are written as the layer holds them, so its system needs an EPSG code
   (it is refused otherwise: reproject the layer first). RustGIS keeps x and y only, so a layer
   that had heights or measures says they weren't written. The layer's definition query applies,

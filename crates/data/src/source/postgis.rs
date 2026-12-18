@@ -14,6 +14,66 @@
 mod export;
 pub use export::{ExportTarget, Exported, MAX_NAME_BYTES, check_name, export_columns, export_new_table};
 
+/// Whether two PostgreSQL connections (saved `Database::label()` values or raw DSNs) address the
+/// same database: same normalized host/port endpoint and same database name, regardless of keyword
+/// order, URI vs keyword syntax, host case, default port, or loopback spelling.
+pub fn same_database(a: &str, b: &str) -> bool {
+    fn dsn(raw: &str) -> &str {
+        let t = raw.trim();
+        t.get(..9)
+            .filter(|p| p.eq_ignore_ascii_case("postgres:"))
+            .and_then(|_| t.get(9..))
+            .filter(|r| !r.starts_with("//"))
+            .map_or(t, str::trim)
+    }
+    fn dbname(c: &postgres::Config) -> &str {
+        c.get_dbname().or_else(|| c.get_user()).unwrap_or("postgres")
+    }
+    let (a, b) = (dsn(a), dsn(b));
+    if a == b {
+        return true;
+    }
+    let (Ok((ca, _)), Ok((cb, _))) = (config(a), config(b)) else { return false };
+    if dbname(&ca) != dbname(&cb) {
+        return false;
+    }
+    let endpoints = |c: &postgres::Config| -> Vec<(String, u16)> {
+        let ports = c.get_ports();
+        let port_for = |i: usize| ports.get(i).or_else(|| ports.first()).copied().unwrap_or(5432);
+        let norm_host = |h: &str| {
+            let lower = h.to_ascii_lowercase();
+            if matches!(lower.as_str(), "localhost" | "127.0.0.1" | "::1") { "localhost".to_string() } else { lower }
+        };
+        if !c.get_hostaddrs().is_empty() {
+            return c
+                .get_hostaddrs()
+                .iter()
+                .enumerate()
+                .map(|(i, ip)| (if ip.is_loopback() { "localhost".to_string() } else { ip.to_string() }, port_for(i)))
+                .collect();
+        }
+        c.get_hosts()
+            .iter()
+            .enumerate()
+            .map(|(i, host)| {
+                let h = match host {
+                    postgres::config::Host::Tcp(name) => norm_host(name),
+                    #[cfg(unix)]
+                    postgres::config::Host::Unix(dir) if !DEFAULT_SOCKET_DIRS.iter().any(|d| dir == std::path::Path::new(d)) => {
+                        format!("unix:{}", dir.display())
+                    }
+                    #[cfg(unix)]
+                    postgres::config::Host::Unix(_) => "localhost".to_string(),
+                };
+                (h, port_for(i))
+            })
+            .collect()
+    };
+    let ea = endpoints(&ca);
+    let eb = endpoints(&cb);
+    ea.iter().any(|x| eb.contains(x))
+}
+
 use super::client_pool::{Lease, Pool};
 use super::edits::{Conflict, Edits, Saved};
 use super::pg_where::{self, Kind, Where};
@@ -1731,6 +1791,9 @@ fn text_value(v: &Value) -> Option<String> {
 /// `timestamp` keeps the clock time, without the offset ([`Saved::zoneless_dates`]). Text in the
 /// field counts when it reads as such a date-time.
 fn count_offset(saved: &mut Saved, field: usize, column: &str, v: &Value) {
+    if !column.starts_with("timestamp") {
+        return;
+    }
     let t = match v {
         Value::DateTime(t) => Some(*t),
         // A date is stored at its midnight, without a zone.
@@ -1738,7 +1801,7 @@ fn count_offset(saved: &mut Saved, field: usize, column: &str, v: &Value) {
         Value::Text(s) => crate::date::DateTime::parse(s),
         _ => None,
     };
-    let Some(t) = t.filter(|_| column.starts_with("timestamp")) else { return };
+    let Some(t) = t else { return };
     let counts = match (column.ends_with("without time zone"), t.offset()) {
         (true, Some(_)) => &mut saved.zoneless_dates,
         (false, Some(o)) if o != 0 => &mut saved.utc_dates,

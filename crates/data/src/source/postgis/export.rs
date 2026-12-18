@@ -1,5 +1,7 @@
 //! A layer written to a table that doesn't exist yet: `CREATE TABLE`, its rows in batches and a
-//! GiST index, all in one transaction, so a failed or cancelled export leaves nothing behind.
+//! GiST index, all in one transaction, so a failure or Cancel before commit leaves nothing behind.
+//! If the connection drops during commit, the export may have committed, so the user is told to
+//! check the table.
 //!
 //! Every name that reaches the server is quoted ([`ident`]) and every value is a parameter. A
 //! layer's field names are changed to names PostgreSQL takes as they are ([`export_columns`]),
@@ -199,15 +201,8 @@ fn replace_refusal(schema: &str, table: &str, kind: &str, spatial: bool) -> Opti
     (!spatial).then(|| format!("{schema}.{table} holds no geometry column, {rest}"))
 }
 
-/// Writes `ds`, whose coordinates are in the system with EPSG code `target.srid`, to the new
-/// table `target` names, within one transaction: the table with an integer primary key `id`, the
-/// layer's fields and a geometry column `geom`, its rows, and a GiST index on `geom`. A name
-/// taken is refused unless `target.replace`, which drops an ordinary table that holds a geometry
-/// column (never a partitioned table, and never with `CASCADE`: a view that uses it stops the
-/// drop) and makes the new one. Needs a connection from [`super::connect_writable`]. Cancel stops
-/// it between batches of rows and leaves nothing; the index is built in one statement with no
-/// check for Cancel.
-pub fn export_new_table(conn: &Conn, ds: &Dataset, target: &ExportTarget<'_>) -> Result<Exported> {
+/// Validates target names, column count and coordinates before any database call.
+fn validate_export(ds: &Dataset, target: &ExportTarget<'_>) -> Result<()> {
     check_name("schema", target.schema)?;
     check_name("table", target.table)?;
     if target.schema.starts_with("pg_") || target.schema == "information_schema" {
@@ -223,9 +218,6 @@ pub fn export_new_table(conn: &Conn, ds: &Dataset, target: &ExportTarget<'_>) ->
             ds.fields.len()
         )));
     }
-    if !conn.writable {
-        return Err(DataError::Format("this connection only reads".into()));
-    }
     // Checked before anything is sent: a coordinate that isn't a number has no place.
     for (n, row) in ds.features.rows().enumerate() {
         if n % 4096 == 0 {
@@ -239,6 +231,23 @@ pub fn export_new_table(conn: &Conn, ds: &Dataset, target: &ExportTarget<'_>) ->
             )));
         }
     }
+    Ok(())
+}
+
+/// Writes `ds`, whose coordinates are in the system with EPSG code `target.srid`, to the new
+/// table `target` names, within one transaction: the table with an integer primary key `id`, the
+/// layer's fields and a geometry column `geom`, its rows, and a GiST index on `geom`. A name
+/// taken is refused unless `target.replace`, which locks the relation, re-checks that it is an
+/// ordinary table holding a geometry column (never a partitioned table, and never with `CASCADE`:
+/// a view that uses it stops the drop), drops it and makes the new one. Needs a connection from
+/// [`super::connect_writable`]. Cancel stops it between batches of rows and before commit, leaving
+/// nothing behind; the index is built in one statement with no check for Cancel, and a dropped
+/// connection during commit may have committed.
+pub fn export_new_table(conn: &Conn, ds: &Dataset, target: &ExportTarget<'_>) -> Result<Exported> {
+    validate_export(ds, target)?;
+    if !conn.writable {
+        return Err(DataError::Format("this connection only reads".into()));
+    }
     let (geometry, multi) = geometry_column(ds);
     let (schema, table, srid) = (target.schema, target.table, target.srid);
     conn.once(("export", "exported"), |c| {
@@ -251,27 +260,44 @@ pub fn export_new_table(conn: &Conn, ds: &Dataset, target: &ExportTarget<'_>) ->
                 "this database has no PostGIS extension, so it has no geometry column to write: run CREATE EXTENSION postgis in it first, or export to a database that has it".into(),
             )));
         }
-        let taken = t.query_opt(
-            "SELECT c.relkind::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2",
-            &[&schema, &table],
-        )?;
+        let relation_kind = |t: &mut postgres::Transaction<'_>| -> std::result::Result<Option<String>, postgres::Error> {
+            t.query_opt(
+                "SELECT c.relkind::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2",
+                &[&schema, &table],
+            )?
+            .map(|r| r.try_get(0))
+            .transpose()
+        };
+        let has_spatial = |t: &mut postgres::Transaction<'_>| -> std::result::Result<bool, postgres::Error> {
+            Ok(t.query_opt(
+                "SELECT 1 FROM geometry_columns WHERE f_table_schema = $1 AND f_table_name = $2 \
+                 UNION ALL SELECT 1 FROM geography_columns WHERE f_table_schema = $1 AND f_table_name = $2 LIMIT 1",
+                &[&schema, &table],
+            )?
+            .is_some())
+        };
         let mut replaced = false;
-        if let Some(kind) = taken {
-            let kind: String = kind.try_get(0)?;
+        if let Some(kind) = relation_kind(&mut t)? {
             if !target.replace {
                 return Ok(Err(DataError::Format(format!(
                     "{schema}.{table} already exists, so nothing was exported; give another table name, or \"replace\": true to drop it and write the layer in its place"
                 ))));
             }
             // An ordinary table only: dropping a partitioned table drops its partitions with it.
-            let spatial = t
-                .query_opt(
-                    "SELECT 1 FROM geometry_columns WHERE f_table_schema = $1 AND f_table_name = $2 \
-                     UNION ALL SELECT 1 FROM geography_columns WHERE f_table_schema = $1 AND f_table_name = $2 LIMIT 1",
-                    &[&schema, &table],
-                )?
-                .is_some();
+            let spatial = has_spatial(&mut t)?;
             if let Some(refusal) = replace_refusal(schema, table, &kind, spatial) {
+                return Ok(Err(DataError::Format(refusal)));
+            }
+            // Lock the relation before re-checking kind and geometry, so concurrent DDL cannot
+            // replace an ordinary spatial table with a partitioned or non-spatial one before DROP.
+            t.batch_execute(&format!("LOCK TABLE {}.{} IN ACCESS EXCLUSIVE MODE", ident(schema), ident(table)))?;
+            let Some(locked_kind) = relation_kind(&mut t)? else {
+                return Ok(Err(DataError::Format(format!(
+                    "{schema}.{table} changed while starting the replacement, so nothing was exported; try again"
+                ))));
+            };
+            let locked_spatial = has_spatial(&mut t)?;
+            if let Some(refusal) = replace_refusal(schema, table, &locked_kind, locked_spatial) {
                 return Ok(Err(DataError::Format(refusal)));
             }
             t.batch_execute(&format!("DROP TABLE {}.{}", ident(schema), ident(table)))?;
@@ -328,6 +354,12 @@ pub fn export_new_table(conn: &Conn, ds: &Dataset, target: &ExportTarget<'_>) ->
         }
         t.batch_execute(&format!("SET LOCAL statement_timeout = '{INDEX_TIMEOUT}'"))?;
         t.batch_execute(&format!("CREATE INDEX ON {}.{} USING gist (geom)", ident(schema), ident(table)))?;
+        if let Err(e) = crate::progress::check() {
+            return Ok(Err(e));
+        }
+        if crate::source::remote::check_still(&crate::source::remote::current_still()).is_err() {
+            return Ok(Err(DataError::Cancelled));
+        }
         t.commit()?;
         Ok(Ok(Exported { features: written, replaced, renamed, saved }))
     })?
@@ -475,5 +507,37 @@ mod tests {
         ] {
             assert_eq!(column_type(ty), column);
         }
+    }
+
+    #[test]
+    fn system_schemas_too_many_fields_and_non_finite_coordinates_are_refused() {
+        let target = |schema, table| ExportTarget { schema, table, replace: false, srid: 4326 };
+        let empty = Dataset::new("L", GeometryType::Point, Vec::new());
+        for sys in ["pg_catalog", "pg_toast", "information_schema"] {
+            let e = validate_export(&empty, &target(sys, "t")).unwrap_err().to_string();
+            assert!(e.contains("schema of the database's own"), "{sys}: {e}");
+        }
+        let wide =
+            Dataset::new("Wide", GeometryType::Point, (0..MAX_COLUMNS - 1).map(|i| Field::new(format!("f{i}"), FieldType::Text)).collect());
+        let e = validate_export(&wide, &target("public", "t")).unwrap_err().to_string();
+        assert!(e.contains("don't fit a PostgreSQL table"), "{e}");
+
+        let mut bad = Dataset::new("Bad", GeometryType::Point, Vec::new());
+        bad.push(Some(Geometry::Point(Coord::new(1.0, f64::NAN))), Vec::new());
+        let e = validate_export(&bad, &target("public", "t")).unwrap_err().to_string();
+        assert!(e.contains("coordinate that isn't a number"), "{e}");
+    }
+
+    #[test]
+    fn same_database_matches_equivalent_connection_spellings() {
+        assert!(super::super::same_database("postgres:host=h dbname=gis user=u", "postgres:dbname=gis user=u host=h"));
+        assert!(super::super::same_database("postgres:host=h dbname=gis user=u", "postgresql://u@h/gis"));
+        assert!(super::super::same_database("postgres:host=H port=5432 dbname=gis", "postgres:host=h dbname=gis"));
+        assert!(super::super::same_database("postgres:host=localhost dbname=gis", "postgres:host=127.0.0.1 dbname=gis"));
+        assert!(super::super::same_database("postgres:host=h1,h2 dbname=gis", "postgres:host=h2 dbname=gis"));
+        assert!(super::super::same_database("postgres:host=h user=alice", "postgres:host=h user=alice dbname=alice"));
+        assert!(!super::super::same_database("postgres:host=h dbname=gis", "postgres:host=h dbname=other"));
+        assert!(!super::super::same_database("postgres:host=h port=5432 dbname=gis", "postgres:host=h port=5433 dbname=gis"));
+        assert!(!super::super::same_database("postgres:host=a dbname=gis", "postgres:host=b dbname=gis"));
     }
 }
