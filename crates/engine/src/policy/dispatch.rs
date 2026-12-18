@@ -1499,6 +1499,17 @@ impl Session {
         let node = self.policy.nodes.last().cloned().ok_or("late work needs an authorized initiating operation")?;
         self.continuation_for(node)
     }
+    /// Captures an export's continuation after its `opens` step may have activated a remembered
+    /// web-service login, preserving non-web admission snapshots while recording the opened web
+    /// login in both the node's runtime auth check and the continuation's account snapshot.
+    pub(crate) fn continuation_after_open(&self) -> Result<Continuation, String> {
+        let current = self.policy.nodes.last().ok_or("late work needs an authorized initiating operation")?;
+        let mut node = (**current).clone();
+        if let Some(auth) = &node.auth {
+            node.auth = Some(Arc::new(auth.with_current_web(self)?));
+        }
+        self.continuation_for(Arc::new(node))
+    }
     /// Retains the admitted token-generation authority without its password. Canonicalizing the
     /// already-resolved connection selector keeps name-based calls bound to the same login identity.
     pub(crate) fn token_continuation(&self, id: &str) -> Result<Continuation, String> {

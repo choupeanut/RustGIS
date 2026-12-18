@@ -526,16 +526,18 @@ pub(crate) fn write_here(s: &mut Session, p: &Value, command: &str) -> CmdResult
     // own source, and says itself what the browser can't do).
     let takes_path = s.registry.get(command).and_then(|c| c.param_keys()).is_some_and(|keys| keys.contains(&"path"));
     let (p, renamed) = if s.downloads_files() && takes_path { for_download(command, p)? } else { (Cow::Borrowed(p), Vec::new()) };
-    let owner = s.continuation()?;
+    let mut owner = s.continuation()?;
     owner.check()?;
+    if let Some(opens) = opens {
+        opens(s, &p)?;
+        owner = s.continuation_after_open()?;
+        owner.check()?;
+    }
     let current = owner.clone();
     let still = std::sync::Arc::new(move || current.check().is_ok());
     // The probe keeps authority checks at file commit even when the user cannot cancel this run.
     let control = if s.stoppable { rustgis_analysis::control::Control::stoppable() } else { rustgis_analysis::control::Control::new() };
     let (mut wrote, pending_cjk) = crate::render::rustgis_tiles::cache::with_still(still, || {
-        if let Some(opens) = opens {
-            opens(s, &p)?;
-        }
         let work = start(s, &p)?;
         let (res, hit) = built_with_fonts(command, || written_under(name, &control, work));
         Ok::<_, String>((res?, hit))
@@ -1085,8 +1087,13 @@ pub(crate) fn export_start_raw(s: &mut Session, op: crate::policy::Authorized<cr
     let inputs = s.capture_project_inputs().then(rustgis_data::provenance::Capture::start);
     let (command, p) = (spec.id, params);
     let (_, name, start, opens) = background_export(command).ok_or_else(|| format!("{command} doesn't run in the background"))?;
-    let owner = s.continuation()?;
+    let mut owner = s.continuation()?;
     owner.check()?;
+    if let Some(opens) = opens {
+        opens(s, p)?;
+        owner = s.continuation_after_open()?;
+        owner.check()?;
+    }
     let current = owner.clone();
     let still = std::sync::Arc::new(move || current.check().is_ok());
     let project = (crate::project_log::kept_name(&s.title()), s.opened);
@@ -1100,12 +1107,7 @@ pub(crate) fn export_start_raw(s: &mut Session, op: crate::policy::Authorized<cr
         inputs: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         capture_inputs: s.capture_project_inputs(),
     };
-    let work = crate::render::rustgis_tiles::cache::with_still(still, || {
-        if let Some(opens) = opens {
-            opens(s, p)?;
-        }
-        start(s, p)
-    })?;
+    let work = crate::render::rustgis_tiles::cache::with_still(still, || start(s, p))?;
     if let Some(inputs) = inputs {
         *started.inputs.lock().unwrap_or_else(|e| e.into_inner()) = inputs.inputs();
     }

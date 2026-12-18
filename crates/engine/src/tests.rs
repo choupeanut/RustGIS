@@ -18286,11 +18286,15 @@ fn serve_stac_items_behind_a_key(
             }
             let req = String::from_utf8_lossy(&head).to_string();
             let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
-            let sent =
-                key.as_ref().is_some_and(|k| req.lines().any(|l| l.to_ascii_lowercase() == format!("x-key: {}", k.to_ascii_lowercase())));
+            let received = req.lines().find_map(|l| {
+                let (name, value) = l.split_once(':')?;
+                name.trim().eq_ignore_ascii_case("x-key").then(|| value.trim().to_string())
+            });
+            let sent = received.is_some();
+            let authed = key.as_ref().is_some_and(|k| received.as_deref().is_some_and(|r| r.eq_ignore_ascii_case(k)));
             log.lock().unwrap().push((path.clone(), sent));
             let id = path.trim_start_matches('/').split('.').next().unwrap_or_default().to_string();
-            if key.is_some() && !sent {
+            if key.is_some() && !authed {
                 let _ = write!(s, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             } else if !ids.contains(&id) {
                 let _ = write!(s, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
@@ -18379,6 +18383,16 @@ fn stac_download_sends_the_connections_login_to_its_own_address() {
     let said = format!("{r} {:?}", s.notices_since(mark));
     assert!(said.contains("1 of 2 items were not downloaded: item 2"), "{said}");
     assert!(!said.contains(KEY) && !said.contains(rustgis_data::login_address::PREFIX), "{said}");
+    // An item URL with surrounding spaces is trimmed before binding, as `stac::item` trims it.
+    asked.lock().unwrap().clear();
+    let padded = json!({"url": format!("  {base}/a.json  ")});
+    let r = s
+        .run("stac.download", &json!({"items": [padded], "folder": dir.join("trimmed"), "connection": connection, "list": "mosaic.json"}))
+        .unwrap();
+    assert_eq!((r["downloaded"].as_u64(), r["failed"].as_u64()), (Some(1), Some(0)), "{r}");
+    assert!(asked.lock().unwrap().iter().all(|(_, sent)| *sent), "{asked:?}");
+    let list_text = std::fs::read_to_string(dir.join("trimmed").join("mosaic.json")).unwrap();
+    assert!(!list_text.contains(KEY) && !list_text.contains(rustgis_data::login_address::PREFIX), "{list_text}");
     // A login that ended after the export started (the pane's way) is refused as the run starts,
     // before anything is sent.
     asked.lock().unwrap().clear();
@@ -18413,6 +18427,85 @@ fn stac_download_sends_the_connections_login_to_its_own_address() {
         assert!(why.contains("nothing was downloaded"), "{none}: {why}");
         assert!(asked.lock().unwrap().iter().all(|(_, sent)| !sent), "{:?}", asked.lock().unwrap());
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `stac.download` opening a remembered (not yet active) login succeeds on both `Session::run`
+/// and `export_start`/`export_land`, refuses invalid parameters without opening the login, and
+/// still detects a logout that happens after the export starts.
+#[test]
+fn stac_download_opens_a_remembered_login_and_keeps_its_continuation_valid() {
+    const KEY: &str = "RGSYNTH_stac_remembered_4662";
+    let dir = std::env::temp_dir().join(format!("rustgis-stac-remembered-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (base, asked) = serve_stac_items_behind_a_key(&["a", "b"], Some(KEY), "");
+    let url = |id: &str| json!({"url": format!("{base}/{id}.json")});
+    let store: std::sync::Arc<dyn rustgis_data::secrets::SecretStore> = std::sync::Arc::new(rustgis_data::secrets::MemorySecrets::new());
+
+    // Save the connection and remember its login in a first session.
+    let mut first = Session::new(Project::default());
+    first.database_logins.set_store(Some(store.clone()));
+    let connection = first
+        .run("connection.new", &json!({"kind": "stac", "name": "Saved", "address": base, "auth": "header", "keyName": "X-Key"}))
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    first.run("connection.login", &json!({"id": connection, "apiKey": KEY, "remember": true, "allowInsecure": true})).unwrap();
+    let saved_connections = first.connections.connections.clone();
+
+    let fresh_session = || {
+        let mut s = Session::new(Project::default());
+        s.database_logins.set_store(Some(store.clone()));
+        s.connections.connections = saved_connections.clone();
+        s
+    };
+
+    // Invalid parameters are refused before the remembered login is opened.
+    let mut s = fresh_session();
+    let c = s.connections.find(&connection).unwrap().clone();
+    assert!(!crate::service_logins::logged_in(&s, &c));
+    for bad in [
+        json!({"items": [], "folder": dir.join("bad"), "connection": connection}),
+        json!({"items": [url("a")], "folder": "", "connection": connection}),
+        json!({"items": [url("a")], "folder": dir.join("bad"), "list": "../escape.json", "connection": connection}),
+    ] {
+        assert!(s.run("stac.download", &bad).is_err(), "{bad}");
+        assert!(!crate::service_logins::logged_in(&s, &c), "refused start opened login: {bad}");
+    }
+
+    // Direct `Session::run` opens the remembered login and finishes cleanly without an account-change error.
+    let r = s
+        .run("stac.download", &json!({"items": [url("a")], "folder": dir.join("direct"), "connection": connection, "list": "mosaic.json"}))
+        .unwrap();
+    assert_eq!((r["downloaded"].as_u64(), r["failed"].as_u64()), (Some(1), Some(0)), "{r}");
+    assert!(crate::service_logins::logged_in(&s, &c));
+    assert!(asked.lock().unwrap().iter().all(|(_, sent)| *sent), "{asked:?}");
+    let list_text = std::fs::read_to_string(dir.join("direct").join("mosaic.json")).unwrap();
+    assert!(!list_text.contains(KEY) && !list_text.contains(rustgis_data::login_address::PREFIX), "{list_text}");
+
+    // Pane path (`export_start` -> `ExportRun::run` -> `export_land`) opens the remembered login and lands cleanly.
+    asked.lock().unwrap().clear();
+    let mut s2 = fresh_session();
+    assert!(!crate::service_logins::logged_in(&s2, &c));
+    let params = json!({"items": [url("b")], "folder": dir.join("pane"), "connection": connection});
+    let run = crate::cmd::exports::export_start(&mut s2, "stac.download", &params).unwrap();
+    assert!(crate::service_logins::logged_in(&s2, &c));
+    let (started, wrote) = (run.started(), run.run(&rustgis_analysis::control::Control::new()));
+    let landed = crate::cmd::exports::export_land(&mut s2, started, wrote).unwrap();
+    assert_eq!((landed["downloaded"].as_u64(), landed["failed"].as_u64()), (Some(1), Some(0)), "{landed}");
+    assert!(asked.lock().unwrap().iter().all(|(_, sent)| *sent), "{asked:?}");
+
+    // Logging out after `export_start` opened the remembered login still aborts the run.
+    asked.lock().unwrap().clear();
+    let mut s3 = fresh_session();
+    let params = json!({"items": [url("a")], "folder": dir.join("logout"), "connection": connection});
+    let run = crate::cmd::exports::export_start(&mut s3, "stac.download", &params).unwrap();
+    s3.run("connection.logout", &json!({"id": connection})).unwrap();
+    let why = run.run(&rustgis_analysis::control::Control::new()).err().expect("logout after start was allowed");
+    assert!(why.contains("account changed") && !why.contains(KEY) && !why.contains(rustgis_data::login_address::PREFIX), "{why}");
+    assert!(asked.lock().unwrap().is_empty(), "{asked:?}");
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

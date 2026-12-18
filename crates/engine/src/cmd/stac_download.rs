@@ -75,27 +75,21 @@ mod desktop {
         }
     }
 
-    const NOT_BOTH: &str = "connection and anonymous can't both be given: an anonymous read sends no login";
+    const NOT_BOTH: &str =
+        "connection and an anonymous read can't both be given: an anonymous read (`anonymous`, or a plugin's) sends no login";
 
-    /// Opens the login of `connection` where the export starts, as a request to it would (a saved
-    /// login is read): the work has no session to do it with. Nothing is fetched if it can't.
-    pub(crate) fn open_login(s: &mut Session, p: &Value) -> Result<(), String> {
-        if s.downloads_files() {
-            return Ok(());
-        }
-        let Some(id) = connection_key(p)? else { return Ok(()) };
-        if s.web_logins.is_anonymous() || crate::cmd::asks_anonymous(p) {
-            return Err(NOT_BOTH.into());
-        }
-        let c = s.connections.connections.iter().find(|c| c.id == id && crate::service_logins::is_service(c)).cloned();
-        let c = c.ok_or(crate::service_logins::NO_SUCH_CONNECTION)?;
-        if !c.auth.is_empty() {
-            crate::service_logins::request(s, Some(&c.id), &c.address)?;
-        }
-        Ok(())
+    /// Validated `stac.download` parameters shared by `open_login` and `download_work` so an
+    /// invalid start is refused before any remembered login is opened.
+    struct Parsed<'a> {
+        items: &'a [Value],
+        folder: PathBuf,
+        asset: Option<String>,
+        list: Option<String>,
+        anonymous: bool,
+        connection: Option<&'a str>,
     }
 
-    pub(crate) fn download_work(s: &Session, p: &Value) -> Result<Work, String> {
+    fn parse_params<'a>(s: &Session, p: &'a Value) -> Result<Parsed<'a>, String> {
         if s.downloads_files() {
             return Err("the web app can't save to a folder; download STAC assets in the desktop app".into());
         }
@@ -115,15 +109,35 @@ mod desktop {
                 name => Some(list_name(name.unwrap_or_default())?),
             },
         };
-        // As `open_login` reads it ("true" as text counts); `b` also says a value it can't read.
-        let _ = b(p, "anonymous");
-        let anonymous = s.web_logins.is_anonymous() || crate::cmd::asks_anonymous(p);
-        let login = match connection_key(p)? {
+        let anonymous = s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true);
+        let connection = connection_key(p)?;
+        if connection.is_some() && anonymous {
+            return Err(NOT_BOTH.into());
+        }
+        Ok(Parsed { items, folder, asset, list, anonymous, connection })
+    }
+
+    /// Opens the login of `connection` where the export starts, as a request to it would (a saved
+    /// login is read): the work has no session to do it with. Validates every parameter first so a
+    /// refused start never opens a login, and nothing is fetched if opening fails.
+    pub(crate) fn open_login(s: &mut Session, p: &Value) -> Result<(), String> {
+        let parsed = parse_params(s, p)?;
+        let Some(id) = parsed.connection else { return Ok(()) };
+        let c = s.connections.connections.iter().find(|c| c.id == id && crate::service_logins::is_service(c)).cloned();
+        let c = c.ok_or(crate::service_logins::NO_SUCH_CONNECTION)?;
+        if !c.auth.is_empty() {
+            crate::service_logins::request(s, Some(&c.id), &c.address)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn download_work(s: &Session, p: &Value) -> Result<Work, String> {
+        let Parsed { items, folder, asset, list, anonymous, connection } = parse_params(s, p)?;
+        let login = match connection {
             None => None,
-            Some(_) if anonymous => return Err(NOT_BOTH.into()),
             Some(id) => crate::service_logins::carried(s, id)?,
         };
-        let items = items.clone();
+        let items = items.to_vec();
         Ok(Box::new(move || download(&items, asset.as_deref(), &folder, anonymous, login.as_ref(), list.as_deref())))
     }
 
@@ -280,10 +294,10 @@ mod desktop {
     ) -> Result<(PathBuf, bool, bool, Value), (Option<String>, String)> {
         // An item given whole is read as `stac.addAsset` reads one: its assets may only be public.
         let mut wrapped = if given.get("url").is_some() && given.get("assets").is_none() { given.clone() } else { json!({"item": given}) };
-        // An item's address at the connection's own origin is read with its login.
+        // An item's address at the connection's own origin is read with its login, normalized as `stac::item` trims it.
         if let Some(login) = login
             && let Some(slot) = wrapped.get_mut("url")
-            && let Some(url) = slot.as_str()
+            && let Some(url) = slot.as_str().map(str::trim).filter(|u| !u.is_empty())
         {
             let bound = login.bind(url).map_err(|e| (None, e))?;
             *slot = json!(bound);
