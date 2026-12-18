@@ -305,7 +305,7 @@ fn chart_bars_take_their_features_colours() {
     let by_name = |row: usize| Some(Rgba::rgb(row as u8, 0, 0));
     let region = ds.field_index("region").unwrap();
     let by_region = |row: usize| match ds.value(row, region) {
-        rustgis_data::Value::Text(t) if t == "N" => Some(Rgba::rgb(1, 0, 0)),
+        rustgis_data::ValueRef::Text("N") => Some(Rgba::rgb(1, 0, 0)),
         _ => Some(Rgba::rgb(2, 0, 0)),
     };
     let one = chart(serde_json::json!({"field": "people", "classes": true}));
@@ -540,8 +540,8 @@ fn stacked_bars_colour_their_key_by_classes() {
     let ki = ds.field_index("kind").unwrap();
     let (red, blue, green) = (Rgba::rgb(200, 0, 0), Rgba::rgb(0, 0, 200), Rgba::rgb(0, 200, 0));
     let by_kind = |row: usize| match ds.value(row, ki) {
-        rustgis_data::Value::Text(t) if t == "x" => Some(red),
-        rustgis_data::Value::Text(_) => Some(blue),
+        rustgis_data::ValueRef::Text("x") => Some(red),
+        rustgis_data::ValueRef::Text(_) => Some(blue),
         _ => Some(green),
     };
     let d = kind.chart_data_with(&ds, None, Some(&by_kind)).unwrap();
@@ -3119,4 +3119,24 @@ fn a_frames_grids_past_the_limit_are_counted_as_cut() {
     };
     assert_eq!(cut(4), (0, 4));
     assert_eq!(cut(5), (1, 5));
+}
+
+/// Placing a frame on a map in a system whose datum needs a transformation (NAD27 / UTM zone 17N)
+/// only measures the map: its centre, its camera and the scale that fits an extent convert no
+/// data, so no conversion is noted; one that places data still is (#4903).
+#[test]
+fn placing_a_frame_notes_no_conversion() {
+    use rustgis_data::raster::crs::take_converted;
+    let mut map = Map::new("Map");
+    map.projection = crate::Projection::Custom("EPSG:26717".into());
+    let at = Coord::new(-81.0, 28.0);
+    let _ = take_converted();
+    assert!(frame_center_placed(&map, at));
+    let cam = frame_camera(&map, at, 100_000.0, 0.0, 0.0);
+    let fitted = fit_scale(&map, &rustgis_geom::Extent::new(-81.4, 27.9, -80.4, 28.4), 200.0, 150.0);
+    assert!(cam.res > 0.0 && fitted.is_some(), "{fitted:?}");
+    assert!(map.to_lonlat_unnoted(cam.center).is_some() && map.to_map_unnoted(at).is_some());
+    assert_eq!(take_converted(), Vec::<String>::new());
+    assert!(map.to_map(at).is_some());
+    assert!(!take_converted().is_empty(), "a conversion that places data is noted");
 }

@@ -7096,7 +7096,7 @@ fn postgis_dates_live() {
     let text = |s: &Session, row: usize, k: usize| s.map().layer(id).unwrap().dataset.value(row, k).to_string();
     let (one, two) = (row_of(&s, 1), row_of(&s, 2));
     assert_eq!([text(&s, one, 1), text(&s, one, 2), text(&s, one, 3)], ["2026-03-05", "2026-03-05T14:30:00.250", "2026-03-05T12:30:00Z"]);
-    assert!((1..4).all(|k| s.map().layer(id).unwrap().dataset.value(two, k) == &V::Null));
+    assert!((1..4).all(|k| s.map().layer(id).unwrap().dataset.value(two, k) == V::Null));
     // Read live (as a layer drawn from the table), the same, with the same count.
     {
         use rustgis_data::source::{FeatureSource, Request, postgis};
@@ -8511,7 +8511,7 @@ fn a_cancelled_tool_leaves_the_map_as_it_was_and_says_so_in_the_history() {
     control.cancel();
     let params = json!({"input": "Cities", "field": "pop_max", "pixelSize": 5.0});
     let e = rustgis_engine::cmd::gp::run_tool_with(&mut s, "idwInterpolation", &params, &control).err().unwrap_or_default();
-    assert!(e.starts_with("IDW Interpolation was cancelled"), "{e}");
+    assert!(e.starts_with("[error.operation-cancelled] IDW Interpolation was cancelled"), "{e}");
     assert_eq!(s.map().layers.len(), layers, "nothing was added");
     assert_eq!(serde_json::to_value(&s.map().layers).unwrap(), before, "no layer changed");
     let last = s.project.gp_history.last().map(|r| (r.ok, r.messages.clone()));
@@ -8520,13 +8520,82 @@ fn a_cancelled_tool_leaves_the_map_as_it_was_and_says_so_in_the_history() {
     let missing = std::env::temp_dir().join(format!("rustgis-no-such-{}.geojson", std::process::id()));
     let merge = json!({"inputs": [missing.display().to_string(), "Cities"]});
     let e = rustgis_engine::cmd::gp::run_tool_with(&mut s, "merge", &merge, &control).err().unwrap_or_default();
-    assert_eq!(e, "Merge was cancelled before it started");
+    assert_eq!(e, "[error.operation-cancelled] Merge was cancelled before it started");
+    let cancelled_code = rustgis_data::error::ErrorCode::from_message(&e).map(|c| c.spec().id);
     // Not cancelled, the missing file is read, and that is what fails.
     let e = rustgis_engine::cmd::gp::run_tool(&mut s, "merge", &merge).err().unwrap_or_default();
     assert!(e.starts_with(&missing.display().to_string()), "{e}");
     // The same run, not cancelled, adds its raster.
     rustgis_engine::cmd::gp::run_tool(&mut s, "idwInterpolation", &params).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(s.map().layers.len(), layers + 1);
+    assert_eq!(cancelled_code, Some("error.operation-cancelled"));
+}
+
+#[test]
+fn a_direct_tool_cancelled_while_reading_inputs_or_holding_outputs_is_coded() {
+    use rustgis_analysis::control::Control;
+    use rustgis_data::error::ErrorCode;
+
+    // Cancelled while reading inputs (env_rows inside map_inputs): look 1 is the pre-start
+    // probe in execute, look 2 is the first progress check in env_rows.
+    let mut s = world();
+    let layers = s.map().layers.len();
+    s.run("gp.env", &json!({"extent": [-180.0, -90.0, 180.0, 90.0]})).unwrap();
+    let params = json!({"input": "Cities"});
+    let control = Control::cancelled_at_look(2);
+    let e = rustgis_engine::cmd::gp::run_tool_with(&mut s, "featureToPoint", &params, &control).unwrap_err();
+    assert_eq!(e, "[error.operation-cancelled] Feature To Point was cancelled while it read its inputs");
+    assert_eq!(ErrorCode::from_message(&e), Some(ErrorCode::OperationCancelled));
+    assert_eq!(s.map().layers.len(), layers);
+
+    // Cancelled while converting output into the project's coordinate system (hold_results).
+    let mut plain = world();
+    let plain_probe = Control::cancelled_at_look(u64::MAX);
+    rustgis_engine::cmd::gp::run_tool_with(&mut plain, "featureToPoint", &params, &plain_probe).unwrap();
+    let tool_looks = plain_probe.looked();
+
+    let projected_world = || {
+        let mut s = world();
+        s.run("project.coordinateSystem", &json!({"crs": "EPSG:3857"})).unwrap();
+        s
+    };
+    let mut projected = projected_world();
+    let full_probe = Control::cancelled_at_look(u64::MAX);
+    rustgis_engine::cmd::gp::run_tool_with(&mut projected, "featureToPoint", &params, &full_probe).unwrap();
+    assert!(full_probe.looked() > tool_looks, "output conversion must check progress");
+
+    let mut projected = projected_world();
+    let layers = projected.map().layers.len();
+    let hold_cancel = Control::cancelled_at_look(tool_looks + 1);
+    let e = rustgis_engine::cmd::gp::run_tool_with(&mut projected, "featureToPoint", &params, &hold_cancel).unwrap_err();
+    assert_eq!(e, "[error.operation-cancelled] Feature To Point was cancelled");
+    assert_eq!(ErrorCode::from_message(&e), Some(ErrorCode::OperationCancelled));
+    assert_eq!(projected.map().layers.len(), layers);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rustgis_engine::cmd::gp::{tool_complete, tool_start};
+        let mut bg = projected_world();
+        let bg_probe = Control::cancelled_at_look(u64::MAX);
+        let run = tool_start(&mut bg, "featureToPoint", &params).unwrap();
+        let id = run.id;
+        let done = run.run(&bg_probe);
+        let bg_looks = bg_probe.looked();
+        tool_complete(&mut bg, id, done).unwrap();
+        bg.run("gp.finish", &json!({"id": id})).unwrap();
+
+        let mut bg = projected_world();
+        let layers = bg.map().layers.len();
+        let bg_cancel = Control::cancelled_at_look(bg_looks);
+        let run = tool_start(&mut bg, "featureToPoint", &params).unwrap();
+        let id = run.id;
+        let done = run.run(&bg_cancel);
+        tool_complete(&mut bg, id, done).unwrap();
+        let e = bg.run("gp.finish", &json!({"id": id})).unwrap_err();
+        assert_eq!(e, "[error.operation-cancelled] Feature To Point was cancelled");
+        assert_eq!(ErrorCode::from_message(&e), Some(ErrorCode::OperationCancelled));
+        assert_eq!(bg.map().layers.len(), layers);
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -8566,7 +8635,8 @@ fn built_in_tools_run_off_the_session() {
     let done = run.run(&control);
     tool_complete(&mut s, id, done).unwrap();
     let e = s.run("gp.finish", &json!({"id": id})).unwrap_err();
-    assert_eq!(e, "IDW Interpolation was cancelled before it started");
+    assert_eq!(e, "[error.operation-cancelled] IDW Interpolation was cancelled before it started");
+    assert_eq!(rustgis_data::error::ErrorCode::from_message(&e).map(|c| c.spec().id), Some("error.operation-cancelled"));
     assert_eq!(s.map().layers.len(), layers);
     // Inputs it can't read fail its run, in the history, rather than its start.
     let missing = std::env::temp_dir().join(format!("rustgis-no-such-bg-{}.geojson", std::process::id()));
@@ -8915,7 +8985,7 @@ fn a_pdf_is_added_back_as_a_raster() {
         )
         .unwrap();
         let id = s.download_started();
-        assert!(s.download_landed_page(id, bytes, drawn));
+        assert!(s.download_landed_page(id, bytes, name, &asked, drawn));
         let r = s.run("layer.addDownload", &json!({"id": id, "url": url, "layer": "2"})).unwrap();
         let l = s.map().layer(r["layer"].as_u64().unwrap() as u32).unwrap();
         assert_eq!((l.name.as_str(), l.raster.as_ref().unwrap().data.as_ref().unwrap().extent()), ("atlas page 2", second));
@@ -9025,7 +9095,7 @@ fn an_uploaded_or_downloaded_pdf_with_layers_is_added_as_a_group_of_them() {
     .unwrap();
     let mut d = new_session(Project::default());
     let id = d.download_started();
-    assert!(d.download_landed_page(id, bytes.clone(), read));
+    assert!(d.download_landed_page(id, bytes.clone(), name, &asked, read));
     let r = d.run("layer.addDownload", &json!({"id": id, "url": url})).unwrap();
     let downloaded = ids(&r);
     assert_eq!(downloaded.len(), from_file.len(), "{r}");
@@ -9606,7 +9676,7 @@ fn calculate_field_bulk_edit_keeps_validation_archive_and_undo() {
     let values = |s: &Session| {
         let ds = &s.map().layer_by_name("calc").unwrap().dataset;
         let n = ds.field_index("n").unwrap();
-        [0, 1, 2].map(|r| ds.value(r, n).clone())
+        [0, 1, 2].map(|r| ds.value(r, n).to_value())
     };
     let before = values(&s);
     assert!(s.run("edit.calculateField", &params("n + 2")).unwrap_err().contains("domain"));
@@ -9657,7 +9727,7 @@ fn calculate_field_checks_the_fields_its_calculation_rules_write() {
     let values = |s: &Session| {
         let ds = &s.map().layer_by_name("calc").unwrap().dataset;
         let (n, m) = (ds.field_index("n").unwrap(), ds.field_index("m").unwrap());
-        [0, 1, 2].map(|r| (ds.value(r, n).clone(), ds.value(r, m).clone()))
+        [0, 1, 2].map(|r| (ds.value(r, n).to_value(), ds.value(r, m).to_value()))
     };
     let before = values(&s);
     s.run("select.rows", &json!({"layer": "calc", "rows": [0, 1]})).unwrap();
@@ -9908,7 +9978,7 @@ fn calculate_field_preview_shows_what_a_calculation_rule_leaves_in_the_field() {
                 s.run("select.rows", &json!({"layer": "calc", "rows": [row]})).unwrap();
                 s.run("edit.calculateField", &json!({"layer": "calc", "field": "n", "expression": expression})).unwrap();
                 let l = s.map().layer_by_name("calc").unwrap();
-                l.dataset.value(row, n).clone()
+                l.dataset.value(row, n).to_value()
             })
             .collect();
         (previewed.into_iter().map(|p| (p.value, p.lost)).collect(), ran)
@@ -9988,7 +10058,7 @@ fn calculate_field_keeps_decimals_and_says_what_whole_numbers_cut() {
         let notices: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
         let ds = &s.map().layer_by_name("calc").unwrap().dataset;
         let fi = ds.field_index(field).unwrap();
-        (notices, (0..3).map(|r| ds.value(r, fi).clone()).collect::<Vec<V>>())
+        (notices, (0..3).map(|r| ds.value(r, fi).to_value()).collect::<Vec<V>>())
     }
     let none: Vec<String> = Vec::new();
     // Decimals as they are: a third, a billionth, and one past what six places times a million hold.
@@ -10069,7 +10139,7 @@ fn calculate_field_keeps_decimals_and_says_what_whole_numbers_cut() {
         s.run("edit.setValue", &json!({"layer": "calc", "row": 1, "field": "y", "value": y})).map(|_| ())?;
         let ds = &s.map().layer_by_name("calc").unwrap().dataset;
         let notices: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
-        Ok::<_, String>((notices, ds.value(1, ds.field_index("i").unwrap()).clone()))
+        Ok::<_, String>((notices, ds.value(1, ds.field_index("i").unwrap()).to_value()))
     };
     let rule_cut = "Attribute rule Seventh: 'i' holds whole numbers, so 1 result lost its fraction".to_string();
     assert_eq!(edit(&mut s, 15), Ok((vec![rule_cut], V::Int(2))));
@@ -10078,7 +10148,7 @@ fn calculate_field_keeps_decimals_and_says_what_whole_numbers_cut() {
     s.run("data.attributeRule", &rule).unwrap();
     let d = |s: &Session| {
         let ds = &s.map().layer_by_name("calc").unwrap().dataset;
-        ds.value(1, ds.field_index("d").unwrap()).clone()
+        ds.value(1, ds.field_index("d").unwrap()).to_value()
     };
     edit(&mut s, 22).unwrap();
     assert_eq!(d(&s), V::Float(22.0 / 3.0), "a decimal rule's result as it is");
@@ -10143,7 +10213,10 @@ fn a_text_fields_codes_past_those_listed_are_all_in_its_table() {
     assert_eq!(v["classes"][255], json!({"code": 256, "value": "u255"}));
     let name = v["classTable"].as_str().unwrap();
     let table = s.project.tables.iter().find(|t| t.name == name).expect("the codes' table");
-    assert_eq!((table.features.len(), table.value(256, 0), table.value(256, 1)), (257, &V::Int(257), &V::Text("u256".into())));
+    assert_eq!(
+        (table.features.len(), table.value(256, 0), table.value(256, 1)),
+        (257, rustgis_data::ValueRef::Int(257), rustgis_data::ValueRef::Text("u256"))
+    );
     assert!(!matches!(
         s.map().layer(v["layer"].as_u64().unwrap() as u32).unwrap().raster.as_ref().unwrap().style.renderer,
         rustgis_map::RasterRenderer::UniqueValues { .. }

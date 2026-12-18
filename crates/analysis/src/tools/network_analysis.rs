@@ -34,10 +34,13 @@ fn network<'a>(inp: &'a dyn Inputs, p: &Json, tool: &str) -> Result<Network<'a>,
     if ds.geometry_type != GeometryType::Polyline {
         return Err(format!("{tool} searches a line layer; '{}' holds no lines", ds.name));
     }
-    let cost_field = match s(p, "costField").trim() {
-        "" => None,
-        name => Some(ds.field_index(name).ok_or_else(|| format!("'{}' has no field named '{name}'", ds.name))?),
-    };
+    let cost_field =
+        match s(p, "costField").trim() {
+            "" => None,
+            name => Some(ds.field_index(name).ok_or_else(|| {
+                rustgis_data::error::ErrorCode::FieldNotFound.message(format!("'{}' has no field named '{name}'", ds.name))
+            })?),
+        };
     let unit_m = to_metres(1.0, s(p, "units"))?;
     let snap_m = match p.get("snapDistance").filter(|v| !v.is_null() && v.as_str().is_none_or(|t| !t.trim().is_empty())) {
         None => SNAP_M,
@@ -420,7 +423,7 @@ pub(super) fn service_area(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Str
         crate::control::check()?;
         let Some(f) = ds.features.row(row) else { continue };
         reached.insert(facility);
-        let mut attrs: Vec<Value> = (0..ds.fields.len()).map(|i| f.value(i).clone()).collect();
+        let mut attrs: Vec<Value> = (0..ds.fields.len()).map(|i| f.value(i).to_value()).collect();
         let fid = facilities.get(facility).map_or(Value::Null, |(id, _)| Value::Int(id.cast_signed()));
         let from = if band == 0 { 0.0 } else { breaks.get(band - 1).copied().unwrap_or(0.0) };
         attrs.extend([fid, Value::Float(from), Value::Float(breaks.get(band).copied().unwrap_or(0.0))]);

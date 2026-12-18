@@ -2447,6 +2447,62 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn labels_of_a_layer_in_memory_can_be_cancelled_then_converted_on_a_thread() {
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        app.run_by_user("labels.enable", json!({"layer": "Cities", "on": true})).unwrap();
+        let cities = app.session.map().layer_by_name("Cities").unwrap();
+        assert!(!cities.is_streamed());
+        let count = cities.dataset.features.len();
+        let started = app.run_by_user("labels.convert", json!({"layer": "Cities"})).unwrap();
+        assert_eq!(started["started"], "Convert To Annotation");
+        assert!(app.session.map().layer_by_name("Cities Annotation").is_none());
+        app.reads.job.as_ref().unwrap().control.cancel();
+        landed(&mut app, 60);
+        assert!(app.session.map().layer_by_name("Cities Annotation").is_none());
+        assert!(app.session.map().layer_by_name("Cities").unwrap().labels.enabled);
+
+        app.run_by_user("labels.convert", json!({"layer": "Cities"})).unwrap();
+        landed(&mut app, 60);
+        assert_eq!(app.session.map().layer_by_name("Cities Annotation").unwrap().dataset.features.len(), count);
+        assert!(!app.session.map().layer_by_name("Cities").unwrap().labels.enabled);
+    }
+
+    #[test]
+    fn labels_are_not_converted_when_the_worker_cannot_start() {
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        app.run_by_user("labels.enable", json!({"layer": "Cities", "on": true})).unwrap();
+        app.reads.fail_spawn = true;
+        let error = app.run_by_user("labels.convert", json!({"layer": "Cities"})).unwrap_err();
+        assert!(error.contains("background worker could not start"), "{error}");
+        assert!(app.session.map().layer_by_name("Cities Annotation").is_none());
+        assert!(app.session.map().layer_by_name("Cities").unwrap().labels.enabled);
+    }
+
+    #[test]
+    fn labels_without_text_still_route_through_the_worker_and_refuse_on_landing() {
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        let id = app.session.map().layer_by_name("Cities").unwrap().id;
+        app.session.map_mut().layer_mut(id).unwrap().labels.default.field.clear();
+        let mark = app.session.notice_mark();
+        let started = app.run_by_user("labels.convert", json!({"layer": "Cities"})).unwrap();
+        assert_eq!(started["started"], "Convert To Annotation");
+        landed(&mut app, 60);
+        assert!(app.session.map().layer_by_name("Cities Annotation").is_none());
+        assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("no label field")));
+
+        let mark = app.session.notice_mark();
+        let started = app.run_by_user("labels.convert", json!({"layer": "Cities"})).unwrap();
+        assert_eq!(started["started"], "Convert To Annotation");
+        app.session.map_mut().layer_mut(id).unwrap().labels.default.field = "name".into();
+        landed(&mut app, 60);
+        assert!(app.session.map().layer_by_name("Cities Annotation").is_none());
+        assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("changed while the labels were placed")));
+    }
+
     /// Convert To Annotation, clicked for a layer read in place (whose view holds none of its
     /// features), reads all of its source on a thread first: every feature gets its annotation.
     #[test]
@@ -2516,7 +2572,7 @@ mod tests {
             let mut kept = Dataset::new("db", self.0.info().geometry_type, fields.to_vec());
             for r in (0..all.features.len()).filter(|&r| rustgis_engine::data::query::eval(query, &all, r)) {
                 let f = all.features.row(r)?;
-                kept.push(f.geometry().cloned(), (0..fields.len()).map(|i| f.value(i).clone()).collect());
+                kept.push(f.geometry().cloned(), (0..fields.len()).map(|i| f.value(i).to_value()).collect());
             }
             let kept = source::open_bytes("kept.fgb", source::fgb::write(&kept).ok()?, None).ok()?;
             Some(source::Narrowed { source: Box::new(Database(kept)), applied: source::Applied::Exactly })

@@ -5,10 +5,12 @@ use std::collections::HashMap;
 use egui::{RichText, Ui};
 use rustgis_engine::Session;
 use rustgis_engine::attention::{self, SourceAction};
+use rustgis_engine::data::cmd_error::{Failed, Outcome};
 use rustgis_engine::data::diagnostics::{Filter, NetworkKind, Record, Severity};
 use rustgis_engine::data::error::ErrorCode;
 use rustgis_engine::data::loss::LossKind;
-use serde_json::json;
+use rustgis_engine::data::subject::Subject;
+use serde_json::{Value, json};
 
 use crate::{RustGisApp, theme::Tokens};
 
@@ -220,6 +222,105 @@ fn needs_attention(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, count: usize) 
     }
 }
 
+/// The one command that fixes a failed command in one click, as its error code says to, bound to
+/// what failed (a layer, by its id in its map): run through the ordinary dispatch, undone as that
+/// command is. A `ui.*` command opens the dialog it needs.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Fix {
+    pub(crate) label: &'static str,
+    pub(crate) command: &'static str,
+    pub(crate) params: Value,
+    /// Why it can't run here (the browser has no file to repair from), shown on the disabled button.
+    pub(crate) unavailable: Option<&'static str>,
+}
+
+/// The layer `failed` names, only while that same layer incarnation is still in `map`.
+fn failed_layer<'a>(map: &'a rustgis_engine::map::Map, failed: &Failed) -> Option<&'a rustgis_engine::map::Layer> {
+    let (Some(Subject::Layer { id }), Some(at)) = (&failed.subject, failed.map) else { return None };
+    if at != map.instance_id() {
+        return None;
+    }
+    map.layer(*id).filter(|layer| failed.layer_instance.is_none_or(|instance| layer.instance_id() == instance))
+}
+
+/// The fix for a failure with `code`, while it still applies: its layer is still in the map in view,
+/// in the state the fix is for. Only fixes that are obviously right; most codes have none (their fix
+/// is where the command was asked, or outside RustGIS).
+pub(crate) fn fix(session: &Session, code: Option<ErrorCode>, failed: &Failed) -> Option<Fix> {
+    let map = session.map();
+    let same_map = failed.map == Some(map.instance_id());
+    let layer = failed_layer(map, failed);
+    let runs = |label, command, params| Some(Fix { label, command, params, unavailable: None });
+    match code? {
+        ErrorCode::FileNotFound => {
+            let layer = layer.filter(|layer| attention::has_source_error(layer))?;
+            Some(Fix {
+                label: tl!("Repair Data Source…"),
+                command: "ui.dialog",
+                params: json!({"name": "repairSource", "layer": layer.id}),
+                unavailable: cfg!(target_arch = "wasm32").then(|| tl!("Add the file again with Add Data in the browser.")),
+            })
+        }
+        ErrorCode::LayerReadInPlace => {
+            let layer = layer.filter(|layer| layer.is_streamed())?;
+            runs(tl!("Load All Features"), "layer.loadAll", json!({"layer": layer.id}))
+        }
+        ErrorCode::FieldNotFound => runs(tl!("Open Attribute Table"), "table.open", json!({"layer": layer?.id})),
+        ErrorCode::NothingSelected => match &failed.subject {
+            Some(_) => {
+                // Select By Attributes identifies its input layer by name (case-insensitively), so
+                // withhold the layer-bound fix if the layer already has a selection or shares its name.
+                let layer = layer.filter(|layer| {
+                    layer.selection.is_empty()
+                        && map.layers.iter().filter(|other| other.name.eq_ignore_ascii_case(&layer.name)).count() == 1
+                })?;
+                runs(tl!("Select By Attributes…"), "ui.dialog", json!({"name": "selectByAttributes", "layer": layer.id}))
+            }
+            None if same_map && !map.layers.is_empty() && map.layers.iter().all(|layer| layer.selection.is_empty()) => {
+                runs(tl!("Select By Attributes…"), "ui.dialog", json!({"name": "selectByAttributes"}))
+            }
+            None => None,
+        },
+        ErrorCode::EditingDisabled if !map.editing.settings.enabled && same_map => {
+            runs(tl!("Turn On Editing"), "edit.enable", json!({"on": true}))
+        }
+        ErrorCode::ProjectPathRequired
+            if session.path.is_none() && failed.map.is_none_or(|at| session.project.maps.iter().any(|m| m.instance_id() == at)) =>
+        {
+            runs(tl!("Save As…"), "ui.saveAs", Value::Null)
+        }
+        _ => None,
+    }
+}
+
+/// What a failed command left, said only when it is known (Q29's third line).
+pub(crate) fn outcome_line(outcome: Outcome) -> Option<&'static str> {
+    match outcome {
+        Outcome::Unchanged => Some(tl!("Nothing was changed.")),
+        Outcome::ProjectUnchanged => Some(tl!("The project wasn't changed.")),
+        _ => None,
+    }
+}
+
+/// The first line of a failed command's message, in logical order: "Couldn't run {command} on
+/// {layer}." with the layer it was run on while that is in the map in view, else without it.
+pub(crate) fn failure_heading(session: &Session, command: &str, failed: &Failed) -> String {
+    let name = session.registry.get(command).map_or(command, |spec| crate::i18n::t_raw(spec.label));
+    match failed_layer(session.map(), failed) {
+        Some(layer) => crate::i18n::fmt_raw("Couldn't run {command} on {layer}.", &[("command", name), ("layer", &layer.name)]),
+        None => crate::i18n::fmt_raw("Couldn't run {command}.", &[("command", name)]),
+    }
+}
+
+/// The fix's button, small as the pane's other buttons are. True when it was clicked.
+pub(crate) fn fix_button(ui: &mut Ui, fix: &Fix) -> bool {
+    let button = ui.add_enabled(fix.unavailable.is_none(), egui::Button::new(fix.label).small());
+    match fix.unavailable {
+        Some(why) => button.on_disabled_hover_text(why).clicked(),
+        None => button.clicked(),
+    }
+}
+
 /// Opens Messages › History at the record `id`, as a toast's **Show in Messages** does: its entry
 /// is expanded and scrolled into view, under a filter that shows it.
 pub(crate) fn show_record(app: &mut RustGisApp, id: u64) {
@@ -307,6 +408,7 @@ fn history(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         });
     });
     ui.separator();
+    let mut chosen = None;
     egui::ScrollArea::vertical().id_salt("diagnostic_log_entries").auto_shrink([false, false]).show(ui, |ui| {
         egui::Frame::NONE.inner_margin(egui::Margin::symmetric(12, 6)).show(ui, |ui| {
             let filter = app.ui.diagnostic_filter;
@@ -337,9 +439,15 @@ fn history(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                         run_heading(ui, app, first, t);
                     }
                     for record in group {
-                        ui.push_id(record.id, |ui| {
-                            entry(ui, record, t, first.run.is_none(), &mut app.ui.open_url, &mut app.ui.history_focus);
+                        let fix =
+                            record.failed.as_ref().and_then(|failed| fix(&app.session, ErrorCode::from_message(&record.message), failed));
+                        let standalone = first.run.is_none();
+                        let ran = ui.push_id(record.id, |ui| {
+                            entry(ui, record, t, standalone, fix.as_ref(), &mut app.ui.open_url, &mut app.ui.history_focus)
                         });
+                        if ran.inner {
+                            chosen = fix;
+                        }
                     }
                 });
                 ui.add_space(4.0);
@@ -350,6 +458,10 @@ fn history(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         });
     });
     app.ui.diagnostic_snapshot = Some((generation, records));
+    if let Some(fix) = chosen {
+        // A failure of its own is said as any command's is.
+        let _ = app.run(fix.command, fix.params);
+    }
 }
 
 /// A command run's heading over the messages it said, on one line: when, the command by name and
@@ -417,9 +529,18 @@ fn severity_mark(ui: &mut Ui, severity: Severity, t: &Tokens) {
 }
 
 /// One history entry, on one line: its severity and the message's cause in plain words. The line
-/// opens to what its code means and what to do, the codes, and the message exactly as it was said
-/// with its technical details. A message no command said shows its own time (`standalone`).
-fn entry(ui: &mut Ui, record: &Record, t: &Tokens, standalone: bool, open_url: &mut Option<String>, focus: &mut Option<u64>) {
+/// opens to what a failed command left, what its code means and what to do, the button that fixes
+/// it (`fix`), the codes, and the message exactly as it was said with its technical details. A
+/// message no command said shows its own time (`standalone`). True when the fix was clicked.
+fn entry(
+    ui: &mut Ui,
+    record: &Record,
+    t: &Tokens,
+    standalone: bool,
+    fix: Option<&Fix>,
+    open_url: &mut Option<String>,
+    focus: &mut Option<u64>,
+) -> bool {
     let error_code = ErrorCode::from_message(&record.message);
     let summary = plain_cause(&record.message).map_or_else(
         || crate::i18n::shaped(record.message.split_once("\n\n").map_or(record.message.as_str(), |(first, _)| first).trim()),
@@ -445,7 +566,11 @@ fn entry(ui: &mut Ui, record: &Record, t: &Tokens, standalone: bool, open_url: &
     if clicked {
         header.toggle();
     }
+    let mut ran = false;
     header.body(|ui| {
+        if let Some(outcome) = record.failed.as_ref().and_then(|failed| outcome_line(failed.outcome)) {
+            ui.label(RichText::new(outcome).small().color(t.text_dim));
+        }
         let explanation = record
             .loss
             .map(|code| {
@@ -472,6 +597,10 @@ fn entry(ui: &mut Ui, record: &Record, t: &Tokens, standalone: bool, open_url: &
             if ui.link(RichText::new(tl!("Learn more")).small()).on_hover_text(&url).clicked() {
                 *open_url = Some(url);
             }
+            ui.add_space(4.0);
+        }
+        if let Some(fix) = fix {
+            ran = fix_button(ui, fix);
             ui.add_space(4.0);
         }
         // A loss code and what it did to the data, and where the message came from. The codes are
@@ -536,6 +665,7 @@ fn entry(ui: &mut Ui, record: &Record, t: &Tokens, standalone: bool, open_url: &
         ui.scroll_to_rect(line.rect.expand2(egui::vec2(0.0, 28.0)), Some(egui::Align::TOP));
         *focus = None;
     }
+    ran
 }
 
 /// A message's cause in plain words, as a toast, the status bar and a History line say it: the
@@ -616,18 +746,40 @@ pub(crate) fn expression_cause(original: &str) -> String {
 
 pub(crate) fn expression_details(ui: &mut Ui, original: &str) {
     if ErrorCode::from_message(original).is_some() {
-        egui::CollapsingHeader::new(tl!("Technical details")).show(ui, |ui| {
-            if ui.button(tl!("Copy diagnostics")).clicked() {
-                ui.ctx().copy_text(original.to_string());
-            }
-            egui::ScrollArea::vertical().max_height((ui.ctx().content_rect().height() * 0.2).min(160.0)).auto_shrink([false, true]).show(
-                ui,
-                |ui| {
-                    ui.add(egui::Label::new(crate::i18n::shaped(original)).wrap().selectable(true));
-                },
-            );
-        });
+        message_details(ui, original);
     }
+}
+
+/// Complete diagnostics remain copyable beside a bounded, optionally abbreviated primary.
+pub(crate) fn message_details(ui: &mut Ui, original: &str) {
+    message_details_inner(ui, original, false);
+}
+
+/// [`message_details`] for a diagnostic that passed through secret redaction, saying explicitly
+/// when the redactor shortened or omitted the retained text.
+pub(crate) fn redacted_message_details(ui: &mut Ui, original: &str, shortened: bool) {
+    message_details_inner(ui, original, shortened);
+}
+
+fn message_details_inner(ui: &mut Ui, original: &str, shortened: bool) {
+    egui::CollapsingHeader::new(tl!("Technical details")).show(ui, |ui| {
+        if ui.button(tl!("Copy diagnostics")).clicked() {
+            ui.ctx().copy_text(original.to_string());
+        }
+        let mut chars = original.chars();
+        let shown: String = chars.by_ref().take(16_000).collect();
+        if shortened {
+            ui.label(tl!("Details were shortened to protect secrets; Copy diagnostics copies the shortened text."));
+        } else if chars.next().is_some() {
+            ui.label(tl!("Details shortened; Copy diagnostics includes the full message."));
+        }
+        egui::ScrollArea::vertical().max_height((ui.ctx().content_rect().height() * 0.2).min(160.0)).auto_shrink([false, true]).show(
+            ui,
+            |ui| {
+                ui.add(egui::Label::new(crate::i18n::shaped(&shown)).wrap().selectable(true));
+            },
+        );
+    });
 }
 
 /// The entry's time of day (UTC) for its line; [`time`] gives the date with it, on hover.
@@ -659,7 +811,7 @@ edit.addPoint {"x":7.44,"y":46.95}"#,
             assert_eq!(super::ErrorCode::from_message(&error), Some(code), "{error}");
             let record = session.diagnostics.records().into_iter().find(|r| r.message == error).unwrap();
             let mut h = egui_kittest::Harness::new_ui(move |ui| {
-                super::entry(ui, &record, &crate::theme::Tokens::light(), false, &mut None, &mut None);
+                super::entry(ui, &record, &crate::theme::Tokens::light(), false, None, &mut None, &mut None);
             });
             h.run();
             assert!(h.query_by_label(code.spec().meaning).is_some());
@@ -709,5 +861,24 @@ edit.addPoint {"x":7.44,"y":46.95}"#,
         assert_eq!(super::time(951_868_799_999), "2000-02-29 23:59:59 UTC");
         assert_eq!(super::time(4_107_542_400_000), "2100-03-01 00:00:00 UTC");
         assert_eq!(super::clock(951_868_799_999), "23:59:59");
+    }
+    #[test]
+    fn long_details_shorten_the_display_but_copy_the_complete_message() {
+        use egui_kittest::kittest::Queryable;
+        let original = "diagnostic detail ".repeat(2_000);
+        let full = original.clone();
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(900.0, 560.0)).build_ui(move |ui| {
+            super::message_details(ui, &full);
+        });
+        h.run_steps(2);
+        h.get_by_label(crate::i18n::t("Technical details")).click();
+        h.run();
+        assert!(h.query_by_label(crate::i18n::t("Details shortened; Copy diagnostics includes the full message.")).is_some());
+        assert!(h.query_by_label(&original).is_none());
+        h.get_by_label(crate::i18n::t("Copy diagnostics")).click();
+        assert!((0..8).any(|_| {
+            h.step();
+            h.output().platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(s) if s == &original))
+        }));
     }
 }

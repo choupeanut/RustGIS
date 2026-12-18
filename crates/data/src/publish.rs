@@ -30,7 +30,7 @@ use crate::io::{DbfStyle, ShapefileParts};
 use crate::raster::Crs;
 use crate::sidecar::Sidecars;
 use crate::sync::{FileSync, Synced};
-use crate::{DataError, Dataset, FieldType, Geometry, Result, Value};
+use crate::{DataError, Dataset, FieldType, Geometry, Result, Value, ValueRef};
 use std::path::{Path, PathBuf};
 
 mod json;
@@ -658,15 +658,15 @@ fn retain_source_numbers(parts: &mut [(&str, Vec<u8>)], original: &RawTable<'_>,
             let Some(Some(source_column)) = source_of.get(column_index).copied() else { continue };
             let Some(old) = before.get(source_column) else { continue };
             let Some(current) = row.get(column_index) else { continue };
-            if old != current || !matches!(old, Value::Int(_) | Value::Float(_)) {
+            if old != current || !matches!(old, ValueRef::Int(_) | ValueRef::Float(_)) {
                 continue;
             }
             let Some(cell_bytes) = record.get(source_column) else { continue };
             // Do not hide an earlier read loss: only canonical decimal digits that this value
             // represents are eligible. Padding and redundant trailing zeroes are harmless.
             let text = match old {
-                Value::Float(value) => value.to_string(),
-                Value::Int(value) => value.to_string(),
+                ValueRef::Float(value) => value.to_string(),
+                ValueRef::Int(value) => value.to_string(),
                 _ => continue,
             };
             let stored = cell(column.ty, cell_bytes);
@@ -988,14 +988,14 @@ fn same_table(a: &RawTable, b: &[u8]) -> Option<String> {
 /// Whether two values of a field of type `ty` are the same once written to a `.dbf` and read:
 /// numbers by their value (a whole number reads back as an integer), empty text and no value
 /// alike (a `.dbf` can't tell them apart), a date-time by its text.
-fn same_value(ty: FieldType, a: &Value, b: &Value) -> bool {
-    let text = |v: &Value| match v {
-        Value::Null => String::new(),
+fn same_value(ty: FieldType, a: ValueRef<'_>, b: ValueRef<'_>) -> bool {
+    let text = |v: ValueRef<'_>| match v {
+        ValueRef::Null => String::new(),
         v => v.to_string(),
     };
     match (a, b) {
         _ if a == b => true,
-        (Value::Int(_) | Value::Float(_), Value::Int(_) | Value::Float(_)) => a.as_f64() == b.as_f64(),
+        (ValueRef::Int(_) | ValueRef::Float(_), ValueRef::Int(_) | ValueRef::Float(_)) => a.as_f64() == b.as_f64(),
         _ if matches!(ty, FieldType::Text | FieldType::DateTime) => text(a) == text(b),
         _ => false,
     }
@@ -1071,7 +1071,7 @@ fn same_rows(ds: &Dataset, back: &Dataset, tolerance: f64) -> Option<String> {
         for (field, (a, b)) in ds.fields.iter().zip(f.values().zip(g.values())) {
             if !same_value(field.ty, a, b) {
                 values += 1;
-                first_value.get_or_insert((k, field.name.clone(), a.clone(), b.clone()));
+                first_value.get_or_insert((k, field.name.clone(), a.to_value(), b.to_value()));
             }
         }
         // Points are compared as parts of one point each, so a point and a multipoint of one agree.
@@ -1258,15 +1258,29 @@ mod tests {
         assert!(names.iter().all(|n| !n.starts_with('.') || n == ".parcels.shp.rustgis-lock"), "{names:?}");
     }
 
-    /// A `.prj` with a vertical system after its own (#4785) names the layer's system, so an edit
-    /// keeps the file's `.prj` as it is. One replaced by another system's says what it loses.
+    /// A `.prj` with a vertical system after its own (#4785), or a compound system (#4859), names
+    /// the layer's system, so an edit keeps the file's `.prj` as it is. One replaced by another
+    /// system's says what it loses.
     #[test]
     fn an_edit_keeps_a_prj_with_a_vertical_system_after_its_own() {
+        for compound in [false, true] {
+            an_edit_keeps_a_prj_with_heights(compound);
+        }
+    }
+
+    fn an_edit_keeps_a_prj_with_heights(compound: bool) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("parcels.shp");
         crate::io::write_path_in(&parcels(), &path, Crs::Epsg(32615)).unwrap();
         let mut prj = std::fs::read(path.with_extension("prj")).unwrap();
-        prj.extend_from_slice(br#",VERTCS["NAVD_1988",VDATUM["North_American_Vertical_Datum_1988"],UNIT["Meter",1.0]]"#);
+        if compound {
+            let mut whole = br#"COMPD_CS["UTM 15N + NAVD_1988","#.to_vec();
+            whole.extend_from_slice(&prj);
+            whole.extend_from_slice(br#",VERT_CS["NAVD_1988",VERT_DATUM["North_American_Vertical_Datum_1988",2005],UNIT["Meter",1.0]]]"#);
+            prj = whole;
+        } else {
+            prj.extend_from_slice(br#",VERTCS["NAVD_1988",VDATUM["North_American_Vertical_Datum_1988"],UNIT["Meter",1.0]]"#);
+        }
         std::fs::write(path.with_extension("prj"), &prj).unwrap();
         let (mut ds, sync) = read(&path);
         assert_eq!(ds.crs, Some(Crs::Epsg(32615)));

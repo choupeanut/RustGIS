@@ -592,7 +592,7 @@ pub struct TableListing<'a> {
     layer: &'a crate::Layer,
     look: TableRows<'a>,
     /// The definition query's answer, a byte a row; none when no query filters the rows.
-    kept: Option<Vec<bool>>,
+    kept: Option<std::sync::Arc<[bool]>>,
     /// The selected rows it keeps, each once, in the layer's order; none when not only those are
     /// listed.
     selected: Option<Vec<usize>>,
@@ -606,7 +606,7 @@ pub struct TableListing<'a> {
 /// set one.
 pub fn table_listing<'a>(layer: &'a crate::Layer, look: TableRows<'a>, env: &rustgis_data::query::Env) -> TableListing<'a> {
     // The frame's rows have passed the definition query already.
-    let kept = look.shown.map(<[bool]>::to_vec).or_else(|| layer.query_rows_with(&layer.dataset, env));
+    let kept = look.shown.map(std::sync::Arc::from).or_else(|| layer.query_rows_with(&layer.dataset, env));
     let selected = look.selected_only.then(|| {
         let listed = |r: &usize| *r < layer.dataset.features.len() && is_kept(kept.as_deref(), *r);
         let mut rows: Vec<usize> = layer.selection.iter().copied().filter(listed).collect();
@@ -627,7 +627,7 @@ fn stopped_at(read: usize) -> bool {
 
 /// A feature in a table's order: by its value, then by its place in the layer.
 struct Sorted<'a> {
-    value: &'a rustgis_data::Value,
+    value: rustgis_data::ValueRef<'a>,
     /// A text value in lowercase, once its row is kept: a kept row is compared many times, and
     /// lowering both texts each time took seconds over many rows (#3493). A row only weighed
     /// against the last kept one holds none, and is lowered no further than their first
@@ -646,7 +646,7 @@ fn lowered(text: &str) -> impl Iterator<Item = char> + '_ {
 impl Sorted<'_> {
     /// The same, ready to be compared many times.
     fn with_lowered(mut self) -> Self {
-        if let rustgis_data::Value::Text(text) = self.value {
+        if let rustgis_data::ValueRef::Text(text) = self.value {
             self.lowered = Some(lowered(text).collect());
         }
         self
@@ -661,21 +661,21 @@ impl Ord for Sorted<'_> {
     ///
     /// [`Value`]: rustgis_data::Value
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        use rustgis_data::Value;
-        let kind = |v: &Value| match v {
-            Value::Null => 0,
-            Value::Float(f) if f.is_nan() => 0,
-            Value::Bool(_) => 1,
-            Value::Int(_) | Value::Float(_) => 2,
-            Value::Date(_) | Value::DateTime(_) => 3,
-            Value::Text(_) => 4,
+        use rustgis_data::ValueRef;
+        let kind = |v: ValueRef<'_>| match v {
+            ValueRef::Null => 0,
+            ValueRef::Float(f) if f.is_nan() => 0,
+            ValueRef::Bool(_) => 1,
+            ValueRef::Int(_) | ValueRef::Float(_) => 2,
+            ValueRef::Date(_) | ValueRef::DateTime(_) => 3,
+            ValueRef::Text(_) => 4,
         };
         let by_value = kind(self.value).cmp(&kind(other.value)).then_with(|| match kind(self.value) {
             // Two empty values, a NaN among them, are equal.
             0 => std::cmp::Ordering::Equal,
             _ => match (self.value, other.value) {
                 // As `cmp_values` orders text, from the lowercase already held.
-                (Value::Text(a), Value::Text(b)) => match (&self.lowered, &other.lowered) {
+                (ValueRef::Text(a), ValueRef::Text(b)) => match (&self.lowered, &other.lowered) {
                     (Some(x), Some(y)) => x.cmp(y),
                     (None, Some(y)) => lowered(a).cmp(y.chars()),
                     (Some(x), None) => x.chars().cmp(lowered(b)),

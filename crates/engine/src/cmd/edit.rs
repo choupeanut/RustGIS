@@ -3,7 +3,7 @@
 
 use rustgis_data::error::ErrorCode;
 use rustgis_data::loss::LossCode;
-use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value};
+use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value, ValueRef};
 use serde_json::{Value as Json, json};
 
 use super::{need_layer_or_table, ps};
@@ -1320,8 +1320,8 @@ fn set_value(s: &mut Session, p: &Json) -> CmdResult {
     super::design::apply(s, id, vec![super::design::Change { before: Some(before), row: Some(row) }])?;
     if class_style {
         let l = s.map_mut().layer_mut(id).ok_or("no layer")?;
-        let Value::Text(value) = l.dataset.value(row, fi) else { return Err("a class needs a non-empty text value".into()) };
-        let value = value.clone();
+        let ValueRef::Text(value) = l.dataset.value(row, fi) else { return Err("a class needs a non-empty text value".into()) };
+        let value = value.to_string();
         // The command transaction rolls back both the cell and styling if either refuses.
         super::layer::ensure_unique_class(l, &field, &value)?;
     }
@@ -1406,6 +1406,20 @@ fn add_field(s: &mut Session, p: &Json) -> CmdResult {
 /// ignoring case), or a definition query or display filter would stop reading with it. Layer and table conversions run on the desktop worker
 /// ([`table_ahead`]), with progress and Cancel; a layer read in place is refused as every
 /// `edit.*` command is. The shared rows' first copy cannot be interrupted.
+/// Parses the target date type of `edit.convertField` for both direct execution and background
+/// preparation, distinguishing missing, non-text, and unsupported type values.
+fn parse_convert_field_type(p: &Json) -> Result<FieldType, String> {
+    let raw = match p.get("type") {
+        None => return Err(ErrorCode::MissingParameter.message("type is required")),
+        Some(value) => value.as_str().ok_or_else(|| ErrorCode::InvalidParameter.message("type must be text: date or datetime"))?,
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "date" => Ok(FieldType::Date),
+        "datetime" | "date-time" | "timestamp" => Ok(FieldType::DateTime),
+        other => Err(ErrorCode::InvalidParameter.message(format!("'{other}' isn't a type a field converts to: date or datetime"))),
+    }
+}
+
 fn convert_field(s: &mut Session, p: &Json) -> CmdResult {
     // A prepared result has one concrete type: do not consume it while probing another type.
     let landed = match target(s, p)? {
@@ -1417,14 +1431,7 @@ fn convert_field(s: &mut Session, p: &Json) -> CmdResult {
     }
     let t = write_target(s, p)?;
     let fi = field_of(s, t, ps(p, "field").ok_or("field is required")?)?;
-    let ty = match ps(p, "type").ok_or("type is required")?.to_ascii_lowercase().as_str() {
-        "date" => FieldType::Date,
-        "datetime" | "date-time" | "timestamp" => FieldType::DateTime,
-        other => {
-            return Err(rustgis_data::error::ErrorCode::InvalidParameter
-                .message(format!("'{other}' isn't a type a field converts to: date or datetime")));
-        }
-    };
+    let ty = parse_convert_field_type(p)?;
     let format = match p.get("format") {
         None => "iso",
         Some(v) => v.as_str().ok_or("format must be a string")?,
@@ -1432,13 +1439,10 @@ fn convert_field(s: &mut Session, p: &Json) -> CmdResult {
     let pivot = p.get("pivotYear").map(|v| v.as_i64().ok_or("pivotYear must be an integer")).transpose()?;
     let reader = rustgis_data::date_format::DateFormat::new(format, pivot)?;
     let (name, Dates { converted, nulled, rounded, examples }) = match t {
-        Target::Table(_) => {
+        Target::Table(i) => {
+            let table = s.project.tables.get(i).ok_or("no such table")?;
+            let name = check_table_dates(table, fi, ty)?;
             let ds = data_mut(s, t)?;
-            let field = ds.fields.get(fi).ok_or("no such field")?;
-            let name = field.name.clone();
-            if field.ty != FieldType::Text {
-                return Err(format!("'{name}' is a {} field: only a text field converts to dates", field.ty.label()));
-            }
             (name, to_dates(ds, fi, ty, &reader)?)
         }
         Target::Layer(id) => convert_layer_field(s, id, fi, ty, &reader)?,
@@ -1551,6 +1555,36 @@ fn check_layer_dates(s: &Session, id: u32, fi: usize, ty: FieldType) -> Result<S
     Ok(name)
 }
 
+/// Checks whether converting field `fi` of a standalone table to `ty` is allowed and keeps its
+/// definition query readable, matching [`check_layer_dates`].
+fn check_table_dates(table: &crate::project::Table, fi: usize, ty: FieldType) -> Result<String, String> {
+    let field = table.dataset.fields.get(fi).ok_or("no such field")?;
+    let name = field.name.clone();
+    if field.ty != FieldType::Text {
+        return Err(format!("'{name}' is a {} field: only a text field converts to dates", field.ty.label()));
+    }
+    let mut schema = rustgis_data::Dataset::new(table.dataset.name.clone(), table.dataset.geometry_type, table.dataset.fields.clone());
+    if let Some(f) = schema.fields.get_mut(fi) {
+        f.ty = ty;
+    }
+    let reads =
+        |q: &str| rustgis_data::query::parse_fields(q, &table.dataset).is_err() || rustgis_data::query::parse_fields(q, &schema).is_ok();
+    if let Some(q) = table.definition_query.as_deref().filter(|q| !reads(q)) {
+        return Err(format!("the definition query ({q}) wouldn't read '{name}' as dates: change or clear it first"));
+    }
+    Ok(name)
+}
+
+/// Refuses deleting field `fi` of a standalone table while its definition query reads it.
+fn check_table_delete_field(table: &crate::project::Table, fi: usize) -> Result<(), String> {
+    let name = table.dataset.fields.get(fi).map(|f| f.name.as_str()).unwrap_or_default();
+    let needs = |q: &str| rustgis_data::query::parse_fields(q, &table.dataset).is_ok_and(|e| rustgis_data::query::reads_field(&e, fi));
+    if let Some(q) = table.definition_query.as_deref().filter(|q| needs(q)) {
+        return Err(format!("the definition query ({q}) uses '{name}': change or clear it first"));
+    }
+    Ok(())
+}
+
 /// What turning a text field into dates did ([`to_dates`]).
 struct Dates {
     /// Values that became dates.
@@ -1579,7 +1613,7 @@ fn to_dates(ds: &mut Dataset, fi: usize, ty: FieldType, reader: &rustgis_data::d
         };
         let (date, cut) = match v {
             v if v.asks_null() => (Value::Null, false),
-            Value::Text(t) => reader.parse(t, ty),
+            ValueRef::Text(t) => reader.parse(t, ty),
             other => reader.parse(&other.to_string(), ty),
         };
         if date.is_null() && !v.asks_null() {
@@ -1644,8 +1678,8 @@ fn field_alias(s: &mut Session, p: &Json) -> CmdResult {
 /// by feature, labels and their expressions by feature, the data design, diagrams, the
 /// extrusion's height and base, the marker rotation, a heat map's weight), or refuses while the
 /// definition query, a display filter or the time slider reads it.
-/// A standalone table's field just goes: nothing refers to it. Its rows are changed on the
-/// desktop worker ([`table_ahead`]), with progress and Cancel.
+/// A standalone table's field is removed unless the table's definition query reads it. Its rows
+/// are changed on the desktop worker ([`table_ahead`]), with progress and Cancel.
 fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     if let Some(result) = land_table_edit(s, p, "edit.deleteField") {
         return result;
@@ -1653,6 +1687,10 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     let t = write_target(s, p)?;
     let fi = field_of(s, t, ps(p, "field").ok_or("field is required")?)?;
     let Target::Layer(id) = t else {
+        if let Target::Table(i) = t {
+            let table = s.project.tables.get(i).ok_or("no such table")?;
+            check_table_delete_field(table, fi)?;
+        }
         let ds = data_mut(s, t)?;
         if fi < ds.fields.len() {
             ds.fields.remove(fi);
@@ -2296,11 +2334,7 @@ fn layer_schema_ahead(s: &Session, command: &str, p: &Json) -> Result<super::rea
     let layer = s.map().layer(id).ok_or("no layer")?;
     if command == "edit.convertField" {
         let fi = field_of(s, Target::Layer(id), ps(p, "field").ok_or("field is required")?)?;
-        let ty = match ps(p, "type").unwrap_or("").to_ascii_lowercase().as_str() {
-            "date" => FieldType::Date,
-            "datetime" | "date-time" | "timestamp" => FieldType::DateTime,
-            _ => return Err("type must be date or datetime".into()),
-        };
+        let ty = parse_convert_field_type(p)?;
         check_layer_dates(s, id, fi, ty)?;
     }
     let (command, name, handler) = table_edit(command).ok_or("not a field edit")?;
@@ -2374,6 +2408,15 @@ fn land_table_edit(s: &mut Session, p: &Json, command: &str) -> Option<CmdResult
             return Err("the table changed while it was edited: run the edit again".into());
         }
         let (output, answer, notices) = ahead.result?;
+        // Recheck against the live table's definition query in case one was set while the worker ran.
+        if command == "edit.deleteField" {
+            let fi = field_in(&table.dataset.fields, ps(p, "field").ok_or("field is required")?)?.ok_or("no such field")?;
+            check_table_delete_field(table, fi)?;
+        } else if command == "edit.convertField" {
+            let fi = field_in(&table.dataset.fields, ps(p, "field").ok_or("field is required")?)?.ok_or("no such field")?;
+            let ty = output.fields.get(fi).ok_or("no field")?.ty;
+            check_table_dates(table, fi, ty)?;
+        }
         let old_len = ahead.input.features.len();
         (table.dataset.fields, table.dataset.features) = (output.fields, output.features);
         // Rows that went take their place in the selection with them, as when the call runs live.
@@ -2509,7 +2552,7 @@ fn calculation_scratch(ds: &Dataset, text: &str, below: u64) -> rustgis_data::Re
             if i.is_multiple_of(1024) {
                 rustgis_data::progress::check()?;
             }
-            if !matches!(value, Value::Null | Value::Int(_) | Value::Float(_)) {
+            if !matches!(value, rustgis_data::ValueRef::Null | rustgis_data::ValueRef::Int(_) | rustgis_data::ValueRef::Float(_)) {
                 return Ok(None);
             }
         }
@@ -2686,7 +2729,7 @@ pub fn preview_calculation(
         let (cuts, _) = super::design::calculation_rules(d, &mut one, metadata, &[0], row);
         let written = cuts.iter().rfind(|(_, name, ..)| ds.field_index(name) == Some(field)).map(|(.., losses, _)| losses.previewed());
         let refusal = super::design::refusal(d, &one, constraints, 0, Some(&super::design::Was::Row(before.as_row())), row);
-        Some((written.map(|lost| (one.value(0, field).clone(), lost)), refusal))
+        Some((written.map(|lost| (one.value(0, field).to_value(), lost)), refusal))
     };
     Ok(rows
         .iter()
@@ -2837,7 +2880,7 @@ impl Calc {
             match t {
                 Term::Num(n) => Value::Float(*n),
                 Term::Text(s) => Value::Text(s.clone()),
-                Term::Field(i) => ds.value(r, *i).clone(),
+                Term::Field(i) => ds.value(r, *i).to_value(),
             }
         };
         // A number result: past the largest number a value holds, it is null, and says why.
@@ -3547,7 +3590,7 @@ mod tests {
         let p = json!({"layer": id, "field": "x", "property": "x", "unit": "deg", "scope": "all", "overwrite": true});
         s.run("edit.calculateGeometry", &p).unwrap();
         let ds = &s.map().layer(id).unwrap().dataset;
-        assert_eq!((ds.value(0, 2), ds.value(0, 3)), (&Value::Float(0.0), &Value::Float(3.0)));
+        assert_eq!((ds.value(0, 2), ds.value(0, 3)), (rustgis_data::ValueRef::Float(0.0), rustgis_data::ValueRef::Float(3.0)));
         // A domain on either twin, by any case, is refused, and nothing changes.
         for field in ["X", "x", "NAME"] {
             let error = s.run("data.domain", &json!({"layer": id, "field": field, "min": 0, "max": 5})).unwrap_err();

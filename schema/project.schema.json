@@ -920,6 +920,14 @@
             "null"
           ]
         },
+        "definition_query": {
+          "default": null,
+          "description": "SQL where clause filtering the table's rows for tools and exports (`Table::definition_query`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "features": {
           "items": {
             "$ref": "#/$defs/Feature"
@@ -1329,6 +1337,7 @@
           "graticule-mgrs",
           "graticule-on-top",
           "graticule-color",
+          "snapping-modes",
           "raster-shared-files",
           "ascii-grid-crs",
           "geotiff-crs",
@@ -1465,7 +1474,8 @@
           "layout-ellipse-shadow",
           "keyframe-turn",
           "shaded-relief-z-scaling",
-          "empty-group-order"
+          "empty-group-order",
+          "table-definition-query"
         ],
         "type": "string"
       },
@@ -1556,6 +1566,7 @@
     "graticule-mgrs",
     "graticule-on-top",
     "graticule-color",
+    "snapping-modes",
     "raster-shared-files",
     "ascii-grid-crs",
     "geotiff-crs",
@@ -1692,7 +1703,8 @@
     "layout-ellipse-shadow",
     "keyframe-turn",
     "shaded-relief-z-scaling",
-    "empty-group-order"
+    "empty-group-order",
+    "table-definition-query"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2
