@@ -120,8 +120,9 @@ with progress by file and Cancel. Cancelling removes what that run had saved. Ea
 in a short code made from its address, so files from different places don't overwrite each other;
 a file already downloaded from the same address is kept and not fetched again, and a notice says
 how many. A very long name is cut short, and a notice says so. Items that fail are named in
-a notice and the others are saved. A file over 512 MB is not downloaded. An item on a private
-network that has no address of its own can't be ticked.
+a notice and the others are saved. A file over 16 GiB is not downloaded. Each file is written to
+disk as it arrives, so a large one doesn't fill memory, and Cancel stops it within a moment. An item
+on a private network that has no address of its own can't be ticked.
 The files are saved, not added to the map: add them with **Add Data**.
 
 From the command line or Python it is `stac.download`, with `items` (as `stac.search` returns
