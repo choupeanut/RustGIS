@@ -44,9 +44,10 @@ pub(super) fn bound(node: &Node) -> Vec<PathBuf> {
         Unlisted::Style { files: Some(files), .. } => files.as_slice(),
         _ => &[],
     };
-    // A raster's folder too large to list is bound itself: the files read there are checked as they are opened.
+    // A raster's folder too large to list, or a grid's that can't be listed, is bound itself: the files read there are
+    // checked as they are opened.
     let folder = match &node.unlisted {
-        Unlisted::LargeFolder(dir) => Some(dir),
+        Unlisted::LargeFolder(dir) | Unlisted::UnlistedFolder(dir) => Some(dir),
         _ => None,
     };
     node.file_given.iter().chain(node.file_places.iter().flatten()).chain(style).chain(folder).cloned().collect()

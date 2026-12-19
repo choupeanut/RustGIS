@@ -395,6 +395,44 @@ fn open_guard_refuses_a_tile_linked_after_approval_in_a_folder_too_large_to_list
     }
 }
 
+/// A grid whose folder can be searched but not listed is asked about, and the folder is bound by the `hdr.adf` spelling
+/// too (the header binds only itself), so a tile of it that links into the plugin folder is refused as it is opened.
+#[cfg(unix)]
+#[test]
+fn open_guard_binds_the_folder_of_a_grid_header_that_cannot_be_listed() {
+    use std::os::unix::fs::PermissionsExt;
+    if isolate_process_test("tests::open_guard::open_guard_binds_the_folder_of_a_grid_header_that_cannot_be_listed") {
+        return;
+    }
+    /// Gives the folder its permissions back so that it can be removed.
+    struct Restore(PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    for (test, header) in [("grid-unlisted-folder", false), ("grid-unlisted-header", true)] {
+        let mut s = world();
+        let swap = grid_swap(test);
+        let _restore = Restore(swap.folder.clone());
+        // The tile is a link into the plugin folder, the folder searchable (x) but not readable (r).
+        std::fs::remove_file(swap.folder.join("w001001.adf")).unwrap();
+        std::os::unix::fs::symlink(swap.protected.join("w001001.adf"), swap.folder.join("w001001.adf")).unwrap();
+        std::fs::set_permissions(&swap.folder, std::fs::Permissions::from_mode(0o111)).unwrap();
+        if std::fs::read_dir(&swap.folder).is_ok() {
+            return; // Running as root: a folder is listed whatever its permissions.
+        }
+        let path = if header { swap.file.clone() } else { swap.folder.clone() };
+        let call = Call::command("layer.addData", json!({"path": path, "qgisStyle": false}));
+        let scope = assistant(AssistantAccess::Ask);
+        let Outcome::NeedsApproval(approved) = s.review(&scope, &call) else { panic!("{test}: a folder that can't be listed asks") };
+        let before = s.map().layers.len();
+        let error = s.run_permitted(scope, approved.allow(), &call).map_err(String::from).unwrap_err();
+        assert!(error.contains("w001001.adf is in, or links into, RustGIS's own settings"), "{test}: {error}");
+        assert_eq!(s.map().layers.len(), before);
+    }
+}
+
 /// A guarded run still adds a file nothing swapped.
 #[test]
 fn open_guard_adds_a_file_left_in_place_at_full_access() {

@@ -1201,6 +1201,11 @@ pub fn ascii_crs<'a>(p: &'a Value, name: &str) -> Result<Option<&'a str>, String
 /// The explicit CRS of a raster file added by path: an ASCII grid's ([`ascii_crs`]), or a TIFF's not
 /// opened as a scan, which places one whose own system doesn't (#4500).
 pub fn given_crs<'a>(p: &'a Value, name: &str, scan: bool) -> Result<Option<&'a str>, String> {
+    // An Arc/Info grid, named by its folder or its `hdr.adf` (a folder may be called `x.asc` or `x.tif`), takes none: the
+    // same answer for both spellings, so the read made before the command and the command look it up by one key.
+    if raster::aig::is_grid_path(name) {
+        return Ok(None);
+    }
     if raster::is_tiff_name(name) && !scan {
         return crs_text(p);
     }

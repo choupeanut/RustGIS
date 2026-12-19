@@ -94,3 +94,81 @@ fn an_arc_info_grid_folder_is_added_by_path_and_reopens() {
     let e = s.run("layer.addData", &json!({"path": empty})).unwrap_err();
     assert!(e.contains("unsupported file type"), "{e}");
 }
+
+/// A test's folder, removed when the test ends, passing or not.
+#[cfg(not(target_arch = "wasm32"))]
+struct Scratch(std::path::PathBuf);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Scratch {
+    fn new(test: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("rustgis-aig-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        Self(root)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A grid folder is a grid before it is an Esri package or the table of a Shapefile beside it, by its folder or its
+/// `hdr.adf` alike; a package or a DBF file by those names keeps its route.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_grid_folder_named_like_a_package_or_a_dbf_table_is_added_as_a_grid() {
+    let root = Scratch::new("package-names");
+    let mut s = crate::common::new_session(Project::default());
+    // A Shapefile that is not one, beside the folder called `x.dbf`: following it would fail.
+    std::fs::write(root.0.join("x.shp"), "not a shapefile").unwrap();
+    for name in ["rain.lpk", "x.lpkx", "x.ppkx", "x.dbf"] {
+        let dir = root.0.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_grid(&dir);
+        for path in [dir.clone(), dir.join("hdr.adf")] {
+            let result = s.run("layer.addData", &json!({"path": path})).unwrap_or_else(|e| panic!("{name} {}: {e}", path.display()));
+            let layer = s.map().layer(result["layer"].as_u64().unwrap() as u32).unwrap();
+            let r = layer.raster.as_ref().and_then(|r| r.data.as_ref()).unwrap_or_else(|| panic!("{name} is not a raster"));
+            assert_eq!((r.width, r.height, r.value(0, 0, 0)), (4, 2, Some(9.0)), "{name}");
+        }
+    }
+    // A package file is still a package: refused or unpacked as before, never read as a grid.
+    let package = root.0.join("real.lpk");
+    std::fs::write(&package, "not a zip").unwrap();
+    let e = s.run("layer.addData", &json!({"path": package})).unwrap_err();
+    assert!(!e.contains("Arc/Info"), "{e}");
+}
+
+/// A grid is read from the header named: `Hdr.Adf` alone in its folder, or the one of two spellings that was given.
+/// A folder holding only `Hdr.Adf` isn't looked through for it, so that layer keeps the header as its source.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_explicit_header_in_any_case_is_the_one_added() {
+    let root = Scratch::new("header-case");
+    let mut s = crate::common::new_session(Project::default());
+    let only = root.0.join("only");
+    std::fs::create_dir_all(&only).unwrap();
+    write_grid(&only);
+    std::fs::rename(only.join("hdr.adf"), only.join("Hdr.Adf")).unwrap();
+    let both = root.0.join("both");
+    std::fs::create_dir_all(&both).unwrap();
+    write_grid(&both);
+    std::fs::copy(both.join("hdr.adf"), both.join("HDR.ADF")).unwrap();
+    // The other spelling is a floating-point grid, which isn't read yet.
+    let mut stale = std::fs::read(both.join("hdr.adf")).unwrap();
+    stale[16..20].copy_from_slice(&2i32.to_be_bytes());
+    std::fs::write(both.join("hdr.adf"), stale).unwrap();
+    // A file system that doesn't tell the two spellings apart holds one file.
+    if std::fs::read(both.join("HDR.ADF")).unwrap() != std::fs::read(both.join("hdr.adf")).unwrap() {
+        for path in [only.join("Hdr.Adf"), both.join("HDR.ADF")] {
+            let result = s.run("layer.addData", &json!({"path": path})).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let layer = s.map().layer(result["layer"].as_u64().unwrap() as u32).unwrap();
+            let r = layer.raster.as_ref().and_then(|r| r.data.as_ref()).unwrap();
+            assert_eq!((r.width, r.height, r.value(0, 0, 0)), (4, 2, Some(9.0)), "{}", path.display());
+        }
+    }
+}

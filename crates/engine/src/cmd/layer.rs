@@ -2878,6 +2878,8 @@ fn file_inputs(_: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, 
         if let Some(dir) = rustgis_data::raster::aig::grid_dir(path) {
             match grid_file_places(&dir, RASTER_FOLDER_LISTED) {
                 Ok(places) => inputs.file_places = Some(places),
+                // A folder that can't be listed is still bound, whichever spelling was given (`hdr.adf` binds only itself).
+                Err(super::Unlisted::Unknown) => inputs.unlisted = super::Unlisted::UnlistedFolder(dir),
                 Err(unlisted) => inputs.unlisted = unlisted,
             }
         } else if path.is_file() {
@@ -3210,13 +3212,16 @@ pub(crate) fn add_data_checks<'a>(s: &mut Session, p: &'a Value, path: &str) -> 
 /// DBF picks with geometry follow the full Shapefile import path.
 pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
     let path = s_req(p, "path")?;
+    // An Arc/Info grid's folder is a raster whatever its name ends in (`x.jpg`, `x.pdf`, `x.lpk`, `x.dbf`): not a photo, a
+    // PDF, a package, or a table beside a Shapefile, and its `hdr.adf` goes the same way as the folder (#4633).
+    let grid = rustgis_data::raster::aig::is_grid_path(path);
     // An Esri package: unpacked and its datasets added (#4159); the browser has no folder to
     // unpack to, so it is refused there by name, saying how to get at its data.
     #[cfg(not(target_arch = "wasm32"))]
     if super::packages::is_package(path) {
         return super::packages::add(s, p);
     }
-    if let Some(refused) = rustgis_data::formats::package_refusal(Path::new(path)) {
+    if let Some(refused) = rustgis_data::formats::package_refusal(Path::new(path)).filter(|_| !grid) {
         return Err(rustgis_data::error::ErrorCode::UnsupportedPackage.message(format!("{path}: {refused}")));
     }
     // Only a package's datasets are named in a list: adding the whole file for it would add what
@@ -3226,7 +3231,7 @@ pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
     }
     let encoding = add_data_checks(s, p, path)?;
     #[cfg(not(target_arch = "wasm32"))]
-    if Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("dbf")) {
+    if !grid && Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("dbf")) {
         if let Some(read) = super::reads::take::<WholeRead>(s, &dbf_shapefile_key(path)) {
             if let Some(crs) = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty()) {
                 super::parse_crs(s, crs)?;
@@ -3249,8 +3254,6 @@ pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
     // A photo: a point in the photo layer (one without a GPS position is named and left out). In the
     // browser `add_photos` asks for an upload, so a JPEG isn't taken for a scan there either. A
     // JPEG with a world file beside it (`.jgw`) is a picture placed by it, a raster (#2075).
-    // An Arc/Info grid's folder is a raster whatever its name ends in (`x.jpg`, `x.pdf`): not a photo or a PDF.
-    let grid = rustgis_data::raster::aig::is_grid_path(path);
     let photo = !grid && !scan && rustgis_data::photo::is_photo_name(path) && !rustgis_data::raster::world::places(Path::new(path));
     // `"scaled"` is for a raster's bands; a Zarr store's are scaled as its attributes say, always.
     // A GeoPackage's feature and raster tables aren't known by name, so `add_source_read` decides
@@ -3285,8 +3288,9 @@ pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
             return super::raster::add_pdf(s, path, name, page.as_deref(), ignored);
         }
         let crs = super::raster::given_crs(p, path, scan)?;
-        // An Arc/Info grid is saved with, and read from, its folder, whether its folder or its `hdr.adf` was given.
-        let folder = rustgis_data::raster::aig::grid_dir(Path::new(path)).map(|dir| dir.display().to_string());
+        // An Arc/Info grid is saved with, and read from, its folder, whether its folder or its `hdr.adf` was given, unless the
+        // folder wouldn't be read from the header given: then that header.
+        let folder = rustgis_data::raster::aig::source_path(Path::new(path)).map(|dir| dir.display().to_string());
         return super::raster::add_path(s, folder.as_deref().unwrap_or(path), name, page.as_deref(), scan, ignored, scaled(p), crs);
     }
     // A Zarr store's folder: its first variable, or the one "layer" names.
@@ -4239,7 +4243,10 @@ pub(crate) fn add_data_ahead(p: &Value, preview: bool) -> Option<super::reads::R
     const NAME: &str = "Add Data";
     let encoding = dbf_encoding(p).ok()?;
     let path = gdb_path(ps(p, "path")?).into_owned();
-    if let Some(shp) = rustgis_data::io::shapefile_for_dbf(Path::new(&path)) {
+    // A grid's folder called `x.dbf` is a raster, not the table of a Shapefile beside it.
+    if !rustgis_data::raster::aig::is_grid_path(&path)
+        && let Some(shp) = rustgis_data::io::shapefile_for_dbf(Path::new(&path))
+    {
         let mut q = p.clone();
         q["path"] = json!(shp.display().to_string());
         // Opened in place, it is taken by its own key as add_data goes on to the Shapefile.
@@ -4265,7 +4272,8 @@ pub(crate) fn add_data_ahead(p: &Value, preview: bool) -> Option<super::reads::R
     }
     if is_raster_path(&path) {
         // An Arc/Info grid is read, and its layer reopened, by its folder whichever of its names was given.
-        let path = rustgis_data::raster::aig::grid_dir(Path::new(&path)).map_or(path, |dir| dir.display().to_string());
+        // (The header itself when reading the folder wouldn't take the header given: `Hdr.Adf` alone, or `HDR.ADF` beside `hdr.adf`.)
+        let path = rustgis_data::raster::aig::source_path(Path::new(&path)).map_or(path, |dir| dir.display().to_string());
         // A page that isn't one is refused when the command runs; a grid's folder has none, whatever it is called.
         let grid = rustgis_data::raster::aig::is_grid_path(&path);
         let page = if grid { None } else { super::raster::pdf_page(&path, p).ok()? };
@@ -12826,6 +12834,66 @@ mod tests {
             let path = dir.display().to_string();
             let work = super::add_data_ahead(&json!({"path": path, "layer": "1"}), false).expect("a read is prepared");
             assert_eq!(work.key(), super::super::raster::read_key(&path, None, false, true, false, None), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A folder holding an Arc/Info grid is not an Esri package or a table beside a Shapefile, whatever its name ends in, and
+    /// the folder and its `hdr.adf` are sent the same way: ordinary packages and DBF files keep their routes (#4633).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_grid_folder_named_like_a_package_or_a_dbf_table_is_prepared_as_a_raster() {
+        let root = std::env::temp_dir().join(format!("rustgis-grid-package-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for name in ["rain.lpk", "x.LPKX", "x.ppkx", "x.dbf"] {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("hdr.adf"), "x").unwrap();
+            // A Shapefile beside the folder, as a table of the same name has.
+            std::fs::write(root.join("x.shp"), "x").unwrap();
+            let folder = dir.display().to_string();
+            let header = dir.join("hdr.adf").display().to_string();
+            for path in [&folder, &header] {
+                assert!(!super::super::packages::is_package(path), "{name}: {path}");
+            }
+            let key = super::super::raster::read_key(&folder, None, false, true, false, None);
+            for path in [&folder, &header] {
+                let work = super::add_data_ahead(&json!({"path": path}), false).expect("a read is prepared");
+                assert_eq!(work.key(), key, "{name}: {path}");
+            }
+        }
+        // A package by its name is still one, and a table beside a Shapefile still opens it.
+        let package = root.join("real.lpk");
+        std::fs::write(&package, "x").unwrap();
+        assert!(super::super::packages::is_package(&package.display().to_string()));
+        let table = root.join("x2.dbf");
+        std::fs::write(&table, "x").unwrap();
+        std::fs::write(root.join("x2.shp"), "x").unwrap();
+        let work = super::add_data_ahead(&json!({"path": table}), false);
+        assert!(work.is_none_or(|w| !w.key().starts_with("raster")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An Arc/Info grid takes no coordinate system, so a `"crs"` given changes neither the key of the read made before the
+    /// command nor the one the command looks it up by, whichever spelling of the grid is named (a folder called `x.asc`
+    /// is an ASCII grid's name too) (#4633).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_crs_given_for_a_grid_is_left_out_of_its_read_key_for_both_spellings() {
+        let root = std::env::temp_dir().join(format!("rustgis-grid-crs-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("elevation.asc");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hdr.adf"), "x").unwrap();
+        let folder = dir.display().to_string();
+        let header = dir.join("hdr.adf").display().to_string();
+        let key = super::super::raster::read_key(&folder, None, false, true, false, None);
+        for path in [&folder, &header] {
+            let p = json!({"path": path, "crs": "EPSG:4326"});
+            assert_eq!(super::super::raster::given_crs(&p, path, false), Ok(None), "{path}");
+            let work = super::add_data_ahead(&p, false).expect("a read is prepared");
+            assert_eq!(work.key(), key, "{path}");
         }
         let _ = std::fs::remove_dir_all(&root);
     }

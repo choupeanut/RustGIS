@@ -530,6 +530,24 @@ pub fn grid_dir(_: &Path) -> Option<PathBuf> {
     None
 }
 
+/// What the grid `path` is read from, and what a layer made of it is saved with: its folder, or, when reading the folder
+/// would not take the header `path` names (`Hdr.Adf` alone in its folder, or `HDR.ADF` beside a `hdr.adf` that is read
+/// first), that `hdr.adf` itself. `None` when `path` isn't a grid ([`grid_header`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn source_path(path: &Path) -> Option<PathBuf> {
+    let header = grid_header(path)?;
+    let dir = grid_dir(path)?;
+    let found = grid_header(&dir);
+    let same = |a: &Path, b: &Path| a.file_name() == b.file_name();
+    Some(if found.as_deref().is_some_and(|found| same(found, &header)) { dir } else { header })
+}
+
+/// The browser has no folders to look into.
+#[cfg(target_arch = "wasm32")]
+pub fn source_path(_: &Path) -> Option<PathBuf> {
+    None
+}
+
 /// Whether `path` is an Arc/Info grid's folder or its `hdr.adf` ([`grid_header`]); never in the browser.
 pub fn is_grid_path(path: &str) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
@@ -1137,6 +1155,34 @@ mod tests {
         }
         std::fs::write(dir.join("hdr.adf"), &constant(1).hdr).unwrap();
         assert!(is_grid_path(&dir.to_string_lossy()));
+    }
+
+    /// A grid is read and saved by its folder, unless reading the folder wouldn't take the header that was named.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_grid_is_saved_by_its_folder_unless_the_folder_would_not_read_the_header_named() {
+        let guard = TempDir::new("rustgis-aig-source");
+        let plain = guard.0.join("plain");
+        write_files(&plain, &constant(7), false);
+        assert_eq!(source_path(&plain), Some(plain.clone()));
+        assert_eq!(source_path(&plain.join("hdr.adf")), Some(plain.clone()));
+        assert_eq!(source_path(&guard.0), None);
+        // A header the folder isn't looked through for stays the source: it is the one that is read.
+        let odd = guard.0.join("odd");
+        write_files(&odd, &constant(7), false);
+        std::fs::rename(odd.join("hdr.adf"), odd.join("Hdr.Adf")).unwrap();
+        if std::fs::metadata(odd.join("hdr.adf")).is_err() {
+            assert_eq!(source_path(&odd.join("Hdr.Adf")), Some(odd.join("Hdr.Adf")));
+            assert_eq!(source_path(&odd), None);
+            assert_eq!(crate::raster::read_path(&odd.join("Hdr.Adf")).unwrap().value(0, 0, 0), Some(7.0));
+        }
+        let both = guard.0.join("both");
+        write_files(&both, &constant(7), false);
+        std::fs::write(both.join("HDR.ADF"), &constant(7).hdr).unwrap();
+        if std::fs::read_dir(&both).unwrap().count() == 5 {
+            assert_eq!(source_path(&both.join("HDR.ADF")), Some(both.join("HDR.ADF")));
+            assert_eq!(source_path(&both.join("hdr.adf")), Some(both.clone()));
+        }
     }
 
     #[test]
