@@ -33,8 +33,11 @@ use super::{ColorHint, Crs, GeoTransform, Raster, max_samples};
 use crate::loss::{LossCode, Note};
 use crate::{DataError, Result};
 
-/// What a no-data cell holds in the file.
+/// What a no-data cell holds in the file: GDAL's aigrid driver calls it `ESRI_GRID_NO_DATA`.
 const NODATA: i32 = -2_147_483_647;
+/// [`NODATA`] as the grid holds it: an `f32` has no -2147483647, so it is the nearest, -2147483648. The raster
+/// declares this one, so the cells and the declared no-data are the same number.
+const NODATA_F32: f32 = NODATA as f32;
 /// The size of `hdr.adf`.
 const HDR_LEN: usize = 308;
 /// The most cells one block may hold (a block is 256 × 4 in practice).
@@ -48,9 +51,8 @@ const MAX_BLOCK_BYTES: u64 = 65_535 * 2;
 const MAX_INDEX_BYTES: u64 = 64 << 20;
 /// The first bytes of a block index.
 const INDEX_MAGIC: [u8; 6] = [0, 0, 0x27, 0x0A, 0xFF, 0xFF];
-/// The most names looked through in a folder.
-#[cfg(not(target_arch = "wasm32"))]
-const MAX_LISTED: usize = 100_000;
+/// How far past ±180° and ±90° bounds may lie and still be longitude/latitude (rounding in the file).
+const EDGE: f64 = 1e-6;
 
 /// What a tile's data file can be read from.
 pub trait ReadSeek: Read + Seek {}
@@ -128,8 +130,9 @@ fn tile_stem(i: usize, j: usize) -> String {
     }
 }
 
-/// A block index's (offset, size) in bytes, for each block.
-fn parse_index(index: &[u8], file: &str) -> Result<Vec<(u64, u64)>> {
+/// A block index's entries (8 bytes a block, from byte 100) once its magic and length are checked: the bytes
+/// are kept as they are and read by [`entry`], so the index costs its own size and no more.
+fn index_entries<'a>(index: &'a [u8], file: &str) -> Result<&'a [u8]> {
     if !index.starts_with(&INDEX_MAGIC) {
         return Err(bad(format!("{file} isn't a block index (its first bytes are wrong)")));
     }
@@ -141,16 +144,14 @@ fn parse_index(index: &[u8], file: &str) -> Result<Vec<(u64, u64)>> {
     if declared > index.len() as u64 {
         return Err(bad(format!("{file} is {} bytes, but says it holds {declared}", index.len())));
     }
-    let body = index.get(100..usize::try_from(declared).unwrap_or(0)).unwrap_or_default();
-    Ok(body
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|e| {
-            let word = |at: usize| e.get(at..at + 4).and_then(|b| <[u8; 4]>::try_from(b).ok()).map_or(0, u32::from_be_bytes);
-            (u64::from(word(0)) * 2, u64::from(word(4)) * 2)
-        })
-        .collect())
+    Ok(index.get(100..usize::try_from(declared).unwrap_or(0)).unwrap_or_default())
+}
+
+/// Block `id`'s (offset, size) in bytes, from [`index_entries`]; `None` past the last block.
+fn entry(entries: &[u8], id: usize) -> Option<(u64, u64)> {
+    let e = entries.get(id.checked_mul(8)?..)?.get(..8)?;
+    let word = |at: usize| e.get(at..at + 4).and_then(|b| <[u8; 4]>::try_from(b).ok()).map_or(0, u32::from_be_bytes);
+    Some((u64::from(word(0)) * 2, u64::from(word(4)) * 2))
 }
 
 /// Why a block isn't read.
@@ -298,7 +299,7 @@ fn needed_blocks(h: &Header, w: usize, ht: usize, ti: usize, tj: usize) -> (usiz
 ///
 /// Cancel is looked at between blocks, which are at most a megacell. One thread: decoding a block takes a few
 /// nanoseconds a cell, less than the file takes to read. Memory: the grid at 4 bytes a cell (no second copy),
-/// a tile's block index (8 bytes a block) and one block.
+/// a tile's block index as its file holds it (8 bytes a block, at most 64 MiB, read by entry), and one block.
 pub fn read(name: &str, hdr: &[u8], bounds: &[u8], tiles: &mut dyn FnMut(usize, usize) -> Result<Option<Tile>>) -> Result<Raster> {
     read_limited(name, hdr, bounds, tiles, max_samples())
 }
@@ -337,7 +338,7 @@ fn read_limited(
     let (w, ht) = (across as usize, down as usize);
     w.checked_mul(ht).filter(|n| *n <= max).ok_or_else(too_large)?;
     // Bounds that aren't longitude/latitude need the grid's own system (prj.adf), which isn't read yet.
-    if !(llx >= -180.0 && urx <= 180.0 && lly >= -90.0 && ury <= 90.0) {
+    if !(llx >= -180.0 - EDGE && urx <= 180.0 + EDGE && lly >= -90.0 - EDGE && ury <= 90.0 + EDGE) {
         return Err(bad(
             "its coordinate system (prj.adf) isn't read yet and its bounds aren't longitude/latitude; convert it to GeoTIFF (gdal_translate) and add that",
         ));
@@ -347,7 +348,7 @@ fn read_limited(
     if tiles_x.checked_mul(tiles_y).is_none_or(|t| t > MAX_TILES) {
         return Err(bad("it has more tile files than a grid can"));
     }
-    let mut data = super::filled::<f32>(w, ht, NODATA as f32)?;
+    let mut data = super::filled::<f32>(w, ht, NODATA_F32)?;
     let mut total = 0usize;
     for tj in 0..tiles_y {
         for ti in 0..tiles_x {
@@ -368,7 +369,7 @@ fn read_limited(
             };
             let index_name = format!("{stem}x.adf");
             let data_name = format!("{stem}.adf");
-            let entries = parse_index(&index, &index_name)?;
+            let entries = index_entries(&index, &index_name)?;
             let data_len = file.seek(SeekFrom::End(0))?;
             let (nx, ny) = needed_blocks(&h, w, ht, ti, tj);
             for by in 0..ny {
@@ -376,7 +377,7 @@ fn read_limited(
                     crate::progress::step(1)?;
                     let id = bx + by * h.blocks_x;
                     let (offset, size) =
-                        *entries.get(id).ok_or_else(|| bad(format!("{index_name} has no entry for block {id} of {data_name}")))?;
+                        entry(entries, id).ok_or_else(|| bad(format!("{index_name} has no entry for block {id} of {data_name}")))?;
                     let refuse = |why: &str| bad(format!("block {id} of {data_name} is corrupt ({why})"));
                     if size == 0 {
                         cells.fill(NODATA);
@@ -428,7 +429,7 @@ fn read_limited(
         }
     }
     let gt = GeoTransform { origin_x: llx, origin_y: ury, pixel_width: h.cell_x, pixel_height: -h.cell_y };
-    let mut r = Raster::new(name, w as u32, ht as u32, vec![data], gt, Crs::LonLat, Some(f64::from(NODATA)), ColorHint::Gray, "Int32")?;
+    let mut r = Raster::new(name, w as u32, ht as u32, vec![data], gt, Crs::LonLat, Some(f64::from(NODATA_F32)), ColorHint::Gray, "Int32")?;
     r.crs_assumed = true;
     r.lost.push(Note::loss(
         LossCode::AssumedCrs,
@@ -443,18 +444,26 @@ fn read_limited(
     Ok(r)
 }
 
-/// The names in `dir` by their lower-case form (a grid copied through some systems has its files in upper case).
+/// The file of `dir` named `name` (lower case), however its case is written (a grid copied through some systems
+/// has its files in upper case): the exact name first, else the folder's entries one at a time, none kept.
 #[cfg(not(target_arch = "wasm32"))]
-fn listing(dir: &Path) -> std::collections::HashMap<String, PathBuf> {
-    let Ok(entries) = std::fs::read_dir(dir) else { return Default::default() };
-    entries.filter_map(|e| e.ok()).take(MAX_LISTED).filter_map(|e| Some((e.file_name().to_str()?.to_ascii_lowercase(), e.path()))).collect()
+fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
+    let exact = dir.join(name);
+    if exact.is_file() {
+        return Some(exact);
+    }
+    std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .find(|e| e.file_name().to_str().is_some_and(|n| n.eq_ignore_ascii_case(name)) && e.path().is_file())
+        .map(|e| e.path())
 }
 
 /// The folder of the grid `path` is: a folder holding `hdr.adf`, or that file. `None` for anything else.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn grid_dir(path: &Path) -> Option<PathBuf> {
     if path.is_dir() {
-        return (path.join("hdr.adf").is_file() || listing(path).contains_key("hdr.adf")).then(|| path.to_path_buf());
+        return find_file(path, "hdr.adf").map(|_| path.to_path_buf());
     }
     let is_header = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("hdr.adf"));
     if !is_header || !path.is_file() {
@@ -495,8 +504,7 @@ pub fn read_dir(dir: &Path) -> Result<Raster> {
         .ok()
         .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
         .unwrap_or_else(|| "grid".to_string());
-    let names = listing(dir);
-    let find = |file: &str| names.get(file).cloned();
+    let find = |file: &str| find_file(dir, file);
     let hdr = slurp(&find("hdr.adf").ok_or_else(|| bad("hdr.adf is missing"))?, 4096)?;
     let bounds = slurp(&find("dblbnd.adf").ok_or_else(|| bad("dblbnd.adf, which holds its bounds, is missing"))?, 4096)?;
     let mut tiles = |i: usize, j: usize| -> Result<Option<Tile>> {
@@ -515,6 +523,27 @@ mod tests {
     use std::io::Cursor;
 
     const N: Option<i32> = None;
+
+    /// A folder under the system's temporary one, removed when it goes out of scope (a test that fails too).
+    #[cfg(not(target_arch = "wasm32"))]
+    struct TempDir(PathBuf);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl TempDir {
+        fn new(prefix: &str) -> TempDir {
+            let dir = std::env::temp_dir().join(format!("{prefix}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     /// `hdr.adf` for blocks of `bw` × `bh`, `bx` × `by` of them to a tile.
     fn header(cell: f64, (bx, by, bw, bh): (i32, i32, i32, i32), compressed: bool, cell_type: i32) -> Vec<u8> {
@@ -628,7 +657,7 @@ mod tests {
     fn reads_a_grid_of_every_block_type() {
         let (files, expected) = every_type();
         let r = files.read(1 << 20).unwrap();
-        assert_eq!((r.width, r.height, r.crs, r.nodata, r.data_type.as_str()), (16, 6, Crs::LonLat, Some(-2147483647.0), "Int32"));
+        assert_eq!((r.width, r.height, r.crs, r.nodata, r.data_type.as_str()), (16, 6, Crs::LonLat, Some(-2147483648.0), "Int32"));
         let t = r.transform;
         assert_eq!((t.origin_x, t.origin_y, t.pixel_width, t.pixel_height), (10.0, 43.0, 0.5, -0.5), "upper left, rows run south");
         for row in 0..6i64 {
@@ -823,8 +852,8 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_folder_or_its_header_is_a_grid() {
-        let root = std::env::temp_dir().join(format!("rustgis-aig-dir-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let guard = TempDir::new("rustgis-aig-dir");
+        let root = guard.0.clone();
         let dir = root.join("Grid");
         std::fs::create_dir_all(&dir).unwrap();
         let other = root.join("plain");
@@ -850,6 +879,41 @@ mod tests {
         assert_eq!((r.name.as_str(), r.width, r.height, r.value(0, 0, 0)), ("Grid", 16, 6, Some(-3.0)));
         let r = crate::raster::read_path(&dir.join("HDR.ADF")).unwrap();
         assert_eq!(r.name, "Grid");
-        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_layer_or_crs_given_for_a_grid_is_said_to_be_ignored() {
+        let guard = TempDir::new("rustgis-aig-ignored");
+        let (files, _) = every_type();
+        std::fs::write(guard.0.join("hdr.adf"), &files.hdr).unwrap();
+        let grid = guard.0.to_string_lossy().into_owned();
+        const GRID: &str =
+            "an Arc/Info grid holds one band, and its coordinates are read as WGS 84 longitude/latitude (its prj.adf isn't read yet)";
+        let said = |layer, crs| crate::raster::elevation_ignores(&grid, layer, crs);
+        assert_eq!(said(Some("1"), Some("EPSG:4326")), Some(format!("the \"layer\" and \"crs\" given are ignored: {GRID}")));
+        assert_eq!(said(Some("1"), None), Some(format!("the \"layer\" given is ignored: {GRID}")));
+        assert_eq!(said(None, Some("EPSG:4326")), Some(format!("the \"crs\" given is ignored: {GRID}")));
+        assert_eq!(said(Some(" "), Some("")), None);
+        assert_eq!(said(None, None), None);
+        // Another path, folder or file, is no grid: it says nothing of them, as before.
+        let other = TempDir::new("rustgis-aig-plain");
+        for name in [other.0.to_string_lossy().into_owned(), "dem.tif".to_string(), other.0.join("hdr.adf").to_string_lossy().into_owned()]
+        {
+            assert_eq!(crate::raster::elevation_ignores(&name, Some("1"), Some("EPSG:4326")), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn bounds_a_rounding_past_the_edge_are_still_degrees() {
+        let grid = |urx: f64| Files {
+            hdr: header(1.0, (1, 1, 4, 2), true, 1),
+            bounds: bounds([176.0, 0.0, urx, 2.0]),
+            tiles: HashMap::from([((0, 0), tile_files(&[Some(payload(0x00, &[7], &[]))]))]),
+        };
+        let r = grid(180.000_000_1).read(100).unwrap();
+        assert_eq!((r.width, r.height, r.value(0, 3, 1)), (4, 2, Some(7.0)));
+        let e = grid(180.001).read(100).unwrap_err().to_string();
+        assert!(e.contains("aren't longitude/latitude"), "{e}");
     }
 }

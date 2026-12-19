@@ -35,8 +35,16 @@ fn write_grid(dir: &std::path::Path) {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn an_arc_info_grid_folder_is_added_by_path_and_reopens() {
+    /// The test's folder, removed when the test ends, passing or not.
+    struct Root(std::path::PathBuf);
+    impl Drop for Root {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
     let root = std::env::temp_dir().join(format!("rustgis-aig-add-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
+    let _cleanup = Root(root.clone());
     let dir = root.join("koppen");
     std::fs::create_dir_all(&dir).unwrap();
     write_grid(&dir);
@@ -67,5 +75,4 @@ fn an_arc_info_grid_folder_is_added_by_path_and_reopens() {
     std::fs::create_dir_all(&empty).unwrap();
     let e = s.run("layer.addData", &json!({"path": empty})).unwrap_err();
     assert!(e.contains("unsupported file type"), "{e}");
-    std::fs::remove_dir_all(root).unwrap();
 }
