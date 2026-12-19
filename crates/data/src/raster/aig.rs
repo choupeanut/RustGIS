@@ -26,7 +26,6 @@
 //! [`max_samples`].
 
 use std::io::{Read, Seek, SeekFrom};
-#[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 
 use super::{ColorHint, Crs, GeoTransform, Raster, max_samples};
