@@ -3,12 +3,13 @@
 //!
 //! Read: editions 1 and 2, simple packing (GRIB1's grid point data with simple packing, GRIB2's
 //! data representation template 5.0) and GRIB2's complex packing, with or without spatial
-//! differencing (5.2 and 5.3), on a regular latitude/longitude grid (GRIB1 data representation
+//! differencing (5.2 and 5.3) and CCSDS adaptive entropy coding (5.42, as ECMWF's open data uses),
+//! on a regular latitude/longitude grid (GRIB1 data representation
 //! type 0, GRIB2 grid definition template 3.0), in any scanning order, with or without a bitmap.
 //! Following WMO's Manual on Codes (WMO-No. 306), Volume I.2, FM 92 GRIB.
 //!
-//! Not read yet, and said: GRIB1's second-order packing, JPEG 2000, PNG, CCSDS and the other
-//! packings; other grids (Gaussian, rotated, projected, quasi-regular). A message the reader can't
+//! Not read yet, and said: GRIB1's second-order packing, JPEG 2000, PNG and the other packings,
+//! CCSDS with signed values or restricted code options; other grids (Gaussian, rotated, projected, quasi-regular). A message the reader can't
 //! read is left out with a notice naming why; a file with nothing it can read is an error naming
 //! why.
 //!
@@ -19,6 +20,7 @@
 //! Rows are laid out north up, and a grid round the whole globe runs from −180° (as GDAL lays it
 //! out).
 
+mod ccsds;
 mod complex;
 mod rows;
 
@@ -947,6 +949,23 @@ fn unpack_complex(
     Ok(field)
 }
 
+/// [`unpack`] for CCSDS packing ([`ccsds`]): `count` values from `data`, made a block at a time.
+fn unpack_ccsds(
+    data: &[u8],
+    (count, packing): (usize, ccsds::Ccsds),
+    (r, e, d): (f64, i64, i64),
+    mask: Option<&[u8]>,
+    at: (usize, &Grid),
+    uncounted: Uncounted,
+) -> std::result::Result<(Vec<f32>, u64, u64), Skip> {
+    reference(r)?;
+    let mut values = packing.values(data, count)?;
+    let scale = scaling(r, e, d);
+    let field = field_values(at, mask, count, uncounted, || values.next().map(&scale))?;
+    values.check()?;
+    Ok(field)
+}
+
 /// What a packed value X stands for, `(R + X × 2^E) / 10^D`.
 fn scaling(r: f64, e: i64, d: i64) -> impl Fn(f64) -> f64 {
     // 2^E and 10^D, where `f64` holds them. Past that (no producer writes such an E or D, but
@@ -1289,6 +1308,7 @@ fn grib2(b: &[u8], room: usize, mut first: Option<Grid>, uncounted: Uncounted) -
                         Packing::Simple(0) => constant((r, d), count, mask, at, uncounted)?,
                         Packing::Simple(bits) => unpack(data, (count, bits), (r, e, d), mask, at, uncounted)?,
                         Packing::Complex(p) => unpack_complex(data, (count, p), (r, e, d), mask, at, uncounted)?,
+                        Packing::Ccsds(p) => unpack_ccsds(data, (count, p), (r, e, d), mask, at, uncounted)?,
                     };
                     held += points;
                     first.get_or_insert(grid);
@@ -1435,18 +1455,19 @@ enum Packing {
     Simple(u32),
     /// Complex packing (templates 5.2 and 5.3).
     Complex(complex::Complex),
+    /// CCSDS adaptive entropy coding (template 5.42).
+    Ccsds(ccsds::Ccsds),
 }
 
-/// A GRIB2 data representation section (templates 5.0, 5.2 and 5.3): the number of values, R, E, D
+/// A GRIB2 data representation section (templates 5.0, 5.2, 5.3 and 5.42): the number of values, R, E, D
 /// and the packing.
 fn grib2_packing(s: &[u8]) -> std::result::Result<(usize, f64, i64, i64, Packing), Skip> {
     let template = be(s, 9, 2);
-    if !matches!(template, 0 | 2 | 3) {
+    if !matches!(template, 0 | 2 | 3 | 42) {
         let kind = match template {
             4 => "IEEE floating point",
             40 => "JPEG 2000",
             41 => "PNG",
-            42 => "CCSDS",
             _ => "a packing",
         };
         return Err(Skip::Other(format!("GRIB2 {kind} (template 5.{template})")));
@@ -1454,7 +1475,11 @@ fn grib2_packing(s: &[u8]) -> std::result::Result<(usize, f64, i64, i64, Packing
     if s.len() < 21 {
         return Err(Skip::Damaged("a damaged data representation section".to_string()));
     }
-    let packing = if template == 0 { Packing::Simple(u32::from(s[19])) } else { complex::Complex::of(s, template)? };
+    let packing = match template {
+        0 => Packing::Simple(u32::from(s[19])),
+        42 => ccsds::Ccsds::of(s)?,
+        _ => complex::Complex::of(s, template)?,
+    };
     let r = f64::from(f32::from_bits(be(s, 11, 4)));
     Ok((be(s, 5, 4) as usize, r, signed(s, 15, 2), signed(s, 17, 2), packing))
 }
