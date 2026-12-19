@@ -485,14 +485,13 @@ fn read_estimate(path: &Path, len: u64) -> u64 {
 /// What the file at `path` takes once read, in tenths of its size on disk, from its extension.
 /// Measured with `cargo xtask memory --formats` (the peak of reading the file alone in the command
 /// line, over an idle process's, over the file's size): the highest of a wide table (60,000 rows of
-/// 60 fields) and a narrow one (90,000 bare points), rounded up to 0.5. Measured at f184831e7, on
-/// Linux with the dev build of `rustgis-cli`; two runs of the wide table agreed within 0.03.
-/// Against the old flat 4 times, CSV, Parquet, KML, GeoPackage and Shapefile are now stricter
-/// (they take more than 4 times), GeoJSON and FlatGeobuf looser (under 4 times).
+/// 60 fields) and a narrow one (90,000 bare points), rounded up to 0.5. Measured on Linux with the
+/// dev build of `rustgis-cli`; two runs of the wide table agreed within 0.03. The numbers are not
+/// checked by a test, so a change to them is a re-measurement.
 fn read_tenths(path: &Path) -> u64 {
     match path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).as_deref() {
         Some("csv") => 155,
-        Some("geojson" | "json") => 35,
+        Some("geojson") => 35,
         Some("shp" | "dbf" | "shx") => 45,
         Some("gpkg") => 50,
         Some("fgb") => 35,
@@ -504,8 +503,8 @@ fn read_tenths(path: &Path) -> u64 {
 
 /// The bytes the datasets at `paths` take on disk, each file counted once, and what they are
 /// estimated to take once read ([`read_tenths`] of each file): a folder's files (a geodatabase's),
-/// or a file with those of its name beside it (a Shapefile's `.dbf`). Each folder is listed once;
-/// Cancel is looked at between them.
+/// or a file with its companions beside it (such as a Shapefile's `.dbf`). Each folder is listed
+/// at most once; Cancel is looked at between them.
 fn read_sizes(paths: &[&Path]) -> Result<(u64, u64), String> {
     use std::collections::{BTreeMap, BTreeSet, HashSet};
     let mut counted: HashSet<PathBuf> = HashSet::new();
@@ -517,8 +516,9 @@ fn read_sizes(paths: &[&Path]) -> Result<(u64, u64), String> {
             estimated = estimated.saturating_add(each);
         }
     };
-    // The stems wanted in each folder, and the folders taken whole.
-    let mut stems: BTreeMap<&Path, BTreeSet<std::ffi::OsString>> = BTreeMap::new();
+    // Companion stems wanted in each folder: `Some(exts)` for a native format's known companions,
+    // `None` for any same-stem sidecar (rasters and external-reader formats).
+    let mut stems: BTreeMap<&Path, BTreeMap<std::ffi::OsString, Option<BTreeSet<&'static str>>>> = BTreeMap::new();
     let check = || rustgis_data::progress::check().map_err(|e| e.to_string());
     for path in paths {
         check()?;
@@ -529,17 +529,52 @@ fn read_sizes(paths: &[&Path]) -> Result<(u64, u64), String> {
                     add(entry.path(), meta.len());
                 }
             }
-        } else if let (Some(folder), Some(stem)) = (path.parent(), path.file_stem()) {
-            stems.entry(folder).or_default().insert(stem.to_ascii_lowercase());
+            continue;
+        }
+        if let Some(meta) = std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file) {
+            add(path.to_path_buf(), meta.len());
+        }
+        let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
+        let companions = match ext.as_deref().and_then(rustgis_data::formats::by_extension) {
+            Some(format) if format.reads_natively() => {
+                if format.companions.is_empty() {
+                    continue;
+                }
+                Some(format.companions)
+            }
+            _ => None,
+        };
+        if let (Some(folder), Some(stem)) = (path.parent(), path.file_stem()) {
+            let entry = stems.entry(folder).or_default().entry(stem.to_ascii_lowercase());
+            match companions {
+                Some(exts) => {
+                    entry
+                        .and_modify(|existing| {
+                            if let Some(set) = existing {
+                                set.extend(exts.iter().copied());
+                            }
+                        })
+                        .or_insert_with(|| Some(exts.iter().copied().collect()));
+                }
+                None => {
+                    entry.and_modify(|existing| *existing = None).or_insert(None);
+                }
+            }
         }
     }
     for (folder, wanted) in stems {
         for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
             check()?;
             let path = entry.path();
-            if path.file_stem().is_some_and(|stem| wanted.contains(&stem.to_ascii_lowercase()))
-                && let Some(meta) = entry.metadata().ok().filter(std::fs::Metadata::is_file)
-            {
+            let Some(stem) = path.file_stem() else { continue };
+            let Some(allowed) = wanted.get(&stem.to_ascii_lowercase()) else { continue };
+            if let Some(exts) = allowed {
+                let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
+                if !ext.as_deref().is_some_and(|e| exts.contains(e)) {
+                    continue;
+                }
+            }
+            if let Some(meta) = entry.metadata().ok().filter(std::fs::Metadata::is_file) {
                 add(path, meta.len());
             }
         }
@@ -1393,6 +1428,8 @@ mod tests {
         assert_eq!(disk, 1000);
         assert!(estimate < 4000, "GeoJSON is measured under 4 times: {estimate}");
         assert_eq!(read_tenths(Path::new("A.GeoJSON")), read_tenths(Path::new("a.geojson")), "in any case");
+        assert_eq!(read_tenths(Path::new("a.json")), UNMEASURED_TENTHS, "generic .json is unmeasured");
+        assert_eq!(read_tenths(Path::new("a.city.json")), UNMEASURED_TENTHS, "CityJSON is unmeasured");
         // A hostile length saturates rather than overflowing.
         assert_eq!(read_estimate(Path::new("a.csv"), u64::MAX), u64::MAX / 10);
         assert_eq!(read_estimate(Path::new("a.csv"), 0), 0);
@@ -1400,16 +1437,21 @@ mod tests {
     }
 
     /// Two datasets of one name in a folder (`a.geojson`, `a.csv`) are each counted once, not
-    /// once for each; a Shapefile's parts with it.
+    /// once for each, and selecting one does not pull in the other; a Shapefile's parts are
+    /// counted with it while unrelated same-stem files are not.
     #[test]
     fn a_package_s_datasets_are_sized_each_file_once() {
         let dir = std::env::temp_dir().join(format!("rustgis-package-sizes-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        for (name, len) in [("a.geojson", 1000), ("a.csv", 1000), ("roads.shp", 300), ("roads.dbf", 200), ("other.txt", 5000)] {
+        for (name, len) in
+            [("a.geojson", 1000), ("a.csv", 1000), ("roads.shp", 300), ("roads.dbf", 200), ("roads.csv", 400), ("other.txt", 5000)]
+        {
             std::fs::write(dir.join(name), vec![b'x'; len]).unwrap();
         }
         let (a, csv, roads) = (dir.join("a.geojson"), dir.join("a.csv"), dir.join("roads.shp"));
+        assert_eq!(read_sizes(&[&a]).unwrap(), (1000, 3500), "unselected a.csv beside a.geojson is not counted");
+        assert_eq!(read_sizes(&[&roads]).unwrap(), (500, 2250), "Shapefile counts .dbf but not unselected roads.csv");
         assert_eq!(read_sizes(&[&a, &csv]).unwrap().0, 2000, "under a limit they fit together");
         assert_eq!(read_sizes(&[&a, &csv, &roads]).unwrap().0, 2500);
         let _ = std::fs::remove_dir_all(&dir);

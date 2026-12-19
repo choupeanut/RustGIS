@@ -447,13 +447,17 @@ fn write_narrow(dir: &Path) -> Result<(), String> {
 }
 
 /// The bytes of the files in `folder`, which holds one dataset (a Shapefile's parts together).
-fn folder_bytes(folder: &Path) -> u64 {
-    std::fs::read_dir(folder)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| e.metadata().ok().filter(std::fs::Metadata::is_file))
-        .fold(0u64, |total, meta| total.saturating_add(meta.len()))
+fn folder_bytes(folder: &Path) -> Result<u64, String> {
+    let mut total = 0u64;
+    for entry in std::fs::read_dir(folder).map_err(|e| format!("{}: {e}", folder.display()))? {
+        let entry = entry.map_err(|e| format!("{}: {e}", folder.display()))?;
+        let path = entry.path();
+        let meta = entry.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+        if meta.is_file() {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    Ok(total)
 }
 
 /// How many times its size on disk a read took: the peak over an idle process's, in bytes, over
@@ -485,7 +489,7 @@ fn read_formats_in(cli: &Path, dir: &Path) -> Result<(), String> {
     }
     println!("idle process: {:.0} MiB (lowest of {REPEATS} runs); each read's highest of {REPEATS}", idle as f64 / 1024.0);
     println!("{:<8} {:<7} {:>9} {:>9} {:>8}", "shape", "format", "disk MiB", "peak MiB", "x disk");
-    let mut highest: Vec<(&str, f64)> = Vec::new();
+    let mut highest: Vec<(&str, f64, usize)> = Vec::new();
     for (shape, stem) in [("wide", "rows"), ("narrow", "narrow")] {
         let source = quoted(&dir.join(format!("{stem}.csv")));
         for ext in FORMATS {
@@ -512,7 +516,7 @@ fn read_formats_in(cli: &Path, dir: &Path) -> Result<(), String> {
             } else {
                 std::fs::copy(dir.join(format!("{stem}.csv")), &file).map_err(|e| format!("{}: {e}", file.display()))?;
             }
-            let disk = folder_bytes(&folder);
+            let disk = folder_bytes(&folder)?;
             let read = [format!(r#"layer.addData={{"path":{},"name":"t"}}"#, quoted(&file))];
             let mut peak = 0;
             for _ in 0..REPEATS {
@@ -520,15 +524,22 @@ fn read_formats_in(cli: &Path, dir: &Path) -> Result<(), String> {
             }
             let multiple = read_multiple(peak, idle, disk);
             println!("{shape:<8} {ext:<7} {:>9.1} {:>9.0} {multiple:>8.2}", disk as f64 / (1 << 20) as f64, peak as f64 / 1024.0);
-            match highest.iter_mut().find(|(e, _)| *e == ext) {
-                Some((_, h)) => *h = h.max(multiple),
-                None => highest.push((ext, multiple)),
+            match highest.iter_mut().find(|(e, _, _)| *e == ext) {
+                Some((_, h, n)) => {
+                    *h = h.max(multiple);
+                    *n += 1;
+                }
+                None => highest.push((ext, multiple, 1)),
             }
         }
     }
     println!("highest of the two shapes, rounded up to 0.5 (tenths for read_tenths):");
-    for (ext, multiple) in highest {
-        println!("  {ext:<8} {:>3}", (multiple * 2.0).ceil() as u64 * 5);
+    for (ext, multiple, shapes) in highest {
+        if shapes == 2 {
+            println!("  {ext:<8} {:>3}", (multiple * 2.0).ceil() as u64 * 5);
+        } else {
+            println!("  {ext:<8} incomplete ({shapes} of 2 shapes measured; max {multiple:.2}x)");
+        }
     }
     Ok(())
 }
@@ -615,10 +626,17 @@ mod tests {
 
     #[test]
     fn a_read_is_a_multiple_of_its_size_on_disk() {
-        // 3 MiB over an idle 1 MiB, for a file of 1 MiB: read took twice its size.
+        // 3 MiB over an idle 1 MiB, for a file of 1 MiB: read took three times its size.
         assert_eq!(read_multiple(4096, 1024, 1 << 20), 3.0);
         assert_eq!(read_multiple(4096, 1024, 0), 0.0, "no bytes on disk, no multiple");
         assert_eq!(read_multiple(512, 1024, 1 << 20), 0.0, "under the idle peak is none");
+    }
+
+    #[test]
+    fn folder_bytes_reports_missing_folder() {
+        let missing = std::env::temp_dir().join(format!("rustgis-memory-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&missing);
+        assert!(folder_bytes(&missing).is_err());
     }
 
     #[test]
