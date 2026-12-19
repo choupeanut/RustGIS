@@ -17,7 +17,8 @@
 //! Bounds: exactly the `count` values the grid says are made, whatever the stream says; a stream
 //! too short for them is refused before anything is decoded or allocated for them
 //! ([`Ccsds::values`]), a stream that ends or is damaged is an error, never zero-filled, and Cancel
-//! is looked at every 4,096 blocks. libaec itself returns without an error when its input ends early
+//! is looked at every 4,096 blocks and every 16 KiB of a long fundamental sequence (when the caller
+//! installs a probe, [`crate::progress`]). libaec itself returns without an error when its input ends early
 //! and leaves the rest of its output as it was; here a stream that ends before its values is damage.
 
 use super::{MAX_BITS, Packing, Skip, be, bits};
@@ -85,17 +86,31 @@ impl Ccsds {
         }
     }
 
+    /// The fewest bits an interval of `rsi` blocks takes, whatever its values: a reference sample
+    /// (with preprocessing) and the cheapest way to code its blocks, which is as zero blocks (any
+    /// other option takes more bits for the same blocks). A run of 1 to 4 blocks takes an
+    /// identifier, a bit and a fundamental sequence of as many bits; the rest of a segment (of up to 64
+    /// blocks) the sequence 00001; a longer run, one bit more than its blocks. So a long interval
+    /// takes at least `id_len + 6` bits for each 64 of its blocks, and never fewer than two codes.
+    fn interval_bits(&self) -> u64 {
+        let (id, rsi) = (u64::from(self.id_len()), self.rsi as u64);
+        let reference = if self.preprocess { u64::from(self.bits) } else { 0 };
+        reference
+            + match rsi {
+                1..=4 => id + 1 + rsi,
+                5..=64 => id + 6,
+                _ => ((id + 6) * rsi).div_ceil(64).max(2 * (id + 2)),
+            }
+    }
+
     /// The `count` packed values of `data` (the data section's octets after its header), once
     /// `data` is found able to hold them.
     pub(super) fn values<'a>(&self, data: &'a [u8], count: usize) -> Result<Samples<'a>, Skip> {
-        // The most values `data` can hold, by the code that makes the most of each bit: zero blocks,
-        // 1 to 4 of them (an identifier, a bit and a fundamental sequence of 1 to 4 bits), the rest
-        // of a segment of up to 64 blocks (the fundamental sequence 00001), or a longer run (a
-        // fundamental sequence a bit a block). A count past it is refused, not decoded.
+        // The most values `data` can hold: every interval holds `rsi * block` of them and takes at
+        // least [`Ccsds::interval_bits`], and the last may be cut short, so one more counts. A count
+        // past it is refused, not allocated for or decoded.
         let total = data.len() as u64 * 8;
-        let (id, j, segment) = (u64::from(self.id_len()), self.block as u64, self.rsi.min(64) as u64);
-        let codes = (1..=4u64.min(self.rsi as u64)).map(|n| (n * j, id + 1 + n)).chain([(segment * j, id + 6), (j, 1)]);
-        let most = codes.map(|(values, bits)| (total / bits + 1).saturating_mul(values)).max().unwrap_or(0);
+        let most = (total / self.interval_bits() + 1).saturating_mul(self.rsi as u64 * self.block as u64);
         if count as u64 > most {
             return Err(Skip::Damaged(SHORT.to_string()));
         }
@@ -199,9 +214,15 @@ impl Samples<'_> {
     /// A fundamental sequence: the zeros before the next one bit.
     fn fs(&mut self) -> Result<u64, Skip> {
         let mut zeros = 0u64;
+        let mut words = 0u32;
         loop {
             let word = bits(self.data, self.pos, 32) as u32;
             if word == 0 {
+                // A run of zeros as long as the section looks at Cancel as it goes.
+                words += 1;
+                if words & 0xfff == 0 && crate::progress::check().is_err() {
+                    return Err(Skip::Cancelled);
+                }
                 zeros += 32;
                 self.pos += 32;
                 if self.pos > self.total {
@@ -333,6 +354,10 @@ impl Samples<'_> {
             if i % 2 == 0 {
                 self.residual(row - second)?;
                 i += 1;
+            } else if row != second {
+                // The reference sample's place has no value, so its half of the pair is zero (as
+                // the standard has it and every libaec stream does): else the stream is damaged.
+                return Err(Self::broken());
             }
             self.residual(second)?;
             i += 1;

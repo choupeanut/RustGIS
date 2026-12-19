@@ -2473,6 +2473,109 @@ fn ccsds_pads_between_intervals_only() {
 }
 
 #[test]
+fn ccsds_counts_are_bounded_by_what_the_interval_can_hold() {
+    // 8 bits with preprocessing and blocks of 64 in intervals of one block: the least an interval
+    // takes is 13 bits (an identifier, a bit, the reference, a terminator), for 64 values. So 32 KiB
+    // can't hold 16 million values, whatever the code options say of runs of zeros.
+    let a = Aec::new(8, 64, 1, 8);
+    let packing = |s5: &[u8]| match ccsds::Ccsds::of(s5) {
+        Ok(Packing::Ccsds(p)) => p,
+        _ => panic!("not CCSDS"),
+    };
+    let p = packing(&a.section5(1));
+    let data = vec![0u8; 32 * 1024];
+    assert!(matches!(p.values(&data, 16_000_000), Err(Skip::Damaged(why)) if why == "a CCSDS data section shorter than its values"));
+    // What they can hold, they do: 100 intervals of one zero block each (13 bits a block) are read.
+    let mut w = Bits::default();
+    for k in 0..100 {
+        w.put(0, 4);
+        w.put(k, 8);
+        w.fs(0);
+    }
+    let v = aec_values(&a.payload(6400, &w.bytes()));
+    assert_eq!((v.first(), v.get(6399)), (Some(&0.0), Some(&99.0)));
+    // Without preprocessing there is no reference: 5 bits an interval of one block of 64 values.
+    let a = Aec::new(8, 64, 1, 0);
+    let mut w = Bits::default();
+    for _ in 0..100 {
+        w.put(0, 4);
+        w.fs(0);
+    }
+    assert_eq!(aec_values(&a.payload(6400, &w.bytes())), [0.0; 6400]);
+}
+
+#[test]
+fn ccsds_unary_scans_look_at_cancel() {
+    // Cancel arrives after the block's own check: a fundamental sequence of 64 KiB of zeros is
+    // scanned in steps that look again.
+    let a = Aec::new(8, 8, 1, 8);
+    let plain = a.payload(8, &vec![0u8; 64 * 1024]);
+    let first = (16 + 21, plain.len() - 4);
+    let msg = message_of(&plain[first.0..first.1]);
+    let probe = std::sync::Arc::new(crate::progress::tests::Counted { after_checks: Some(1), ..Default::default() });
+    let _guard = crate::progress::install(Some(probe));
+    let decoded = grib2(&msg, usize::MAX, None, Uncounted::default());
+    assert!(matches!(decoded.first(), Some(Err(Skip::Cancelled))), "expected Skip::Cancelled");
+}
+
+#[test]
+fn a_second_extension_pair_after_a_reference_starts_with_zero() {
+    // ID 000, bit 1, reference 5, then the codeword 1 (the pair (1, 0)) where the reference's
+    // place is: its first value has none, so the stream is damaged, not read with it dropped.
+    let a = Aec::new(8, 8, 1, 8);
+    let mut w = Bits::default();
+    w.put(0b0001, 4);
+    w.put(5, 8);
+    w.fs(1);
+    (0..3).for_each(|_| w.fs(0));
+    refused(&a.payload(8, &w.bytes()), "1 field left out: damaged (a damaged CCSDS data section)");
+    // With the pair (0, 0) there (codeword 0) the same block is read.
+    let mut w = Bits::default();
+    w.put(0b0001, 4);
+    w.put(5, 8);
+    (0..4).for_each(|_| w.fs(0));
+    assert_eq!(aec_values(&a.payload(8, &w.bytes())), [5.0; 8]);
+}
+
+#[test]
+fn ccsds_zero_blocks_may_run_across_a_segment_as_libaec_reads_them() {
+    // 70 blocks of zeros in one code (fundamental sequence 70), where the segment of 64 blocks
+    // ends: libaec's decoder only holds a run to its interval, and so does this one.
+    let a = Aec::new(8, 8, 70, 8);
+    let mut w = Bits::default();
+    w.put(0, 4);
+    w.put(5, 8);
+    w.fs(70);
+    assert_eq!(aec_values(&a.payload(560, &w.bytes())), [5.0; 560]);
+    // Past its interval it is damage.
+    let mut w = Bits::default();
+    w.put(0, 4);
+    w.put(5, 8);
+    w.fs(71);
+    refused(&a.payload(560, &w.bytes()), "1 field left out: damaged (a damaged CCSDS data section)");
+}
+
+#[test]
+fn a_ccsds_record_is_read_whole_and_cut_to_the_box() {
+    // `bytes` with `bbox` reads a 5.42 record whole (the reason is said) and cuts it: the cells of
+    // the box are those of the same field in simple packing.
+    let mut a = Aec::new(12, 16, 2, 14);
+    (a.r, a.e, a.d) = (200.0, -1, 0);
+    let x = aec_field(12, 60, 0);
+    let bbox = [-59.9, -10.2, -59.7, -9.8];
+    let file = a.message(&x, Pick::Auto);
+    assert!(matches!(planned(&file, bbox).0, Plan::Whole(why) if why == "CCSDS packing (template 5.42) can't be read row by row"));
+    let mut f = Aec::row(60, x);
+    (f.bits, f.r, f.e, f.d) = (a.bits, a.r, a.e, a.d);
+    let want = cut(read_bytes(&grib2_message(&[f]), "t").unwrap(), bbox).unwrap();
+    let got = cut(read_bytes(&file, "t").unwrap(), bbox).unwrap();
+    assert!(got.width > 1 && got.width < 60, "{}", got.width);
+    assert_eq!((got.width, got.height, got.transform), (want.width, want.height, want.transform));
+    let bits = |r: &Raster| r.bands[0].data.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&got), bits(&want));
+}
+
+#[test]
 fn hostile_ccsds_never_panics() {
     let a = Aec::new(9, 16, 2, 14);
     for pick in [Pick::Auto, Pick::Raw, Pick::Split(2), Pick::Se] {
