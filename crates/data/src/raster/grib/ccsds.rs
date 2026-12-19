@@ -10,13 +10,15 @@
 //! uncompressed. With preprocessing (flag 8), the first block of an interval holds a reference
 //! sample, as it is, and every other value is the mapped difference from the one before it.
 //! Flags 2 and 4 only say how libaec lays its output out in bytes (the values are the same here),
-//! flag 32 pads each interval to a whole octet, flag 1 (signed values) and flag 16 (restricted
+//! flag 32 pads each interval to a whole octet (between intervals: the octet is skipped where the next
+//! interval's first block starts, never after the last one), flag 1 (signed values) and flag 16 (restricted
 //! code options) are not read.
 //!
 //! Bounds: exactly the `count` values the grid says are made, whatever the stream says; a stream
 //! too short for them is refused before anything is decoded or allocated for them
 //! ([`Ccsds::values`]), a stream that ends or is damaged is an error, never zero-filled, and Cancel
-//! is looked at every 4,096 blocks.
+//! is looked at every 4,096 blocks. libaec itself returns without an error when its input ends early
+//! and leaves the rest of its output as it was; here a stream that ends before its values is damage.
 
 use super::{MAX_BITS, Packing, Skip, be, bits};
 

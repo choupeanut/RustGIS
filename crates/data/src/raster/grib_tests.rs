@@ -2441,6 +2441,38 @@ fn ccsds_values_past_what_the_data_can_hold_are_refused_before_they_are_decoded(
 }
 
 #[test]
+fn ccsds_pads_between_intervals_only() {
+    // Zero blocks of an interval of one block each (ID 000, bit 0, the reference, FS 0), 8 bits,
+    // preprocessing and padding (flags 40): 13 bits a block, so 3 are skipped to the octet between
+    // two intervals, and none after the last.
+    let block = |w: &mut Bits, reference: u64| {
+        w.put(0, 4);
+        w.put(reference, 8);
+        w.fs(0);
+    };
+    let a = Aec::new(8, 8, 1, 40);
+    let mut w = Bits::default();
+    block(&mut w, 200);
+    w.pad();
+    block(&mut w, 7);
+    let padded = w.bytes();
+    // A partial last interval (5 of its 8 values) and a complete one.
+    let mut want = vec![200.0; 8];
+    want.extend([7.0; 5]);
+    assert_eq!(aec_values(&a.payload(13, &padded)), want);
+    want.extend([7.0; 3]);
+    assert_eq!(aec_values(&a.payload(16, &padded)), want);
+    // One interval: no octet is skipped after it, so its stream ends where its last block does.
+    assert_eq!(aec_values(&a.payload(8, &padded[..2])), [200.0; 8]);
+    // The same blocks with no padding between them, as a flag 32 that the writer ignored would
+    // leave them: the second starts 3 bits late and the stream ends inside it, said, not zero-filled.
+    let mut w = Bits::default();
+    block(&mut w, 200);
+    block(&mut w, 7);
+    refused(&a.payload(13, &w.bytes()), "1 field left out: damaged (a CCSDS data section shorter than its values)");
+}
+
+#[test]
 fn hostile_ccsds_never_panics() {
     let a = Aec::new(9, 16, 2, 14);
     for pick in [Pick::Auto, Pick::Raw, Pick::Split(2), Pick::Se] {
