@@ -48,11 +48,11 @@ impl Ccsds {
         if s.len() < 25 {
             return Err(Skip::Damaged("a damaged data representation section".to_string()));
         }
-        let bits = u32::from(s[19]);
+        let bits = be(s, 19, 1);
         if bits == 0 {
             return Ok(Packing::Simple(0));
         }
-        let flags = s[21];
+        let flags = be(s, 21, 1);
         let with = |what: &str| Skip::Other(format!("GRIB2 CCSDS packing with {what} (template 5.42)"));
         if flags & 1 != 0 {
             return Err(with("signed values"));
@@ -63,9 +63,9 @@ impl Ccsds {
         if bits > MAX_BITS {
             return Err(Skip::Other(format!("values of {bits} bits")));
         }
-        let (block, rsi) = (usize::from(s[22]), be(s, 23, 2) as usize);
-        // libaec's limits: an even block of at most 256, an interval of 1 to 4,096 blocks.
-        if block == 0 || block % 2 == 1 || block > 256 {
+        let (block, rsi) = (be(s, 22, 1) as usize, be(s, 23, 2) as usize);
+        // The block sizes libaec (and CCSDS 121.0) has: 8, 16, 32 or 64; an interval of 1 to 4,096 blocks.
+        if !matches!(block, 8 | 16 | 32 | 64) {
             return Err(Skip::Damaged(format!("a CCSDS block size of {block}")));
         }
         if rsi == 0 || rsi > 4096 {
@@ -86,11 +86,14 @@ impl Ccsds {
     /// The `count` packed values of `data` (the data section's octets after its header), once
     /// `data` is found able to hold them.
     pub(super) fn values<'a>(&self, data: &'a [u8], count: usize) -> Result<Samples<'a>, Skip> {
-        // The most values `data` can hold: the densest code is the zero blocks of the rest of a
-        // segment (an identifier, a bit and the fundamental sequence 00001: 64 blocks in
-        // `id_len + 6` bits), so a declared count past this is refused, not allocated and decoded.
+        // The most values `data` can hold, by the code that makes the most of each bit: zero blocks,
+        // 1 to 4 of them (an identifier, a bit and a fundamental sequence of 1 to 4 bits), the rest
+        // of a segment of up to 64 blocks (the fundamental sequence 00001), or a longer run (a
+        // fundamental sequence a bit a block). A count past it is refused, not decoded.
         let total = data.len() as u64 * 8;
-        let most = (total / u64::from(self.id_len() + 6) + 1).saturating_mul(64 * self.block as u64);
+        let (id, j, segment) = (u64::from(self.id_len()), self.block as u64, self.rsi.min(64) as u64);
+        let codes = (1..=4u64.min(self.rsi as u64)).map(|n| (n * j, id + 1 + n)).chain([(segment * j, id + 6), (j, 1)]);
+        let most = codes.map(|(values, bits)| (total / bits + 1).saturating_mul(values)).max().unwrap_or(0);
         if count as u64 > most {
             return Err(Skip::Damaged(SHORT.to_string()));
         }

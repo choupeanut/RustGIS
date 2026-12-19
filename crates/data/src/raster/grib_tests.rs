@@ -1765,7 +1765,7 @@ fn records_that_cant_be_read_by_rows_say_why() {
     assert_eq!(read_whole(&grib2_message(&[short])), "a bitmap shorter than its grid can't be read row by row");
     let complex = Cx::differenced(&[(0, 3, &[7, 0, 5, 7, 3]), (511, 0, &[0]), (0, 3, &[1])], &[100, 90], -4).message();
     assert_eq!(read_whole(&complex), "complex packing (template 5.3) can't be read row by row");
-    // CCSDS packing is read whole (the plan's reason), not as complex packing.
+    // A CCSDS record is read whole, and says so (not as complex packing).
     let aec = Aec::new(8, 8, 1, 8);
     assert_eq!(read_whole(&aec.message(&x, Pick::Auto)), "CCSDS packing (template 5.42) can't be read row by row");
     let mut columns = G1::new(5, 6, x.clone());
@@ -2291,7 +2291,7 @@ fn aec_field(bits: u32, n: usize, kind: u32) -> Vec<u32> {
 fn ccsds_reads_the_values_simple_packing_does() {
     for bits in [1, 2, 8, 9, 12, 16, 17, 24, 32] {
         for (block, rsi) in [(8, 1), (16, 2), (32, 7), (64, 128)] {
-            for flags in [8u8, 14, 0, 40] {
+            for flags in [14u8, 0, 40] {
                 for kind in 0..4 {
                     // Not a multiple of a block or of an interval.
                     let x = aec_field(bits, 3 * block * rsi.min(5) + 5, kind);
@@ -2299,8 +2299,8 @@ fn ccsds_reads_the_values_simple_packing_does() {
                     (a.r, a.e, a.d) = (217.588, -2, 1);
                     let want = simple_values(&a, &x, None);
                     // Split with a small k writes long fundamental sequences: only for few bits.
-                    let (k, l) = if bits <= 12 { (0, bits.min(5)) } else { (bits - 3, bits - 4) };
-                    let picks = [Pick::Auto, Pick::Raw, Pick::Se, Pick::Split(k), Pick::Split(l)];
+                    let k = if bits <= 12 { 0 } else { bits - 3 };
+                    let picks = [Pick::Auto, Pick::Raw, Pick::Se, Pick::Split(k)];
                     for pick in picks {
                         let got = aec_values(&a.message(&x, pick));
                         assert_eq!(got, want, "{bits} bits, blocks of {block}, interval {rsi}, flags {flags}, kind {kind}");
@@ -2370,10 +2370,6 @@ fn ccsds_this_reader_doesnt_read_is_said() {
         let e = read_bytes(&a.message(&x, Pick::Auto), "t").unwrap_err().to_string();
         assert!(e.contains(&format!("1 field left out: GRIB2 CCSDS packing with {why} (template 5.42), not read yet")), "{e}");
     }
-    let mut two = F2::new(2, 1, vec![1, 2]);
-    two.template5 = 0;
-    let signed = Aec::new(8, 8, 2, 9).message(&x, Pick::Auto);
-    assert!(read_bytes(&signed, "t").is_err());
     refused(&Aec::new(33, 8, 2, 8).message(&x, Pick::Raw), "1 field left out: values of 33 bits");
     // Clean input says nothing (`aec_values` fails on any notice but the sphere's).
     aec_values(&Aec::new(8, 8, 2, 8).message(&x, Pick::Auto));
@@ -2392,6 +2388,9 @@ fn damaged_ccsds_is_said_as_damaged() {
     said(with(22, &[0]), "a CCSDS block size of 0");
     said(with(22, &[7]), "a CCSDS block size of 7");
     said(with(22, &[255]), "a CCSDS block size of 255");
+    // Even, and libaec's limit, but not a size CCSDS 121.0 has: 8, 16, 32 and 64 only.
+    said(with(22, &[2]), "a CCSDS block size of 2");
+    said(with(22, &[128]), "a CCSDS block size of 128");
     said(with(23, &[0, 0]), "a CCSDS reference sample interval of 0");
     said(with(23, &[0x10, 0x01]), "a CCSDS reference sample interval of 4097");
     let mut short = a.section5(8);

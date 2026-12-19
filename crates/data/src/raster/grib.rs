@@ -9,9 +9,9 @@
 //! Following WMO's Manual on Codes (WMO-No. 306), Volume I.2, FM 92 GRIB.
 //!
 //! Not read yet, and said: GRIB1's second-order packing, JPEG 2000, PNG and the other packings,
-//! CCSDS with signed values or restricted code options; other grids (Gaussian, rotated, projected, quasi-regular). A message the reader can't
-//! read is left out with a notice naming why; a file with nothing it can read is an error naming
-//! why.
+//! CCSDS with signed values or restricted code options; other grids (Gaussian, rotated, projected,
+//! quasi-regular). A message the reader can't read is left out with a notice naming why; a file with
+//! nothing it can read is an error naming why.
 //!
 //! The fields on the grid of the first one read are the raster's bands, in file order; fields on
 //! another grid are left out with a notice. Values are `(R + X × 2^E) / 10^D`, in the units the
