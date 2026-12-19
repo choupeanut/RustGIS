@@ -476,12 +476,19 @@ fn planned() -> u64 {
 /// time.
 const UNMEASURED_TENTHS: u64 = 40;
 
+/// What a file of `len` bytes at `path` is estimated to take once read: `len` times
+/// [`read_tenths`] over ten, saturating.
+fn read_estimate(path: &Path, len: u64) -> u64 {
+    len.saturating_mul(read_tenths(path)) / 10
+}
+
 /// What the file at `path` takes once read, in tenths of its size on disk, from its extension.
 /// Measured with `cargo xtask memory --formats` (the peak of reading the file alone in the command
 /// line, over an idle process's, over the file's size): the highest of a wide table (60,000 rows of
-/// 60 fields) and a narrow one (90,000 bare points), rounded up to 0.5. Measured at the commit that
-/// added `--formats`, on Linux with the dev build of `rustgis-cli`; two runs of the wide table
-/// agreed within 0.03. CSV, GeoPackage, Parquet and KML take more than the old 4 times.
+/// 60 fields) and a narrow one (90,000 bare points), rounded up to 0.5. Measured at f184831e7, on
+/// Linux with the dev build of `rustgis-cli`; two runs of the wide table agreed within 0.03.
+/// Against the old flat 4 times, CSV, Parquet, KML, GeoPackage and Shapefile are now stricter
+/// (they take more than 4 times), GeoJSON and FlatGeobuf looser (under 4 times).
 fn read_tenths(path: &Path) -> u64 {
     match path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).as_deref() {
         Some("csv") => 155,
@@ -504,10 +511,10 @@ fn read_sizes(paths: &[&Path]) -> Result<(u64, u64), String> {
     let mut counted: HashSet<PathBuf> = HashSet::new();
     let (mut total, mut estimated) = (0u64, 0u64);
     let mut add = |path: PathBuf, len: u64| {
-        let tenths = read_tenths(&path);
+        let each = read_estimate(&path, len);
         if counted.insert(path) {
             total = total.saturating_add(len);
-            estimated = estimated.saturating_add(len.saturating_mul(tenths) / 10);
+            estimated = estimated.saturating_add(each);
         }
     };
     // The stems wanted in each folder, and the folders taken whole.
@@ -541,9 +548,9 @@ fn read_sizes(paths: &[&Path]) -> Result<(u64, u64), String> {
 }
 
 /// `opened`, or a refusal when its datasets, all read before the last lands and all held after,
-/// would take more than the memory planned for ([`planned`]): their size on disk, each file once,
-/// as much again as each file's format takes once read ([`read_tenths`]). One dataset is read by itself, as Add Data reads any file, unless it
-/// brings several layers ([`brings_several_layers`]).
+/// would take more than the memory planned for ([`planned`]): the sum, over their files (each
+/// once), of its size on disk times [`read_tenths`] over ten. One dataset is read by itself, as
+/// Add Data reads any file, unless it brings several layers ([`brings_several_layers`]).
 fn within_memory(path: &str, opened: Opened) -> Result<Opened, String> {
     // A geodatabase read whole (no `"layer"`) is the whole of a package as often as not: sized too.
     let several_layers = |m: &Member| {
@@ -1386,6 +1393,9 @@ mod tests {
         assert_eq!(disk, 1000);
         assert!(estimate < 4000, "GeoJSON is measured under 4 times: {estimate}");
         assert_eq!(read_tenths(Path::new("A.GeoJSON")), read_tenths(Path::new("a.geojson")), "in any case");
+        // A hostile length saturates rather than overflowing.
+        assert_eq!(read_estimate(Path::new("a.csv"), u64::MAX), u64::MAX / 10);
+        assert_eq!(read_estimate(Path::new("a.csv"), 0), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
