@@ -470,22 +470,44 @@ fn planned() -> u64 {
     memory::share(memory::physical(), memory::held(), memory::available()).unwrap_or(floor)
 }
 
-/// How many times its size on disk a dataset may take once read, at most, as the sizing assumes:
-/// a Shapefile's or a geodatabase's features, their attribute columns and geometry as RustGIS
-/// holds them. Fixed and generous rather than measured format by format; a package refused that
-/// would fit can still be added a dataset at a time.
-const READ_FACTOR: u64 = 4;
+/// What a file not measured takes once read, in tenths of its size on disk: 4 times, a generous
+/// guess kept for a File Geodatabase's files, rasters, compressed files and any format not listed
+/// in [`read_tenths`] (#4648). A package refused that would fit can still be added a dataset at a
+/// time.
+const UNMEASURED_TENTHS: u64 = 40;
 
-/// The bytes the datasets at `paths` take on disk, each file counted once: a folder's files (a
-/// geodatabase's), or a file with those of its name beside it (a Shapefile's `.dbf`). Each folder
-/// is listed once; Cancel is looked at between them.
-fn disk_bytes(paths: &[&Path]) -> Result<u64, String> {
+/// What the file at `path` takes once read, in tenths of its size on disk, from its extension.
+/// Measured with `cargo xtask memory --formats` (the peak of reading the file alone in the command
+/// line, over an idle process's, over the file's size): the highest of a wide table (60,000 rows of
+/// 60 fields) and a narrow one (90,000 bare points), rounded up to 0.5. Measured at the commit that
+/// added `--formats`, on Linux with the dev build of `rustgis-cli`; two runs of the wide table
+/// agreed within 0.03. CSV, GeoPackage, Parquet and KML take more than the old 4 times.
+fn read_tenths(path: &Path) -> u64 {
+    match path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).as_deref() {
+        Some("csv") => 155,
+        Some("geojson" | "json") => 35,
+        Some("shp" | "dbf" | "shx") => 45,
+        Some("gpkg") => 50,
+        Some("fgb") => 35,
+        Some("parquet" | "geoparquet") => 145,
+        Some("kml") => 110,
+        _ => UNMEASURED_TENTHS,
+    }
+}
+
+/// The bytes the datasets at `paths` take on disk, each file counted once, and what they are
+/// estimated to take once read ([`read_tenths`] of each file): a folder's files (a geodatabase's),
+/// or a file with those of its name beside it (a Shapefile's `.dbf`). Each folder is listed once;
+/// Cancel is looked at between them.
+fn read_sizes(paths: &[&Path]) -> Result<(u64, u64), String> {
     use std::collections::{BTreeMap, BTreeSet, HashSet};
     let mut counted: HashSet<PathBuf> = HashSet::new();
-    let mut total = 0u64;
+    let (mut total, mut estimated) = (0u64, 0u64);
     let mut add = |path: PathBuf, len: u64| {
+        let tenths = read_tenths(&path);
         if counted.insert(path) {
             total = total.saturating_add(len);
+            estimated = estimated.saturating_add(len.saturating_mul(tenths) / 10);
         }
     };
     // The stems wanted in each folder, and the folders taken whole.
@@ -515,12 +537,12 @@ fn disk_bytes(paths: &[&Path]) -> Result<u64, String> {
             }
         }
     }
-    Ok(total)
+    Ok((total, estimated))
 }
 
 /// `opened`, or a refusal when its datasets, all read before the last lands and all held after,
 /// would take more than the memory planned for ([`planned`]): their size on disk, each file once,
-/// [`READ_FACTOR`] times. One dataset is read by itself, as Add Data reads any file, unless it
+/// as much again as each file's format takes once read ([`read_tenths`]). One dataset is read by itself, as Add Data reads any file, unless it
 /// brings several layers ([`brings_several_layers`]).
 fn within_memory(path: &str, opened: Opened) -> Result<Opened, String> {
     // A geodatabase read whole (no `"layer"`) is the whole of a package as often as not: sized too.
@@ -533,14 +555,15 @@ fn within_memory(path: &str, opened: Opened) -> Result<Opened, String> {
         return Ok(opened);
     }
     let paths: Vec<&Path> = opened.members.iter().filter_map(|m| ps(&m.params, "path")).map(Path::new).collect();
-    let bytes = disk_bytes(&paths)?;
+    let (bytes, estimate) = read_sizes(&paths)?;
     match planned() {
-        room if bytes.saturating_mul(READ_FACTOR) > room => {
+        room if estimate > room => {
             let shown = Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
             Err(format!(
-                "{shown}: its {} dataset(s) take {} on disk, and up to {READ_FACTOR} times that once read: more than the {} of memory RustGIS plans for reading them together; add {} one at a time by name with \"layer\" (Add Data's layer picker lists them)",
+                "{shown}: its {} dataset(s) take {} on disk, and an estimated {} once read: more than the {} of memory RustGIS plans for reading them together; add {} one at a time by name with \"layer\" (Add Data's layer picker lists them)",
                 opened.members.len(),
                 crate::grids::size_text(bytes),
+                crate::grids::size_text(estimate),
                 crate::grids::size_text(room),
                 if alone { "its layers" } else { "them" }
             ))
@@ -1280,6 +1303,92 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A package of two files of `ext` and `rows` rows, `X.mpkx` in `dir`, and the bytes they
+    /// take on disk once unpacked.
+    fn package_of_two(dir: &Path, ext: &str, rows: usize) -> (PathBuf, u64) {
+        use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderMethod};
+        let features: Vec<String> = (0..rows)
+            .map(|i| {
+                format!(
+                    r#"{{"type":"Feature","properties":{{"n":{i},"name":"town {i}"}},"geometry":{{"type":"Point","coordinates":[{i},2]}}}}"#
+                )
+            })
+            .collect();
+        let geojson = format!(r#"{{"type":"FeatureCollection","features":[{}]}}"#, features.join(","));
+        let csv: String = std::iter::once("x,y,n,name\n".to_string()).chain((0..rows).map(|i| format!("{i},2,{i},town {i}\n"))).collect();
+        let text = if ext == "csv" { csv } else { geojson };
+        let mut w = ArchiveWriter::new(std::io::Cursor::new(Vec::new())).unwrap();
+        w.set_content_methods(vec![EncoderMethod::LZMA.into()]);
+        for (name, text) in [
+            ("esriinfo/item.pkinfo", "<pkinfo><name>X</name><version>3.1</version><type>Map Package</type></pkinfo>".to_string()),
+            (&format!("p30/a.{ext}"), text.clone()),
+            (&format!("p30/b.{ext}"), text.clone()),
+        ] {
+            w.push_archive_entry(ArchiveEntry::new_file(name), Some(std::io::Cursor::new(text.into_bytes()))).unwrap();
+        }
+        let path = dir.join("X.mpkx");
+        std::fs::write(&path, w.finish().unwrap().into_inner()).unwrap();
+        (path, 2 * text.len() as u64)
+    }
+
+    /// A package is sized by what each file's format takes once read, not by a flat 4 times
+    /// (#4648): two GeoJSON files, measured to take at most 3.5 times their size, fit room for 3.75
+    /// times it, where the flat factor refused them.
+    #[test]
+    fn a_package_of_geojson_that_fits_its_measured_estimate_is_not_refused() {
+        let dir = std::env::temp_dir().join(format!("rustgis-package-geojson-sizes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, on_disk) = package_of_two(&dir, "geojson", 200);
+        let mut s = Session::new(crate::Project::default());
+        s.set_packages_folder(Some(dir.join("Packages")));
+        let p = json!({"path": path.display().to_string()});
+        PLANNED.with(|planned| planned.set(Some(Some(on_disk * 15 / 4))));
+        let ready = ahead(&s, &p, true).unwrap().run_here().unwrap();
+        let read = ready.value.downcast_ref::<PackageRead>().unwrap();
+        assert!(read.opened.is_ok(), "{:?}", read.opened.as_ref().err());
+        PLANNED.with(|planned| planned.set(None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The other way: CSV is measured to take up to 15.5 times its size once read, so room for
+    /// 5 times it, which the flat factor let through, is refused, with the estimate said.
+    #[test]
+    fn a_package_of_csv_over_its_measured_estimate_is_refused_with_it() {
+        let dir = std::env::temp_dir().join(format!("rustgis-package-csv-sizes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, on_disk) = package_of_two(&dir, "csv", 200);
+        let mut s = Session::new(crate::Project::default());
+        s.set_packages_folder(Some(dir.join("Packages")));
+        let p = json!({"path": path.display().to_string()});
+        PLANNED.with(|planned| planned.set(Some(Some(on_disk * 5))));
+        let error = add(&mut s, &p).unwrap_err();
+        assert!(error.contains("its 2 dataset(s) take") && error.contains(" on disk, and an estimated "), "{error}");
+        assert!(error.contains("add them one at a time by name with \"layer\""), "{error}");
+        assert!(s.map().layers.is_empty());
+        PLANNED.with(|planned| planned.set(None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Unmeasured files keep the old 4 times; an empty folder is nothing; the extension's case doesn't matter.
+    #[test]
+    fn what_is_not_measured_keeps_four_times_and_an_empty_folder_is_nothing() {
+        let dir = std::env::temp_dir().join(format!("rustgis-package-unmeasured-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("empty.gdb")).unwrap();
+        std::fs::write(dir.join("a.tif"), vec![0u8; 1000]).unwrap();
+        std::fs::write(dir.join("b.geojson"), vec![0u8; 1000]).unwrap();
+        let (tif, geojson, empty) = (dir.join("a.tif"), dir.join("b.geojson"), dir.join("empty.gdb"));
+        assert_eq!(read_sizes(&[&tif]).unwrap(), (1000, 4000), "a raster is not measured");
+        assert_eq!(read_sizes(&[&empty]).unwrap(), (0, 0));
+        let (disk, estimate) = read_sizes(&[&geojson]).unwrap();
+        assert_eq!(disk, 1000);
+        assert!(estimate < 4000, "GeoJSON is measured under 4 times: {estimate}");
+        assert_eq!(read_tenths(Path::new("A.GeoJSON")), read_tenths(Path::new("a.geojson")), "in any case");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Two datasets of one name in a folder (`a.geojson`, `a.csv`) are each counted once, not
     /// once for each; a Shapefile's parts with it.
     #[test]
@@ -1291,8 +1400,8 @@ mod tests {
             std::fs::write(dir.join(name), vec![b'x'; len]).unwrap();
         }
         let (a, csv, roads) = (dir.join("a.geojson"), dir.join("a.csv"), dir.join("roads.shp"));
-        assert_eq!(disk_bytes(&[&a, &csv]).unwrap(), 2000, "under a limit they fit together");
-        assert_eq!(disk_bytes(&[&a, &csv, &roads]).unwrap(), 2500);
+        assert_eq!(read_sizes(&[&a, &csv]).unwrap().0, 2000, "under a limit they fit together");
+        assert_eq!(read_sizes(&[&a, &csv, &roads]).unwrap().0, 2500);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
