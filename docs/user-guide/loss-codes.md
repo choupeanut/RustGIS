@@ -1041,6 +1041,8 @@ The output of a GeoLibre tool is taken to be in the coordinate system of the too
 
 **What to do:** Give the coordinate system the coordinates are in ("crs" when adding the data, or Define Projection).
 
+An Arc/Info binary grid takes no "crs" (its `prj.adf` isn't read yet): if it isn't WGS 84, convert it to GeoTIFF with its own coordinate system (`gdal_translate` reads it, with the `prj.adf` beside it) and add that GeoTIFF.
+
 ### `assumed.engineering-crs` { #assumed.engineering-crs }
 
 The file says its coordinates are on a flat local plane without saying their unit, so RustGIS read them as a local engineering system in metres.

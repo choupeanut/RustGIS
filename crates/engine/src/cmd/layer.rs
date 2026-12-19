@@ -2874,7 +2874,13 @@ fn file_inputs(_: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, 
     let path = Path::new(s_req(p, "path")?);
     if !cfg!(target_arch = "wasm32") {
         inputs.file_given = Some(path.to_path_buf());
-        if path.is_file() {
+        // An Arc/Info grid, named by its folder or its `hdr.adf`: the `.adf` files of its folder, whichever is given.
+        if let Some(dir) = rustgis_data::raster::aig::grid_dir(path) {
+            match grid_file_places(&dir, RASTER_FOLDER_LISTED) {
+                Ok(places) => inputs.file_places = Some(places),
+                Err(unlisted) => inputs.unlisted = unlisted,
+            }
+        } else if path.is_file() {
             match read_file_places(path) {
                 Ok(places) => inputs.file_places = Some(places),
                 Err(unlisted) => inputs.unlisted = unlisted,
@@ -2899,6 +2905,27 @@ fn read_file_places(path: &Path) -> Result<Vec<std::path::PathBuf>, super::Unlis
     } else {
         super::whole::direct_file_places(path).ok_or(super::Unlisted::Unknown)
     }
+}
+
+/// The files an Arc/Info grid's read opens: the `.adf` files of its folder (`hdr.adf`, `dblbnd.adf`, the tiles and their
+/// indexes, in whichever case the folder spells them), which the policy checks like a raster's sidecars. The folder is
+/// bound too, so the run checks any other file in it (one made after this listing) as it opens it. It reads at most
+/// `max` names of the folder, never a file's contents, and asks (as [`raster_file_places`] does) for a folder of more
+/// entries.
+fn grid_file_places(dir: &Path, max: usize) -> Result<Vec<std::path::PathBuf>, super::Unlisted> {
+    use super::Unlisted::{LargeFolder, Unknown};
+    let mut places = Vec::new();
+    for (listed, entry) in std::fs::read_dir(dir).map_err(|_| Unknown)?.enumerate() {
+        if listed >= max {
+            return Err(LargeFolder(std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf())));
+        }
+        let name = entry.map_err(|_| Unknown)?.file_name();
+        if Path::new(&name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("adf")) {
+            places.push(dir.join(name));
+        }
+    }
+    places.sort();
+    Ok(places)
 }
 
 /// A raster RustGIS reads itself ([`rustgis_data::raster::READ_EXTENSIONS`]: not a PDF's page,
@@ -3254,7 +3281,9 @@ pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
             return super::raster::add_pdf(s, path, name, page.as_deref(), ignored);
         }
         let crs = super::raster::given_crs(p, path, scan)?;
-        return super::raster::add_path(s, path, name, page.as_deref(), scan, ignored, scaled(p), crs);
+        // An Arc/Info grid is saved with, and read from, its folder, whether its folder or its `hdr.adf` was given.
+        let folder = rustgis_data::raster::aig::grid_dir(Path::new(path)).map(|dir| dir.display().to_string());
+        return super::raster::add_path(s, folder.as_deref().unwrap_or(path), name, page.as_deref(), scan, ignored, scaled(p), crs);
     }
     // A Zarr store's folder: its first variable, or the one "layer" names.
     #[cfg(not(target_arch = "wasm32"))]
@@ -4215,7 +4244,11 @@ pub(crate) fn add_data_ahead(p: &Value, preview: bool) -> Option<super::reads::R
         }
         return add_data_ahead(&q, preview).map(|work| work.with_key(dbf_shapefile_key(&path)));
     }
-    if let Some(work) = in_place_ahead(p, &path) {
+    // A grid's folder is read as a raster whatever its name ends in, as `add_data` reads it: not as the Parquet file, or
+    // the other file read in place, that its name says.
+    if !rustgis_data::raster::aig::is_grid_path(&path)
+        && let Some(work) = in_place_ahead(p, &path)
+    {
         return Some(work);
     }
     let scan = super::raster::wants_scan(p, &path).ok()?;
@@ -4223,6 +4256,8 @@ pub(crate) fn add_data_ahead(p: &Value, preview: bool) -> Option<super::reads::R
         return None;
     }
     if is_raster_path(&path) {
+        // An Arc/Info grid is read, and its layer reopened, by its folder whichever of its names was given.
+        let path = rustgis_data::raster::aig::grid_dir(Path::new(&path)).map_or(path, |dir| dir.display().to_string());
         // A page that isn't one is refused when the command runs.
         let page = super::raster::pdf_page(&path, p).ok()?;
         if super::raster::wants_pdf_layers(&path, p, page.as_deref(), scan).ok()? {
@@ -12727,6 +12762,52 @@ mod tests {
         assert!(one.contains("db.example"), "{one}");
         assert_eq!(one, key("postgresql://user:hunter2secret@db.example/gis"));
         assert_ne!(one, key("postgresql://user:another@db.example/gis"));
+    }
+
+    /// An Arc/Info grid's files, listed for the policy by its folder or its `hdr.adf`: the grid's own `.adf` files in
+    /// its folder, so a guarded caller that can't be asked still adds it, and a folder too large to list is asked about.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_arc_info_grids_files_are_its_adf_files_by_either_spelling() {
+        use crate::cmd::InputSource;
+        let dir = std::env::temp_dir().join(format!("rustgis-grid-places-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let grid = dir.join("koppen");
+        std::fs::create_dir_all(&grid).unwrap();
+        for name in ["hdr.adf", "dblbnd.adf", "w001001.adf", "w001001x.adf", "prj.adf", "notes.txt"] {
+            std::fs::write(grid.join(name), "x").unwrap();
+        }
+        let s = Session::new(crate::Project::default());
+        let places = |p: serde_json::Value| super::add_data_inputs(&s.input_context(), &p).unwrap();
+        let all =
+            [grid.join("dblbnd.adf"), grid.join("hdr.adf"), grid.join("prj.adf"), grid.join("w001001.adf"), grid.join("w001001x.adf")];
+        assert_eq!(places(json!({"path": grid})).file_places, Some(all.to_vec()));
+        assert_eq!(places(json!({"path": grid, "qgisStyle": false})).file_places, Some(all.to_vec()));
+        let header = grid.join("hdr.adf");
+        assert_eq!(places(json!({"path": header, "qgisStyle": false})).file_places, Some(all.to_vec()));
+        // The header, as any raster file, may have a style beside it: not listed unless that is turned off.
+        assert!(matches!(places(json!({"path": header})).unlisted, crate::cmd::Unlisted::Style { .. }));
+        // Folders of more than the limit are not looked through.
+        for i in 0..super::RASTER_FOLDER_LISTED {
+            std::fs::create_dir(grid.join(format!("d{i}"))).unwrap();
+        }
+        assert_eq!(places(json!({"path": grid})).unlisted, crate::cmd::Unlisted::LargeFolder(grid.clone()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder holding an Arc/Info grid is read as one whatever its name ends in: Add Data prepares the raster's read,
+    /// not the Parquet file its name suggests.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_grid_folder_named_like_parquet_is_prepared_as_a_raster() {
+        let dir = std::env::temp_dir().join(format!("rustgis-grid-ahead-{}", std::process::id())).join("elevation.parquet");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hdr.adf"), "x").unwrap();
+        let path = dir.display().to_string();
+        let work = super::add_data_ahead(&json!({"path": path}), false).expect("a read is prepared");
+        assert_eq!(work.key(), super::super::raster::read_key(&path, None, false, true, false, None));
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
     /// A native raster's files are it and the files of its base name beside it, each once, in any

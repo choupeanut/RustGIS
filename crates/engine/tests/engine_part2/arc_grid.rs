@@ -67,8 +67,15 @@ fn an_arc_info_grid_folder_is_added_by_path_and_reopens() {
     let saved = serde_json::to_string(&s.project).unwrap();
     let mut t = crate::common::new_session(Project::default());
     t.run("project.openText", &json!({"text": saved})).unwrap();
-    let again = t.map().layer_by_name("koppen").and_then(|l| l.raster.as_ref()).and_then(|r| r.data.as_ref()).unwrap();
-    assert_eq!(again.value(0, 2, 1), Some(9.0));
+    // Both layers, the one added by its folder and the one by its `hdr.adf`, are read from the folder again.
+    let rasters: Vec<_> = t.map().layers.iter().filter_map(|l| l.raster.as_ref().map(|r| (l.name.clone(), r))).collect();
+    assert_eq!(rasters.len(), 2, "{:?}", rasters.iter().map(|(n, _)| n).collect::<Vec<_>>());
+    for (name, raster) in rasters {
+        let again = raster.data.as_ref().unwrap_or_else(|| panic!("{name} has no pixels after reopening"));
+        assert_eq!(again.value(0, 2, 1), Some(9.0), "{name}");
+    }
+    let sources: Vec<_> = s.map().layers.iter().filter_map(|l| l.raster.as_ref().map(|r| r.path.clone().unwrap_or_default())).collect();
+    assert!(sources.iter().all(|src| src.ends_with("koppen")), "{sources:?}");
 
     // A folder without a header stays what it was: no reader.
     let empty = root.join("empty");

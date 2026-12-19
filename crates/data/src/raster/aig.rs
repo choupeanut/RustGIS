@@ -53,6 +53,11 @@ const MAX_INDEX_BYTES: u64 = 64 << 20;
 const INDEX_MAGIC: [u8; 6] = [0, 0, 0x27, 0x0A, 0xFF, 0xFF];
 /// How far past ±180° and ±90° bounds may lie and still be longitude/latitude (rounding in the file).
 const EDGE: f64 = 1e-6;
+/// How many cells the blocks read may hold for each cell of the grid, over a floor of [`DECODE_FLOOR`]: a block is
+/// decoded whole, and a header may make blocks of a megacell for one cell of the grid.
+const DECODE_FACTOR: usize = 64;
+/// The cells of blocks a grid may decode whatever its size (a few hundred milliseconds of work).
+const DECODE_FLOOR: usize = 1 << 26;
 
 /// What a tile's data file can be read from.
 pub trait ReadSeek: Read + Seek {}
@@ -359,6 +364,9 @@ fn read_limited(
     crate::progress::begin(total);
     crate::progress::check()?;
     let mut rounded = 0u64;
+    // The cells of the blocks decoded so far, against what a grid of this size is allowed: a block that is empty is
+    // not decoded, and one that is has all its cells decoded, those past the grid's edge too.
+    let (mut decoded, budget) = (0usize, w.saturating_mul(ht).saturating_mul(DECODE_FACTOR).max(DECODE_FLOOR));
     let mut cells = vec![0i32; h.block_w * h.block_h];
     let mut buf: Vec<u8> = Vec::new();
     for tj in 0..tiles_y {
@@ -379,31 +387,37 @@ fn read_limited(
                     let (offset, size) =
                         entry(entries, id).ok_or_else(|| bad(format!("{index_name} has no entry for block {id} of {data_name}")))?;
                     let refuse = |why: &str| bad(format!("block {id} of {data_name} is corrupt ({why})"));
+                    // An empty block is all no data, which the grid already is.
                     if size == 0 {
-                        cells.fill(NODATA);
-                    } else {
-                        if size > MAX_BLOCK_BYTES {
-                            return Err(refuse("its size is more than a block can hold"));
-                        }
-                        if offset.checked_add(size + 2).is_none_or(|end| end > data_len) {
-                            return Err(bad(format!("{index_name} points past the end of {data_name} (block {id})")));
-                        }
-                        file.seek(SeekFrom::Start(offset))?;
-                        buf.clear();
-                        buf.resize(size as usize + 2, 0);
-                        file.read_exact(&mut buf)?;
-                        let words = be16(buf.get(..2).unwrap_or_default()) as u64;
-                        if words * 2 != size {
-                            return Err(refuse("its size disagrees with the index"));
-                        }
-                        let payload = buf.get(2..).unwrap_or_default();
-                        match decode(payload, h.compressed, &mut cells) {
-                            Ok(()) => {}
-                            Err(Refused::Corrupt(why)) => return Err(refuse(why)),
-                            Err(Refused::Type(t)) => {
-                                let kind = if t == 0xFF { "CCITT compression" } else { "an unknown type" };
-                                return Err(bad(format!("block {id} of {data_name} uses type 0x{t:02X}, which isn't read yet ({kind})")));
-                            }
+                        continue;
+                    }
+                    decoded = decoded.saturating_add(h.block_w * h.block_h);
+                    if decoded > budget {
+                        return Err(bad(
+                            "its blocks hold far more cells than the grid (most of each lies outside it); decoding them would take more work than a grid of its size should, so it isn't read",
+                        ));
+                    }
+                    if size > MAX_BLOCK_BYTES {
+                        return Err(refuse("its size is more than a block can hold"));
+                    }
+                    if offset.checked_add(size + 2).is_none_or(|end| end > data_len) {
+                        return Err(bad(format!("{index_name} points past the end of {data_name} (block {id})")));
+                    }
+                    file.seek(SeekFrom::Start(offset))?;
+                    buf.clear();
+                    buf.resize(size as usize + 2, 0);
+                    file.read_exact(&mut buf)?;
+                    let words = be16(buf.get(..2).unwrap_or_default()) as u64;
+                    if words * 2 != size {
+                        return Err(refuse("its size disagrees with the index"));
+                    }
+                    let payload = buf.get(2..).unwrap_or_default();
+                    match decode(payload, h.compressed, &mut cells) {
+                        Ok(()) => {}
+                        Err(Refused::Corrupt(why)) => return Err(refuse(why)),
+                        Err(Refused::Type(t)) => {
+                            let kind = if t == 0xFF { "CCITT compression" } else { "an unknown type" };
+                            return Err(bad(format!("block {id} of {data_name} uses type 0x{t:02X}, which isn't read yet ({kind})")));
                         }
                     }
                     // Into the grid, the cells of the block inside it.
@@ -416,6 +430,13 @@ fn read_limited(
                         for c in 0..h.block_w.min(w.saturating_sub(col0)) {
                             let Some(v) = cells.get(r * h.block_w + c).copied() else { continue };
                             let f = v as f32;
+                            // The no-data value is a value of the file's, which reads as the same 32-bit float as
+                            // some others near it: one of those would be taken for no data, so it is not read.
+                            if v != NODATA && f == NODATA_F32 {
+                                return Err(bad(format!(
+                                    "a cell holds {v}, too close to the grid's no-data value ({NODATA}) to tell from it once read as a 32-bit float; convert it to GeoTIFF (gdal_translate) and add that"
+                                )));
+                            }
                             if v != NODATA && f as i64 != i64::from(v) {
                                 rounded += 1;
                             }
@@ -451,7 +472,8 @@ fn io_at(error: std::io::Error, path: &Path) -> DataError {
 }
 
 /// The file of `dir` named `name` (lower case), however its case is written (a grid copied through some systems
-/// has its files in upper case): the exact name first, else the folder's entries one at a time, none kept.
+/// has its files in upper case): the exact name, then the name in capitals, each a look at that one path; only then
+/// the folder's entries one at a time, none kept, with Cancel looked at as it goes.
 /// `Ok(None)` only when there is no such file: a folder or entry the system won't let it look at is an error
 /// naming the path, not a missing file.
 #[cfg(not(target_arch = "wasm32"))]
@@ -462,11 +484,16 @@ fn find_file(dir: &Path, name: &str) -> Result<Option<PathBuf>> {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
         Err(e) => Err(io_at(e, path)),
     };
-    let exact = dir.join(name);
-    if is_file(&exact)? {
-        return Ok(Some(exact));
+    for spelling in [name.to_string(), name.to_ascii_uppercase()] {
+        let path = dir.join(spelling);
+        if is_file(&path)? {
+            return Ok(Some(path));
+        }
     }
-    for entry in std::fs::read_dir(dir).map_err(|e| io_at(e, dir))? {
+    for (seen, entry) in std::fs::read_dir(dir).map_err(|e| io_at(e, dir))?.enumerate() {
+        if seen % 256 == 0 {
+            crate::progress::check()?;
+        }
         let entry = entry.map_err(|e| io_at(e, dir))?;
         if entry.file_name().to_str().is_some_and(|n| n.eq_ignore_ascii_case(name)) && is_file(&entry.path())? {
             return Ok(Some(entry.path()));
@@ -475,30 +502,51 @@ fn find_file(dir: &Path, name: &str) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
-/// The folder of the grid `path` is: a folder holding `hdr.adf`, or that file. `None` for anything else, and for a
-/// folder that can't be looked into (reading it then says why).
+/// The `hdr.adf` of the grid `path` is: that file when `path` is one (named so in any case), or the one in the
+/// folder `path`, which is looked for by its two usual spellings (`hdr.adf`, `HDR.ADF`) and no other: a few stats,
+/// not a look through the folder, since this decides where Add Data sends a path before any reading is done.
+/// `None` for anything else, and for a folder that can't be looked into (reading it then says why).
 #[cfg(not(target_arch = "wasm32"))]
-pub fn grid_dir(path: &Path) -> Option<PathBuf> {
+pub fn grid_header(path: &Path) -> Option<PathBuf> {
     if path.is_dir() {
-        return find_file(path, "hdr.adf").ok().flatten().map(|_| path.to_path_buf());
+        return ["hdr.adf", "HDR.ADF"].iter().map(|name| path.join(name)).find(|header| header.is_file());
     }
     let is_header = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("hdr.adf"));
-    if !is_header || !path.is_file() {
-        return None;
-    }
-    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    Some(dir.to_path_buf())
+    (is_header && path.is_file()).then(|| path.to_path_buf())
 }
 
-/// Whether `path` is an Arc/Info grid's folder or its `hdr.adf` ([`grid_dir`]); never in the browser.
+/// The folder of the grid `path` is: `path` itself, or the folder of its `hdr.adf` ([`grid_header`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn grid_dir(path: &Path) -> Option<PathBuf> {
+    let header = grid_header(path)?;
+    if path.is_dir() {
+        return Some(path.to_path_buf());
+    }
+    Some(header.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf())
+}
+
+/// The browser has no folders to look into.
+#[cfg(target_arch = "wasm32")]
+pub fn grid_dir(_: &Path) -> Option<PathBuf> {
+    None
+}
+
+/// Whether `path` is an Arc/Info grid's folder or its `hdr.adf` ([`grid_header`]); never in the browser.
 pub fn is_grid_path(path: &str) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
-    return grid_dir(Path::new(path)).is_some();
+    return grid_header(Path::new(path)).is_some();
     #[cfg(target_arch = "wasm32")]
     {
         let _ = path;
         false
     }
+}
+
+/// Reads the grid `path` is, the folder or the `hdr.adf` of one ([`grid_header`]); `None` when it is neither.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_path(path: &Path) -> Option<Result<Raster>> {
+    let header = grid_header(path)?;
+    Some(if path.is_dir() { read_dir(path) } else { read_header(&header) })
 }
 
 /// A file of at most `cap` bytes, whole.
@@ -513,16 +561,30 @@ fn slurp(path: &Path, cap: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Reads the grid in the folder `dir` ([`grid_dir`]), named for the folder. Each tile's files are opened
-/// when its blocks are read; see [`read`] for what it holds.
+/// Reads the grid in the folder `dir`, named for the folder, from its `hdr.adf` (`hdr.adf` before `HDR.ADF`, else
+/// the one in another case). Each tile's files are opened when its blocks are read; see [`read`] for what it holds.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_dir(dir: &Path) -> Result<Raster> {
+    let header = find_file(dir, "hdr.adf")?.ok_or_else(|| bad("hdr.adf is missing"))?;
+    read_files(dir, &header)
+}
+
+/// Reads the grid whose `hdr.adf` is `header`, named for its folder: the header named, not another spelling of it
+/// that is in the folder too.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_header(header: &Path) -> Result<Raster> {
+    let dir = header.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    read_files(dir, header)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_files(dir: &Path, header: &Path) -> Result<Raster> {
     let name = std::path::absolute(dir)
         .ok()
         .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
         .unwrap_or_else(|| "grid".to_string());
     let find = |file: &str| find_file(dir, file);
-    let hdr = slurp(&find("hdr.adf")?.ok_or_else(|| bad("hdr.adf is missing"))?, 4096)?;
+    let hdr = slurp(header, 4096)?;
     let bounds = slurp(&find("dblbnd.adf")?.ok_or_else(|| bad("dblbnd.adf, which holds its bounds, is missing"))?, 4096)?;
     let mut tiles = |i: usize, j: usize| -> Result<Option<Tile>> {
         let stem = tile_stem(i, j).to_ascii_lowercase();
@@ -960,6 +1022,120 @@ mod tests {
         assert_eq!((r.value(0, 0, 0), r.value(0, 1, 0), r.value(0, 3, 1)), (None, Some(5.0), Some(11.0)));
         assert_eq!(r.nodata, Some(f64::from(NODATA as f32)));
         assert!(r.rounded.is_empty(), "no-data cells are not counted as rounded: {:?}", r.rounded);
+    }
+
+    /// The files of `files` written into `dir`, named in lower case or in capitals.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn write_files(dir: &Path, files: &Files, capitals: bool) {
+        std::fs::create_dir_all(dir).unwrap();
+        let named = |name: String| if capitals { name.to_ascii_uppercase() } else { name };
+        std::fs::write(dir.join(named("hdr.adf".into())), &files.hdr).unwrap();
+        std::fs::write(dir.join(named("dblbnd.adf".into())), &files.bounds).unwrap();
+        for ((i, j), (index, data)) in &files.tiles {
+            let stem = tile_stem(*i, *j);
+            std::fs::write(dir.join(named(format!("{stem}x.adf"))), index).unwrap();
+            std::fs::write(dir.join(named(format!("{stem}.adf"))), data).unwrap();
+        }
+    }
+
+    /// One 4 x 2 block of the constant `v`: a grid of one cell value.
+    fn constant(v: u8) -> Files {
+        Files {
+            hdr: header(1.0, (1, 1, 4, 2), true, 1),
+            bounds: bounds([0.0, 0.0, 4.0, 2.0]),
+            tiles: HashMap::from([((0, 0), tile_files(&[Some(payload(0x00, &[v], &[]))]))]),
+        }
+    }
+
+    #[test]
+    fn a_valid_cell_that_rounds_to_the_no_data_value_is_refused_not_hidden_as_no_data() {
+        // -2147483646 is a value, not the file's no data (-2147483647), yet both are the same f32.
+        let cells = |first: i32| -> Files {
+            let body: Vec<u8> = [first, NODATA, 6, 7, 8, 9, 10, 11].iter().flat_map(|v| v.to_be_bytes()).collect();
+            Files {
+                hdr: header(1.0, (1, 1, 4, 2), true, 1),
+                bounds: bounds([0.0, 0.0, 4.0, 2.0]),
+                tiles: HashMap::from([((0, 0), tile_files(&[Some(payload(0x20, &[], &body))]))]),
+            }
+        };
+        let e = cells(-2_147_483_646).read(100).unwrap_err().to_string();
+        assert!(e.contains("-2147483646") && e.contains("no-data"), "{e}");
+        // The grid with only the file's own no data and ordinary values still reads.
+        let r = cells(-5).read(100).unwrap();
+        assert_eq!((r.value(0, 0, 0), r.value(0, 1, 0)), (Some(-5.0), None));
+    }
+
+    #[test]
+    fn blocks_padded_far_past_the_grid_are_not_decoded_without_bound() {
+        // 100 x 1 cells in blocks of 1 x 1,048,576: each of the 100 blocks would decode a megacell for one cell.
+        let hdr = header(1.0, (100, 1, 1, 1 << 20), true, 1);
+        let grid = |block: Option<Vec<u8>>| Files {
+            hdr: hdr.clone(),
+            bounds: bounds([0.0, 0.0, 100.0, 1.0]),
+            tiles: HashMap::from([((0, 0), tile_files(&vec![block; 100]))]),
+        };
+        let e = grid(Some(payload(0x00, &[3], &[]))).read(1 << 20).unwrap_err().to_string();
+        assert!(e.contains("more work") && e.contains("blocks"), "{e}");
+        // Blocks with no cells (an empty block is all no data) cost nothing: they are not decoded.
+        let r = grid(None).read(1 << 20).unwrap();
+        assert_eq!((r.width, r.height, r.value(0, 99, 0)), (100, 1, None));
+        // A grid whose blocks fit it is not near the bound.
+        assert_eq!(constant(4).read(100).unwrap().value(0, 3, 1), Some(4.0));
+    }
+
+    /// A grid whose folder or `hdr.adf` is given by capitals: the header named is the one read, whatever else is there.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_header_named_is_the_header_read() {
+        let guard = TempDir::new("rustgis-aig-named");
+        let dir = guard.0.join("Grid");
+        write_files(&dir, &constant(7), true);
+        // A stale lower-case header beside it (an unreadable one: a floating-point grid).
+        std::fs::write(dir.join("hdr.adf"), header(1.0, (1, 1, 4, 2), true, 2)).unwrap();
+        if std::fs::read(dir.join("HDR.ADF")).is_ok_and(|b| b != constant(7).hdr) {
+            return; // A case-insensitive file system holds one file under both names.
+        }
+        let named = crate::raster::read_path(&dir.join("HDR.ADF")).unwrap();
+        assert_eq!(named.value(0, 0, 0), Some(7.0));
+        // The folder as it always was: the lower-case header first.
+        let e = crate::raster::read_path(&dir).unwrap_err().to_string();
+        assert!(e.contains("floating-point"), "{e}");
+    }
+
+    /// A folder or header is a grid before any suffix in its name sends it to another reader.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_grid_folder_is_read_whatever_its_name_ends_in() {
+        let guard = TempDir::new("rustgis-aig-names");
+        for name in ["rain.json", "rain.geojson", "x.gpkg", "x.gdb", "rain.ctl", "elevation.parquet", "x.zarr", "x.tif"] {
+            let dir = guard.0.join(name);
+            write_files(&dir, &constant(7), false);
+            for (path, how) in [(dir.clone(), "folder"), (dir.join("hdr.adf"), "header")] {
+                let r = crate::raster::read_path(&path).unwrap_or_else(|e| panic!("{name} {how}: {e}"));
+                assert_eq!(r.value(0, 0, 0), Some(7.0), "{name} {how}");
+                let r = crate::raster::read_path_with(&path, None, None).unwrap_or_else(|e| panic!("{name} {how} with: {e}"));
+                assert_eq!(r.value(0, 0, 0), Some(7.0), "{name} {how} with");
+            }
+            // A layer given for it is said to be ignored as a grid's, not a GrADS descriptor's or an elevation file's.
+            let said = crate::raster::elevation_ignores(&dir.to_string_lossy(), Some("1"), None);
+            assert!(said.as_deref().is_some_and(|s| s.contains("Arc/Info grid")), "{name}: {said:?}");
+        }
+    }
+
+    /// Looking for the header is a stat of its two usual spellings, not a look through the folder.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn telling_a_grid_folder_does_not_scan_the_folder() {
+        let guard = TempDir::new("rustgis-aig-cheap");
+        let dir = guard.0.join("Grid");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Hdr.Adf"), &constant(1).hdr).unwrap();
+        // Another spelling is not found without a scan: the folder is not looked through for it.
+        if std::fs::metadata(dir.join("hdr.adf")).is_err() {
+            assert!(!is_grid_path(&dir.to_string_lossy()));
+        }
+        std::fs::write(dir.join("hdr.adf"), &constant(1).hdr).unwrap();
+        assert!(is_grid_path(&dir.to_string_lossy()));
     }
 
     #[test]
