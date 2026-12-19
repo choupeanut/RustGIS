@@ -444,26 +444,43 @@ fn read_limited(
     Ok(r)
 }
 
-/// The file of `dir` named `name` (lower case), however its case is written (a grid copied through some systems
-/// has its files in upper case): the exact name first, else the folder's entries one at a time, none kept.
+/// An I/O failure at `path`, said with the path ([`DataError::Io`] keeps the system's cause and its code).
 #[cfg(not(target_arch = "wasm32"))]
-fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
-    let exact = dir.join(name);
-    if exact.is_file() {
-        return Some(exact);
-    }
-    std::fs::read_dir(dir)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .find(|e| e.file_name().to_str().is_some_and(|n| n.eq_ignore_ascii_case(name)) && e.path().is_file())
-        .map(|e| e.path())
+fn io_at(error: std::io::Error, path: &Path) -> DataError {
+    DataError::Io(crate::error::io_with_context(error, path.display()))
 }
 
-/// The folder of the grid `path` is: a folder holding `hdr.adf`, or that file. `None` for anything else.
+/// The file of `dir` named `name` (lower case), however its case is written (a grid copied through some systems
+/// has its files in upper case): the exact name first, else the folder's entries one at a time, none kept.
+/// `Ok(None)` only when there is no such file: a folder or entry the system won't let it look at is an error
+/// naming the path, not a missing file.
+#[cfg(not(target_arch = "wasm32"))]
+fn find_file(dir: &Path, name: &str) -> Result<Option<PathBuf>> {
+    use std::io::ErrorKind;
+    let is_file = |path: &Path| match std::fs::metadata(path) {
+        Ok(m) => Ok(m.is_file()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(io_at(e, path)),
+    };
+    let exact = dir.join(name);
+    if is_file(&exact)? {
+        return Ok(Some(exact));
+    }
+    for entry in std::fs::read_dir(dir).map_err(|e| io_at(e, dir))? {
+        let entry = entry.map_err(|e| io_at(e, dir))?;
+        if entry.file_name().to_str().is_some_and(|n| n.eq_ignore_ascii_case(name)) && is_file(&entry.path())? {
+            return Ok(Some(entry.path()));
+        }
+    }
+    Ok(None)
+}
+
+/// The folder of the grid `path` is: a folder holding `hdr.adf`, or that file. `None` for anything else, and for a
+/// folder that can't be looked into (reading it then says why).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn grid_dir(path: &Path) -> Option<PathBuf> {
     if path.is_dir() {
-        return find_file(path, "hdr.adf").map(|_| path.to_path_buf());
+        return find_file(path, "hdr.adf").ok().flatten().map(|_| path.to_path_buf());
     }
     let is_header = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("hdr.adf"));
     if !is_header || !path.is_file() {
@@ -488,7 +505,7 @@ pub fn is_grid_path(path: &str) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 fn slurp(path: &Path, cap: u64) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    crate::provenance::open(path)?.take(cap + 1).read_to_end(&mut bytes)?;
+    crate::provenance::open(path).map_err(|e| io_at(e, path))?.take(cap + 1).read_to_end(&mut bytes).map_err(|e| io_at(e, path))?;
     if bytes.len() as u64 > cap {
         let file = path.file_name().and_then(|n| n.to_str()).unwrap_or("a file");
         return Err(bad(format!("{file} is larger than {cap} bytes")));
@@ -505,13 +522,14 @@ pub fn read_dir(dir: &Path) -> Result<Raster> {
         .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
         .unwrap_or_else(|| "grid".to_string());
     let find = |file: &str| find_file(dir, file);
-    let hdr = slurp(&find("hdr.adf").ok_or_else(|| bad("hdr.adf is missing"))?, 4096)?;
-    let bounds = slurp(&find("dblbnd.adf").ok_or_else(|| bad("dblbnd.adf, which holds its bounds, is missing"))?, 4096)?;
+    let hdr = slurp(&find("hdr.adf")?.ok_or_else(|| bad("hdr.adf is missing"))?, 4096)?;
+    let bounds = slurp(&find("dblbnd.adf")?.ok_or_else(|| bad("dblbnd.adf, which holds its bounds, is missing"))?, 4096)?;
     let mut tiles = |i: usize, j: usize| -> Result<Option<Tile>> {
         let stem = tile_stem(i, j).to_ascii_lowercase();
-        let Some(data) = find(&format!("{stem}.adf")) else { return Ok(None) };
-        let index = find(&format!("{stem}x.adf")).ok_or_else(|| bad(format!("{stem}x.adf, the block index of {stem}.adf, is missing")))?;
-        Ok(Some(Tile { index: slurp(&index, MAX_INDEX_BYTES)?, data: Box::new(crate::provenance::open(&data)?) }))
+        let Some(data) = find(&format!("{stem}.adf"))? else { return Ok(None) };
+        let index = find(&format!("{stem}x.adf"))?.ok_or_else(|| bad(format!("{stem}x.adf, the block index of {stem}.adf, is missing")))?;
+        let file = crate::provenance::open(&data).map_err(|e| io_at(e, &data))?;
+        Ok(Some(Tile { index: slurp(&index, MAX_INDEX_BYTES)?, data: Box::new(file) }))
     };
     read(&name, &hdr, &bounds, &mut tiles)
 }
@@ -541,6 +559,12 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     impl Drop for TempDir {
         fn drop(&mut self) {
+            // A test may have taken the folder's permissions away.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
@@ -902,6 +926,40 @@ mod tests {
         {
             assert_eq!(crate::raster::elevation_ignores(&name, Some("1"), Some("EPSG:4326")), None, "{name}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_looked_into_is_an_error_naming_it_not_a_missing_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let guard = TempDir::new("rustgis-aig-denied");
+        let (files, _) = every_type();
+        std::fs::write(guard.0.join("hdr.adf"), &files.hdr).unwrap();
+        std::fs::set_permissions(&guard.0, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // The owner of a folder root can look into anyway: nothing to test there.
+        if std::fs::read_dir(&guard.0).is_ok() {
+            return;
+        }
+        let e = read_dir(&guard.0).unwrap_err().to_string();
+        assert!(e.contains(&*guard.0.to_string_lossy()), "{e}");
+        assert!(!e.contains("missing"), "{e}");
+        // Only looking at it to tell if it is a grid says nothing: it isn't one that can be read.
+        assert!(!is_grid_path(&guard.0.to_string_lossy()));
+    }
+
+    #[test]
+    fn a_cell_holding_the_files_no_data_value_is_no_data() {
+        // The value ESRI writes for no data, in a raw 32-bit block among others.
+        let body: Vec<u8> = [NODATA, 5, 6, 7, 8, 9, 10, 11].iter().flat_map(|v| v.to_be_bytes()).collect();
+        let files = Files {
+            hdr: header(1.0, (1, 1, 4, 2), true, 1),
+            bounds: bounds([0.0, 0.0, 4.0, 2.0]),
+            tiles: HashMap::from([((0, 0), tile_files(&[Some(payload(0x20, &[], &body))]))]),
+        };
+        let r = files.read(100).unwrap();
+        assert_eq!((r.value(0, 0, 0), r.value(0, 1, 0), r.value(0, 3, 1)), (None, Some(5.0), Some(11.0)));
+        assert_eq!(r.nodata, Some(f64::from(NODATA as f32)));
+        assert!(r.rounded.is_empty(), "no-data cells are not counted as rounded: {:?}", r.rounded);
     }
 
     #[test]
