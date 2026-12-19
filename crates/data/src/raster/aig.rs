@@ -1107,7 +1107,9 @@ mod tests {
     #[test]
     fn a_grid_folder_is_read_whatever_its_name_ends_in() {
         let guard = TempDir::new("rustgis-aig-names");
-        for name in ["rain.json", "rain.geojson", "x.gpkg", "x.gdb", "rain.ctl", "elevation.parquet", "x.zarr", "x.tif"] {
+        for name in
+            ["rain.json", "rain.geojson", "x.gpkg", "x.gdb", "rain.ctl", "elevation.parquet", "x.zarr", "x.tif", "x.jpg", "x.png", "x.pdf"]
+        {
             let dir = guard.0.join(name);
             write_files(&dir, &constant(7), false);
             for (path, how) in [(dir.clone(), "folder"), (dir.join("hdr.adf"), "header")] {

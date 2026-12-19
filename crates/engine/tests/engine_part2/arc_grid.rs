@@ -77,6 +77,17 @@ fn an_arc_info_grid_folder_is_added_by_path_and_reopens() {
     let sources: Vec<_> = s.map().layers.iter().filter_map(|l| l.raster.as_ref().map(|r| r.path.clone().unwrap_or_default())).collect();
     assert!(sources.iter().all(|src| src.ends_with("koppen")), "{sources:?}");
 
+    // A grid folder called like a photo or a PDF is still a grid, with a "layer" given too (ignored, and said).
+    for name in ["scene.jpg", "scene.pdf"] {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_grid(&dir);
+        let result = s.run("layer.addData", &json!({"path": dir, "layer": "1"})).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let layer = s.map().layer(result["layer"].as_u64().unwrap() as u32).unwrap();
+        let r = layer.raster.as_ref().and_then(|r| r.data.as_ref()).unwrap_or_else(|| panic!("{name} is not a raster"));
+        assert_eq!((r.width, r.height, r.value(0, 0, 0)), (4, 2, Some(9.0)), "{name}");
+    }
+
     // A folder without a header stays what it was: no reader.
     let empty = root.join("empty");
     std::fs::create_dir_all(&empty).unwrap();

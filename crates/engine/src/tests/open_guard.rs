@@ -364,6 +364,37 @@ fn open_guard_refuses_an_arc_info_grid_swapped_after_admission_by_either_spellin
     }
 }
 
+/// A grid whose folder is too large to list is asked about, and the folder is bound by either spelling, so a tile
+/// linked into the plugin folder after the user approved is refused as it is opened (`hdr.adf` alone binds only the
+/// files named after it).
+#[cfg(unix)]
+#[test]
+fn open_guard_refuses_a_tile_linked_after_approval_in_a_folder_too_large_to_list_by_either_spelling() {
+    if isolate_process_test(
+        "tests::open_guard::open_guard_refuses_a_tile_linked_after_approval_in_a_folder_too_large_to_list_by_either_spelling",
+    ) {
+        return;
+    }
+    for (test, header) in [("grid-large-folder", false), ("grid-large-header", true)] {
+        let mut s = world();
+        let swap = grid_swap(test);
+        std::fs::remove_file(swap.folder.join("w001001.adf")).unwrap();
+        // More entries than a folder is looked through for (10,000).
+        for i in 0..10_000 {
+            std::fs::create_dir(swap.folder.join(format!("d{i}"))).unwrap();
+        }
+        let path = if header { swap.file.clone() } else { swap.folder.clone() };
+        let call = Call::command("layer.addData", json!({"path": path, "qgisStyle": false}));
+        let scope = assistant(AssistantAccess::Ask);
+        let Outcome::NeedsApproval(approved) = s.review(&scope, &call) else { panic!("{test}: a folder too large to list asks") };
+        std::os::unix::fs::symlink(swap.protected.join("w001001.adf"), swap.folder.join("w001001.adf")).unwrap();
+        let before = s.map().layers.len();
+        let error = s.run_permitted(scope, approved.allow(), &call).map_err(String::from).unwrap_err();
+        assert!(error.contains("w001001.adf is in, or links into, RustGIS's own settings"), "{test}: {error}");
+        assert_eq!(s.map().layers.len(), before);
+    }
+}
+
 /// A guarded run still adds a file nothing swapped.
 #[test]
 fn open_guard_adds_a_file_left_in_place_at_full_access() {

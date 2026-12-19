@@ -2908,8 +2908,9 @@ fn read_file_places(path: &Path) -> Result<Vec<std::path::PathBuf>, super::Unlis
 }
 
 /// The files an Arc/Info grid's read opens: the `.adf` files of its folder (`hdr.adf`, `dblbnd.adf`, the tiles and their
-/// indexes, in whichever case the folder spells them), which the policy checks like a raster's sidecars. The folder is
-/// bound too, so the run checks any other file in it (one made after this listing) as it opens it. It reads at most
+/// indexes, in whichever case the folder spells them), which the policy checks like a raster's sidecars, and the folder
+/// itself, listed as well so that it is bound whichever spelling of the grid was given (`hdr.adf` binds only the files
+/// named after it): the run then checks any other file in it, one made after this listing, as it opens it. It reads at most
 /// `max` names of the folder, never a file's contents, and asks (as [`raster_file_places`] does) for a folder of more
 /// entries.
 fn grid_file_places(dir: &Path, max: usize) -> Result<Vec<std::path::PathBuf>, super::Unlisted> {
@@ -2924,6 +2925,7 @@ fn grid_file_places(dir: &Path, max: usize) -> Result<Vec<std::path::PathBuf>, s
             places.push(dir.join(name));
         }
     }
+    places.push(dir.to_path_buf());
     places.sort();
     Ok(places)
 }
@@ -3247,7 +3249,9 @@ pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
     // A photo: a point in the photo layer (one without a GPS position is named and left out). In the
     // browser `add_photos` asks for an upload, so a JPEG isn't taken for a scan there either. A
     // JPEG with a world file beside it (`.jgw`) is a picture placed by it, a raster (#2075).
-    let photo = !scan && rustgis_data::photo::is_photo_name(path) && !rustgis_data::raster::world::places(Path::new(path));
+    // An Arc/Info grid's folder is a raster whatever its name ends in (`x.jpg`, `x.pdf`): not a photo or a PDF.
+    let grid = rustgis_data::raster::aig::is_grid_path(path);
+    let photo = !grid && !scan && rustgis_data::photo::is_photo_name(path) && !rustgis_data::raster::world::places(Path::new(path));
     // `"scaled"` is for a raster's bands; a Zarr store's are scaled as its attributes say, always.
     // A GeoPackage's feature and raster tables aren't known by name, so `add_source_read` decides
     // after the read.
@@ -3271,13 +3275,13 @@ pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
     }
     if is_raster_path(path) {
         let name = ps(p, "name").map(str::trim).filter(|n| !n.is_empty());
-        let page = super::raster::pdf_page(path, p)?;
+        let page = if grid { None } else { super::raster::pdf_page(path, p)? };
         // An SRTM tile or DTED file has no subdataset or coordinate system to choose: said. Nor
         // has a scan, which has no coordinates.
         let ignored = rustgis_data::raster::elevation_ignores(path, ps(p, "layer"), ps(p, "crs"))
             .or_else(|| super::raster::scan_ignores_crs(p, path, scan));
         // A PDF with layers: a group of them (#3442).
-        if super::raster::wants_pdf_layers(path, p, page.as_deref(), scan)? {
+        if !grid && super::raster::wants_pdf_layers(path, p, page.as_deref(), scan)? {
             return super::raster::add_pdf(s, path, name, page.as_deref(), ignored);
         }
         let crs = super::raster::given_crs(p, path, scan)?;
@@ -4252,15 +4256,20 @@ pub(crate) fn add_data_ahead(p: &Value, preview: bool) -> Option<super::reads::R
         return Some(work);
     }
     let scan = super::raster::wants_scan(p, &path).ok()?;
-    if !scan && rustgis_data::photo::is_photo_name(&path) && !rustgis_data::raster::world::places(Path::new(&path)) {
+    if !rustgis_data::raster::aig::is_grid_path(&path)
+        && !scan
+        && rustgis_data::photo::is_photo_name(&path)
+        && !rustgis_data::raster::world::places(Path::new(&path))
+    {
         return None;
     }
     if is_raster_path(&path) {
         // An Arc/Info grid is read, and its layer reopened, by its folder whichever of its names was given.
         let path = rustgis_data::raster::aig::grid_dir(Path::new(&path)).map_or(path, |dir| dir.display().to_string());
-        // A page that isn't one is refused when the command runs.
-        let page = super::raster::pdf_page(&path, p).ok()?;
-        if super::raster::wants_pdf_layers(&path, p, page.as_deref(), scan).ok()? {
+        // A page that isn't one is refused when the command runs; a grid's folder has none, whatever it is called.
+        let grid = rustgis_data::raster::aig::is_grid_path(&path);
+        let page = if grid { None } else { super::raster::pdf_page(&path, p).ok()? };
+        if !grid && super::raster::wants_pdf_layers(&path, p, page.as_deref(), scan).ok()? {
             let key = super::raster::pdf_key(&path, page.as_deref());
             return Some(ahead(NAME, key, move || super::raster::read_pdf(&path, page.as_deref())));
         }
@@ -12779,8 +12788,15 @@ mod tests {
         }
         let s = Session::new(crate::Project::default());
         let places = |p: serde_json::Value| super::add_data_inputs(&s.input_context(), &p).unwrap();
-        let all =
-            [grid.join("dblbnd.adf"), grid.join("hdr.adf"), grid.join("prj.adf"), grid.join("w001001.adf"), grid.join("w001001x.adf")];
+        // The folder itself, bound with them, then its `.adf` files: by either spelling.
+        let all = [
+            grid.clone(),
+            grid.join("dblbnd.adf"),
+            grid.join("hdr.adf"),
+            grid.join("prj.adf"),
+            grid.join("w001001.adf"),
+            grid.join("w001001x.adf"),
+        ];
         assert_eq!(places(json!({"path": grid})).file_places, Some(all.to_vec()));
         assert_eq!(places(json!({"path": grid, "qgisStyle": false})).file_places, Some(all.to_vec()));
         let header = grid.join("hdr.adf");
@@ -12800,14 +12816,18 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_grid_folder_named_like_parquet_is_prepared_as_a_raster() {
-        let dir = std::env::temp_dir().join(format!("rustgis-grid-ahead-{}", std::process::id())).join("elevation.parquet");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("hdr.adf"), "x").unwrap();
-        let path = dir.display().to_string();
-        let work = super::add_data_ahead(&json!({"path": path}), false).expect("a read is prepared");
-        assert_eq!(work.key(), super::super::raster::read_key(&path, None, false, true, false, None));
-        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+        let root = std::env::temp_dir().join(format!("rustgis-grid-ahead-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // Names that send a file to the Parquet, photo or PDF reading.
+        for name in ["elevation.parquet", "x.jpg", "x.png", "x.pdf"] {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("hdr.adf"), "x").unwrap();
+            let path = dir.display().to_string();
+            let work = super::add_data_ahead(&json!({"path": path, "layer": "1"}), false).expect("a read is prepared");
+            assert_eq!(work.key(), super::super::raster::read_key(&path, None, false, true, false, None), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A native raster's files are it and the files of its base name beside it, each once, in any
