@@ -6,6 +6,7 @@
 //! larger than [`max_samples`]; cloud-optimised GeoTIFFs fall back to their largest overview that
 //! fits.
 
+pub mod aig;
 pub mod ascii;
 pub mod cog;
 pub mod cogwrite;
@@ -2205,6 +2206,11 @@ fn read_path_placing(path: &Path, world: bool, crs: Option<&str>) -> Result<Rast
     if zarr::is_store(path) {
         return zarr::read_dir(path, "", None);
     }
+    // An Arc/Info binary grid: its folder, or its `hdr.adf` (#4633).
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(dir) = aig::grid_dir(path) {
+        return aig::read_dir(&dir);
+    }
     // A File Geodatabase raster dataset (stored in a `.gdb` folder): read through GDAL 3.7+.
     if crate::source::is_gdb_name(&path.to_string_lossy()) {
         #[cfg(not(target_arch = "wasm32"))]
@@ -2685,6 +2691,16 @@ pub fn elevation_ignores(name: &str, subdataset: Option<&str>, crs: Option<&str>
             (true, true) => Some(format!("the \"layer\" and \"crs\" given are ignored: {FIRST}, and {PLACE}")),
             (true, false) => Some(format!("the \"layer\" given is ignored: {FIRST}")),
             (false, true) => Some(format!("the \"crs\" given is ignored: {PLACE}")),
+            (false, false) => None,
+        };
+    }
+    if (given(subdataset) || given(crs)) && aig::is_grid_path(name) {
+        const GRID: &str =
+            "an Arc/Info grid holds one band, and its coordinates are read as WGS 84 longitude/latitude (its prj.adf isn't read yet)";
+        return match (given(subdataset), given(crs)) {
+            (true, true) => Some(format!("the \"layer\" and \"crs\" given are ignored: {GRID}")),
+            (true, false) => Some(format!("the \"layer\" given is ignored: {GRID}")),
+            (false, true) => Some(format!("the \"crs\" given is ignored: {GRID}")),
             (false, false) => None,
         };
     }

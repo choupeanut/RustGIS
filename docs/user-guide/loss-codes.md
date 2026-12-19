@@ -1037,7 +1037,7 @@ The file does not say which coordinate system its coordinates are in, or says on
 
 The output of a GeoLibre tool is taken to be in the coordinate system of the tool's input instead, where that is known.
 
-**Where you see it:** XY Table To Point; reading a Shapefile with an unusable .prj file, GeoPackage, GeoParquet, the output of a GeoLibre tool, PostGIS or SQL Server data, Zarr stores, GrADS grids and point-cloud files.
+**Where you see it:** XY Table To Point; reading a Shapefile with an unusable .prj file, GeoPackage, GeoParquet, the output of a GeoLibre tool, PostGIS or SQL Server data, Zarr stores, GrADS grids, Arc/Info binary grids (their `prj.adf` isn't read) and point-cloud files.
 
 **What to do:** Give the coordinate system the coordinates are in ("crs" when adding the data, or Define Projection).
 
