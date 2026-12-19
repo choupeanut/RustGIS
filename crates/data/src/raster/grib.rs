@@ -840,7 +840,7 @@ fn field_values(
     mask: Option<&[u8]>,
     count: usize,
     uncounted: Uncounted,
-    mut next: impl FnMut() -> Option<f64>,
+    mut next: impl FnMut() -> std::result::Result<Option<f64>, Skip>,
 ) -> std::result::Result<(Vec<f32>, u64, u64), Skip> {
     match mask {
         None if count != points => return Err(Skip::Damaged("a field whose values don't fill its grid".to_string())),
@@ -857,7 +857,8 @@ fn field_values(
         let kept = mask.is_none_or(|bits| bits.get(k / 8).is_some_and(|b| b & (0x80 >> (k % 8)) != 0));
         if kept && left > 0 {
             left -= 1;
-            let Some(wide) = next() else {
+            // An error from the source (a cancelled or damaged stream) stops the fill at once.
+            let Some(wide) = next()? else {
                 out.push(f32::NAN);
                 continue;
             };
@@ -925,7 +926,7 @@ fn unpack_from(
     field_values(at, mask, count, uncounted, || {
         let x = self::bits(data, bit, bits) as f64;
         bit += u64::from(bits);
-        Some(scale(x))
+        Ok(Some(scale(x)))
     })
 }
 
@@ -942,7 +943,7 @@ fn unpack_complex(
     reference(r)?;
     let mut values = packing.values(data, count)?;
     let scale = scaling(r, e, d);
-    let field = field_values(at, mask, count, uncounted, || values.next().map(&scale))?;
+    let field = field_values(at, mask, count, uncounted, || Ok(values.next().map(&scale)))?;
     if values.too_large {
         return Err(Skip::Damaged("differences that add up past any packed value".to_string()));
     }
@@ -961,7 +962,11 @@ fn unpack_ccsds(
     reference(r)?;
     let mut values = packing.values(data, count)?;
     let scale = scaling(r, e, d);
-    let field = field_values(at, mask, count, uncounted, || values.next().map(&scale))?;
+    // A stream that ends damaged or cancelled stops the fill where it is found.
+    let field = field_values(at, mask, count, uncounted, || match values.next() {
+        Some(x) => Ok(Some(scale(x))),
+        None => values.check().map(|()| None),
+    })?;
     values.check()?;
     Ok(field)
 }
@@ -1041,7 +1046,7 @@ fn constant(
     reference(r)?;
     // As in `unpack`: an `R` that isn't 0 divided down to 0 is counted as rounded.
     let v = decimal(d).map(|ten| r / ten).filter(|v| *v != 0.0 || r == 0.0).unwrap_or_else(|| scaled_by(r, 0, d));
-    field_values(at, mask, count, uncounted, || Some(v))
+    field_values(at, mask, count, uncounted, || Ok(Some(v)))
 }
 
 /// `n` bitmap bits set among the first `points`.

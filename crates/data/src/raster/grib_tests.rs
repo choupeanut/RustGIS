@@ -2613,3 +2613,18 @@ fn ccsds_decoding_looks_at_cancel() {
     assert_eq!(decoded.len(), 1, "expected decoding to stop after cancellation");
     assert!(matches!(decoded.first(), Some(Err(Skip::Cancelled))), "expected Skip::Cancelled");
 }
+
+#[test]
+fn field_values_stop_filling_when_the_source_fails() {
+    // A 16-million-point grid whose source reports Cancelled on its third value: the fill ends
+    // there with that error, instead of visiting every remaining point.
+    let grid = Grid { ni: 4096, nj: 4096, lat1: 0.0, lon1: 0.0, lat2: 1.0, lon2: 1.0, dx: 1.0, dy: 1.0, scan: 0, earth: None };
+    let points = grid.ni * grid.nj;
+    let mut asked = 0usize;
+    let out = field_values((points, &grid), None, points, Uncounted::default(), || {
+        asked += 1;
+        if asked == 3 { Err(Skip::Cancelled) } else { Ok(Some(1.0)) }
+    });
+    assert!(matches!(out, Err(Skip::Cancelled)), "expected Skip::Cancelled");
+    assert_eq!(asked, 3, "the fill went on after the source failed");
+}
