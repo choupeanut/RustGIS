@@ -411,7 +411,10 @@ fn open_guard_binds_the_folder_of_a_grid_header_that_cannot_be_listed() {
             let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
         }
     }
-    for (test, header) in [("grid-unlisted-folder", false), ("grid-unlisted-header", true)] {
+    // The header is also tried with a style beside it left on (the default): that must not drop the folder's binding.
+    for (test, header, style) in
+        [("grid-unlisted-folder", false, false), ("grid-unlisted-header", true, false), ("grid-unlisted-header-style", true, true)]
+    {
         let mut s = world();
         let swap = grid_swap(test);
         let _restore = Restore(swap.folder.clone());
@@ -423,7 +426,8 @@ fn open_guard_binds_the_folder_of_a_grid_header_that_cannot_be_listed() {
             return; // Running as root: a folder is listed whatever its permissions.
         }
         let path = if header { swap.file.clone() } else { swap.folder.clone() };
-        let call = Call::command("layer.addData", json!({"path": path, "qgisStyle": false}));
+        let params = if style { json!({"path": path}) } else { json!({"path": path, "qgisStyle": false}) };
+        let call = Call::command("layer.addData", params);
         let scope = assistant(AssistantAccess::Ask);
         let Outcome::NeedsApproval(approved) = s.review(&scope, &call) else { panic!("{test}: a folder that can't be listed asks") };
         let before = s.map().layers.len();

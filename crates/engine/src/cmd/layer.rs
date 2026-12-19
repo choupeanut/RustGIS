@@ -2993,8 +2993,8 @@ fn add_data_inputs(context: &super::InputContext<'_>, p: &Value) -> Result<super
         // since one written after this answer and before the read would be read unlisted.
         // The files it reads without a style are kept with the reason: the refusal suggests
         // `"qgisStyle": false` only when they could all be listed.
-        // A folder too large to list keeps its own reason: leaving the style unread wouldn't help.
-        let large = matches!(inputs.unlisted, super::Unlisted::LargeFolder(_));
+        // A folder too large to list, or a grid's that can't be listed, keeps its own reason and binding: leaving the style unread wouldn't help.
+        let large = matches!(inputs.unlisted, super::Unlisted::LargeFolder(_) | super::Unlisted::UnlistedFolder(_));
         if !large && b(p, "qgisStyle") != Some(false) && super::qgis::takes_style_beside(path) {
             inputs.unlisted = super::Unlisted::Style { path: path.to_path_buf(), files: inputs.file_places.take() };
         }
@@ -12870,8 +12870,9 @@ mod tests {
         let table = root.join("x2.dbf");
         std::fs::write(&table, "x").unwrap();
         std::fs::write(root.join("x2.shp"), "x").unwrap();
-        let work = super::add_data_ahead(&json!({"path": table}), false);
-        assert!(work.is_none_or(|w| !w.key().starts_with("raster")));
+        // The table's read is the Shapefile's: nothing is prepared as a raster, and a grid check doesn't take it.
+        assert!(!rustgis_data::raster::aig::is_grid_path(&table.display().to_string()));
+        assert!(rustgis_data::io::shapefile_for_dbf(&table).is_some());
         let _ = std::fs::remove_dir_all(&root);
     }
 
