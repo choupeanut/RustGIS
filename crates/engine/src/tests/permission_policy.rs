@@ -3869,7 +3869,19 @@ fn changing_the_postgis_connection_invalidates_an_approved_export() {
     let err = s.run_permitted(full.clone(), approved.allow(), &call).unwrap_err();
     assert!(err.contains("changed since you approved it"), "{err}");
 
+    // A keyword connection whose application_name contains `://` still binds its host.
+    s.postgis = Some("host=dev.invalid dbname=gis application_name='https://app.invalid'".into());
+    let approved_kw = pending(&s, &full, &call);
+    s.postgis = Some("host=prod.invalid dbname=gis application_name='https://app.invalid'".into());
+    let err = s.run_permitted(full.clone(), approved_kw.allow(), &call).unwrap_err();
+    assert!(err.contains("changed since you approved it"), "{err}");
+
+    // An unidentifiable connection string is refused rather than bound to a constant fallback.
+    s.postgis = Some("postgresql://user@host.invalid/db@ambiguous".into());
+    assert!(matches!(s.review(&full, &call), Outcome::Refused(ref e) if e.contains("could not be identified")));
+
     // Disconnecting PostGIS does not invalidate unrelated stages in an approved script.
+    s.postgis = Some("host=prod.invalid dbname=gis".into());
     let script = Call::script("pg.disconnect {}\npg.status {}");
     let approved_script = pending(&s, &full, &script);
     let res = s.run_permitted(full, approved_script.allow(), &script).unwrap();

@@ -1157,12 +1157,15 @@ impl<'a> Builder<'a> {
         }
         if n.id() == "pg.exportLayer" {
             if let Some(dsn) = &self.s.postgis {
-                let shown = if dsn.contains("://") {
+                let lower = dsn.trim().to_ascii_lowercase();
+                let shown = if lower.starts_with("postgresql://") || lower.starts_with("postgres://") {
                     rustgis_data::source::pgconn::public_label(dsn)
                 } else {
                     rustgis_data::source::pgconn::public_label(&format!("postgres:{dsn}"))
                 }
-                .unwrap_or_else(|| "PostGIS".to_string());
+                .ok_or_else(|| {
+                    "the active PostGIS connection could not be identified for approval; connect again with pg.connect".to_string()
+                })?;
                 self.charge(&shown)?;
                 n.display.places.push(shown.clone());
                 n.places.push(json!({"postgis": shown}));

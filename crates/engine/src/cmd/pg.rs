@@ -719,15 +719,13 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<Work, String> {
             notes.extend(postgis::saved_dates_notes(&ds.fields, &done.saved, &super::saved_target(&layer.name, &shown)));
             notes.extend(rustgis_data::zm_export_note([ds.as_ref()], &shown));
             notes.extend(super::share::read_notes(&shown, &layer.name, &unreadable));
-            let query_note = super::share::query_export_note(&shown, &layer.name, &query).map(|n| n.english());
-            let refused_notes: Vec<String> = query_note.clone().into_iter().collect();
+            let query_note = super::share::query_export_note(&shown, &layer.name, &query);
+            let refused_notes: Vec<String> = query_note.as_ref().map(|n| n.english()).into_iter().collect();
             let written_target = format!("{label}: {shown}");
             let (name, features, replaced) = (layer.name.clone(), done.features, done.replaced);
             let renamed: Vec<Value> = done.renamed.iter().map(|(from, to)| json!({"from": from, "to": to})).collect();
             let then: super::exports::Then = Box::new(move |s: &mut Session, _: &mut Value| {
-                if let Some(note) = query_note {
-                    s.notify(note, false);
-                }
+                super::share::notify_written_query(s, query_note);
                 let text = match (features, replaced) {
                     (0, _) => format!("{name}: exported to {shown}: no features, the table is empty"),
                     (n, true) => format!("{name}: exported to {shown}, replacing the table that was there: {n} features"),
@@ -882,5 +880,25 @@ mod tests {
         assert!(e.to_string().contains("pg.connect"), "{e}");
         assert_eq!(e.code(), Some(rustgis_data::error::ErrorCode::DatabaseNotConnected), "{e}");
         assert_eq!((s.map().layers.len(), s.undo_depth()), (layers, undo));
+    }
+
+    /// An unreadable definition query keeps its `AssumedNoQuery` loss code through
+    /// `notify_written_query`, while a clean query emits no loss notice.
+    #[test]
+    fn export_query_notice_preserves_assumed_no_query_loss_code() {
+        let mut s = crate::Session::new(crate::Project::default());
+        let bad = rustgis_data::export::QueryReport { filtered: 0, parse_error: Some("bad token".into()) };
+        let mark = s.notice_mark();
+        crate::cmd::share::notify_written_query(&mut s, crate::cmd::share::query_export_note("public.pts", "Points", &bad));
+        assert!(
+            s.notices_since(mark).iter().any(|n| n.loss() == Some(rustgis_data::loss::LossCode::AssumedNoQuery)),
+            "{:?}",
+            s.notices_since(mark).iter().map(|n| (&n.text, n.loss())).collect::<Vec<_>>()
+        );
+        let filtered = rustgis_data::export::QueryReport { filtered: 2, parse_error: None };
+        let mark = s.notice_mark();
+        crate::cmd::share::notify_written_query(&mut s, crate::cmd::share::query_export_note("public.pts", "Points", &filtered));
+        assert_eq!(s.notices_since(mark).len(), 1);
+        assert!(s.notices_since(mark).iter().all(|n| n.loss().is_none()));
     }
 }

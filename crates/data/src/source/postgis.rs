@@ -14,10 +14,9 @@
 mod export;
 pub use export::{ExportTarget, Exported, MAX_NAME_BYTES, check_name, export_columns, export_new_table};
 
-/// Whether two PostgreSQL connections (saved `Database::label()` values or raw DSNs) may address
-/// the same database: same database name and either a shared normalized host/port endpoint or an
-/// ambiguous pair on the same port (a hostname vs an IP address, or a Unix socket vs a host),
-/// failing safe so `replace: true` refuses when identity cannot be proven distinct.
+/// Whether two PostgreSQL connections (saved `Database::label()` values or raw DSNs) address the
+/// same database or an ambiguous hostname-vs-IP or Unix-socket-vs-TCP pair on the same database
+/// name and port. Distinct DNS names are treated as distinct hosts.
 pub fn same_database(a: &str, b: &str) -> bool {
     #[derive(Clone, Debug, PartialEq, Eq)]
     enum HostKind {
