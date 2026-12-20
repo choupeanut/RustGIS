@@ -2411,7 +2411,7 @@ fn jpeg_without_position(path: &str) -> bool {
 /// (it can have gone), and its GPS position is not read a second time.
 fn prepared_as_scan(s: &Session, p: &Value, path: &str) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
-    if let (Ok(page), Ok(crs)) = (super::raster::pdf_page(path, p), super::raster::given_crs(p, path, true)) {
+    if let (Ok(page), Ok(crs)) = (super::raster::pdf_page(path, p), super::raster::given_crs_of_path(p, path, true)) {
         return super::reads::placed_for(s, &super::raster::read_key(path, page.as_deref(), true, scaled(p), !s.in_place_wait, crs));
     }
     let _ = (s, p, path);
@@ -3490,7 +3490,7 @@ pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
         if !grid && super::raster::wants_pdf_layers(path, p, page.as_deref(), scan)? {
             return super::raster::add_pdf(s, path, name, page.as_deref(), ignored);
         }
-        let crs = super::raster::given_crs(p, path, scan)?;
+        let crs = super::raster::given_crs_of_path(p, path, scan)?;
         // An Arc/Info grid is saved with, and read from, its folder, whether its folder or its `hdr.adf` was given, unless the
         // folder wouldn't be read from the header given: then that header.
         let folder = rustgis_data::raster::aig::source_path(Path::new(path)).map(|dir| dir.display().to_string());
@@ -4498,7 +4498,7 @@ pub(crate) fn add_data_ahead(p: &Value, preview: bool) -> Option<super::reads::R
             return Some(ahead(NAME, key, move || super::raster::read_pdf(&path, page.as_deref())));
         }
         let physical = scaled(p);
-        let crs = super::raster::given_crs(p, &path, scan).ok()?.map(str::to_string);
+        let crs = super::raster::given_crs_of_path(p, &path, scan).ok()?.map(str::to_string);
         let key = super::raster::read_key(&path, page.as_deref(), scan, physical, preview, crs.as_deref());
         return Some(ahead(NAME, key, move || super::raster::read_raster(&path, page.as_deref(), scan, physical, preview, crs.as_deref())));
     }
@@ -13382,10 +13382,14 @@ mod tests {
         let key = super::super::raster::read_key(&folder, None, false, true, false, None);
         for path in [&folder, &header] {
             let p = json!({"path": path, "crs": "EPSG:4326"});
-            assert_eq!(super::super::raster::given_crs(&p, path, false), Ok(None), "{path}");
+            assert_eq!(super::super::raster::given_crs_of_path(&p, path, false), Ok(None), "{path}");
             let work = super::add_data_ahead(&p, false).expect("a read is prepared");
             assert_eq!(work.key(), key, "{path}");
         }
+        // Bytes have only a name: an upload called like a grid folder that is here keeps its crs, TIFF or ASCII.
+        let p = json!({"crs": "EPSG:4326"});
+        assert_eq!(super::super::raster::given_crs(&p, &folder, false), Ok(Some("EPSG:4326")));
+        assert_eq!(super::super::raster::given_crs(&p, "dem.tif", false), Ok(Some("EPSG:4326")));
         let _ = std::fs::remove_dir_all(&root);
     }
 

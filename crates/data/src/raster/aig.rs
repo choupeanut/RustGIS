@@ -166,6 +166,7 @@ enum Refused {
 
 const EARLY: Refused = Refused::Corrupt("it ends early");
 const LONG: Refused = Refused::Corrupt("a run is longer than the block");
+const NO_RUN: Refused = Refused::Corrupt("it holds a run of no cells");
 
 fn be32(b: &[u8]) -> i32 {
     <[u8; 4]>::try_from(b).map_or(0, i32::from_be_bytes)
@@ -274,6 +275,11 @@ fn runs(magic: u8, min: i32, body: &[u8], out: &mut [i32]) -> std::result::Resul
             0xDF => (marker, Some(min)),
             _ => (marker, None),
         };
+        // A run of no cells takes input and gives no cells, so the cells decoded wouldn't bound the work a block asks (index
+        // entries may share a payload): refused. (GDAL's loop over such a run does nothing; a writer never makes one.)
+        if count == 0 {
+            return Err(NO_RUN);
+        }
         let span = out.get_mut(filled..filled + count).ok_or(LONG)?;
         match value {
             Some(v) => span.fill(v),
@@ -504,14 +510,15 @@ fn find_file(dir: &Path, name: &str) -> Result<Option<PathBuf>> {
 /// The `hdr.adf` of the grid `path` is: that file when `path` is one (named so in any case), or the one in the
 /// folder `path`, which is looked for by its two usual spellings (`hdr.adf`, `HDR.ADF`) and no other: a few stats,
 /// not a look through the folder, since this decides where Add Data sends a path before any reading is done.
-/// A folder that is a Zarr store ([`super::zarr::is_store`]) is not a grid by its folder, though a file in it named `hdr.adf` is.
+/// A folder that is a Zarr store ([`super::zarr::is_store`]) or a File Geodatabase ([`crate::filegdb::is_geodatabase`]) is not a grid by its folder, though a file in it named `hdr.adf` is.
 /// `None` for anything else, and for a folder that can't be looked into (reading it then says why).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn grid_header(path: &Path) -> Option<PathBuf> {
     if path.is_dir() {
-        // A Zarr store is a Zarr store, whatever else is in its folder: its route (variable, scale) comes first.
+        // A Zarr store or a File Geodatabase is what it is, whatever else is in its folder: its own route (variable and scale,
+        // dataset and layer) comes first.
         let header = ["hdr.adf", "HDR.ADF"].iter().map(|name| path.join(name)).find(|header| header.is_file());
-        return header.filter(|_| !super::zarr::is_store(path));
+        return header.filter(|_| !super::zarr::is_store(path) && !crate::filegdb::is_geodatabase(path));
     }
     let is_header = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("hdr.adf"));
     (is_header && path.is_file()).then(|| path.to_path_buf())
@@ -841,6 +848,34 @@ mod tests {
         };
         let e = long.read(100).unwrap_err().to_string();
         assert_eq!(e, "Arc/Info grid: block 0 of w001001.adf is corrupt (a run is longer than the block)");
+    }
+
+    /// A run of no cells takes input and gives none, so the cells decoded can't bound the work it asks: every run type
+    /// refuses it, though the run after it is a good one.
+    #[test]
+    fn a_run_of_no_cells_is_refused_for_every_run_type() {
+        // (type, what its zero marker is followed by, a good run of the block's 8 cells)
+        let cases: [(u8, &[u8], Vec<u8>); 7] = [
+            (0xDF, &[], vec![8]),
+            (0xD7, &[], [&[8u8][..], &[1; 8]].concat()),
+            (0xCF, &[], [&[8u8][..], &[0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1]].concat()),
+            (0xE0, &[0, 0, 0, 1], vec![8, 0, 0, 0, 1]),
+            (0xF0, &[0, 1], vec![8, 0, 1]),
+            (0xF8, &[1], vec![8, 1]),
+            (0xFC, &[1], vec![8, 1]),
+        ];
+        for (magic, operand, good) in cases {
+            let mut body = vec![0u8];
+            body.extend_from_slice(operand);
+            body.extend_from_slice(&good);
+            let files = Files {
+                hdr: header(1.0, (1, 1, 4, 2), true, 1),
+                bounds: bounds([0.0, 0.0, 4.0, 2.0]),
+                tiles: HashMap::from([((0, 0), tile_files(&[Some(payload(magic, &[0], &body))]))]),
+            };
+            let e = files.read(100).unwrap_err().to_string();
+            assert_eq!(e, "Arc/Info grid: block 0 of w001001.adf is corrupt (it holds a run of no cells)", "type {magic:#x}");
+        }
     }
 
     #[test]
@@ -1198,6 +1233,39 @@ mod tests {
         write_files(&dir, &constant(7), false);
         assert!(is_grid_path(&dir.to_string_lossy()));
         std::fs::write(dir.join("zarr.json"), "{}").unwrap();
+        assert!(!is_grid_path(&dir.to_string_lossy()));
+        assert!(grid_header(&dir).is_none() && source_path(&dir).is_none());
+        assert!(is_grid_path(&dir.join("hdr.adf").to_string_lossy()));
+    }
+
+    /// The reader a caller that can't check a grid's files uses never takes the grid route: in its own dispatch, a folder
+    /// named like a raster is "not a regular file" whatever it holds, however it came to hold it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_reader_for_callers_that_cannot_check_a_grid_never_reads_one() {
+        let guard = TempDir::new("rustgis-aig-nogrid");
+        let dir = guard.0.join("x.tif");
+        write_files(&dir, &constant(7), false);
+        assert_eq!(crate::raster::read_path(&dir).unwrap().value(0, 0, 0), Some(7.0));
+        for e in [
+            crate::raster::read_file_path(&dir).unwrap_err().to_string(),
+            crate::raster::read_file_path_with(&dir, None, None).unwrap_err().to_string(),
+        ] {
+            assert!(e.contains("not a regular file"), "{e}");
+        }
+        // The header on its own is no raster file either (`adf` has no reader there).
+        assert!(crate::raster::read_file_path(&dir.join("hdr.adf")).is_err());
+    }
+
+    /// A File Geodatabase that also holds an `hdr.adf` is a geodatabase by its folder; the header named on its own is a grid.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_file_geodatabase_is_not_a_grid_by_its_folder() {
+        let guard = TempDir::new("rustgis-aig-gdb");
+        let dir = guard.0.join("data.gdb");
+        write_files(&dir, &constant(7), false);
+        assert!(is_grid_path(&dir.to_string_lossy()));
+        std::fs::write(dir.join("a00000001.gdbtable"), "x").unwrap();
         assert!(!is_grid_path(&dir.to_string_lossy()));
         assert!(grid_header(&dir).is_none() && source_path(&dir).is_none());
         assert!(is_grid_path(&dir.join("hdr.adf").to_string_lossy()));

@@ -2194,12 +2194,20 @@ pub fn read_tiff_with_sidecar(file_name: &str, bytes: &[u8], pam: Option<&pam::P
 
 /// [`read_path`], applying a picture's world file when `world` is true.
 fn read_path_placing(path: &Path, world: bool, crs: Option<&str>) -> Result<Raster> {
+    read_path_placing_in(path, world, crs, true)
+}
+
+/// [`read_path_placing`], with or without the Arc/Info grid route (`grids`): a caller that can't check a grid's files
+/// before they are opened asks for none, so a folder is then what it was before that route, whatever it holds.
+fn read_path_placing_in(path: &Path, world: bool, crs: Option<&str>, grids: bool) -> Result<Raster> {
     // An Arc/Info binary grid: its folder, or its `hdr.adf` (#4633). Before any reader chosen by a name's
     // suffix: a folder called `rain.json`, `x.gpkg` or `elevation.parquet` is still a folder holding a grid.
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(read) = aig::read_path(path) {
+    if grids && let Some(read) = aig::read_path(path) {
         return read;
     }
+    #[cfg(target_arch = "wasm32")]
+    let _ = grids;
     // A GeoPackage: its first raster table, as `read_path_with` reads one by name.
     if is_gpkg_name(&path.to_string_lossy()) {
         #[cfg(not(target_arch = "wasm32"))]
@@ -2594,16 +2602,32 @@ pub fn read_path_with(path: &Path, subdataset: Option<&str>, crs: Option<&str>) 
     read_path_with_placing(path, subdataset, crs, true)
 }
 
+/// [`read_path`] for a caller that can't check an Arc/Info grid's files before they are opened (Mosaic Rasters): the
+/// grid route is not taken, in this very dispatch, so a folder is "not a regular file" whatever it holds or gains meanwhile.
+pub fn read_file_path(path: &Path) -> Result<Raster> {
+    read_path_placing_in(path, true, None, false)
+}
+
+/// [`read_path_with`] without the Arc/Info grid route, as [`read_file_path`] (a STAC mosaic's list).
+pub fn read_file_path_with(path: &Path, subdataset: Option<&str>, crs: Option<&str>) -> Result<Raster> {
+    read_path_with_placing_in(path, subdataset, crs, true, false)
+}
+
 /// [`read_path_with`], placing a picture by its world file, and a PDF page by its own coordinates,
 /// when `world` (a scan's reads pass `false`): a Zarr store's variable, a PDF's page or a GDAL
 /// file's subdataset by `subdataset`, else the file as [`read_path_placing`] reads it.
 fn read_path_with_placing(path: &Path, subdataset: Option<&str>, crs: Option<&str>, world: bool) -> Result<Raster> {
+    read_path_with_placing_in(path, subdataset, crs, world, true)
+}
+
+/// [`read_path_with_placing`], with or without the Arc/Info grid route (`grids`, see [`read_path_placing_in`]).
+fn read_path_with_placing_in(path: &Path, subdataset: Option<&str>, crs: Option<&str>, world: bool, grids: bool) -> Result<Raster> {
     // An Arc/Info binary grid's folder or `hdr.adf` is read as one before any name's suffix sends it to another reader
     // (#4633); the layer and coordinate system given are said to be ignored.
     #[cfg(not(target_arch = "wasm32"))]
-    if aig::is_grid_path(&path.to_string_lossy()) {
+    if grids && aig::is_grid_path(&path.to_string_lossy()) {
         let ignored = elevation_ignores(&path.to_string_lossy(), subdataset, crs);
-        let mut r = read_path_placing(path, world, crs)?;
+        let mut r = read_path_placing_in(path, world, crs, grids)?;
         r.lost.extend(ignored);
         return Ok(r);
     }
@@ -2659,7 +2683,7 @@ fn read_path_with_placing(path: &Path, subdataset: Option<&str>, crs: Option<&st
         return read_converted(path, &gdal::convert(path, subdataset, crs)?);
     }
     let ignored = elevation_ignores(&path.to_string_lossy(), subdataset, crs);
-    let mut r = read_path_placing(path, world, crs)?;
+    let mut r = read_path_placing_in(path, world, crs, grids)?;
     r.lost.extend(ignored);
     Ok(r)
 }

@@ -1207,15 +1207,21 @@ pub fn ascii_crs<'a>(p: &'a Value, name: &str) -> Result<Option<&'a str>, String
 /// The explicit CRS of a raster file added by path: an ASCII grid's ([`ascii_crs`]), or a TIFF's not
 /// opened as a scan, which places one whose own system doesn't (#4500).
 pub fn given_crs<'a>(p: &'a Value, name: &str, scan: bool) -> Result<Option<&'a str>, String> {
-    // An Arc/Info grid, named by its folder or its `hdr.adf` (a folder may be called `x.asc` or `x.tif`), takes none: the
-    // same answer for both spellings, so the read made before the command and the command look it up by one key.
-    if raster::aig::is_grid_path(name) {
-        return Ok(None);
-    }
     if raster::is_tiff_name(name) && !scan {
         return crs_text(p);
     }
     ascii_crs(p, name)
+}
+
+/// [`given_crs`] for a file or folder on this computer (`path`): an Arc/Info grid, named by its folder or its `hdr.adf`
+/// (a folder may be called `x.asc` or `x.tif`), takes none, the same answer for both spellings, so the read made before the
+/// command and the command look it up by one key. Bytes (an upload, a download) have only a name, whatever a folder of that name
+/// holds here, and keep [`given_crs`]'s.
+pub fn given_crs_of_path<'a>(p: &'a Value, path: &str, scan: bool) -> Result<Option<&'a str>, String> {
+    if raster::aig::is_grid_path(path) {
+        return Ok(None);
+    }
+    given_crs(p, path, scan)
 }
 
 /// Whether a layer keeps the `"crs"` it was added with to read its file again: not a scan's, which

@@ -3261,12 +3261,9 @@ pub(crate) fn mosaic_rasters_work(s: &Session, p: &Value) -> Result<super::workf
             let r = match input? {
                 MosaicInput::Layer(r) => r,
                 MosaicInput::File(n) => {
-                    // Not a grid's folder that is named like a raster file: its companion files aren't among the inputs the
-                    // policy checks (a mosaic binds only layers), as before the grid reader it is "not a regular file".
-                    if raster::aig::is_grid_path(&n) {
-                        return Err(format!("{n} is not a regular file"));
-                    }
-                    let r = raster::read_path(std::path::Path::new(&n)).map_err(|e| e.with_context(&n))?;
+                    // A grid's folder named like a raster file isn't read: its companion files aren't among the inputs the
+                    // policy checks (a mosaic binds only layers), so the reader is asked for no grid route.
+                    let r = raster::read_file_path(std::path::Path::new(&n)).map_err(|e| e.with_context(&n))?;
                     lost.extend(r.lost.iter().map(|l| (n.clone(), l.clone())));
                     Arc::new(r)
                 }
