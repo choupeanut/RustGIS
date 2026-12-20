@@ -10,9 +10,9 @@
 //! uncompressed. With preprocessing (flag 8), the first block of an interval holds a reference
 //! sample, as it is, and every other value is the mapped difference from the one before it.
 //! Flags 2 and 4 only say how libaec lays its output out in bytes (the values are the same here),
-//! flag 32 pads each interval to a whole octet (between intervals: the octet is skipped where the next
-//! interval's first block starts, never after the last one), flag 1 (signed values) and flag 16 (restricted
-//! code options) are not read.
+//! flag 32 pads each interval to a whole octet of zero bits (between intervals: the skipped bits are
+//! checked to be zero where the next interval's first block starts, never after the last one), flag 1
+//! (signed values) and flag 16 (restricted code options) are not read.
 //!
 //! Bounds: exactly the `count` values the grid says are made, whatever the stream says; a stream
 //! too short for them is refused before anything is decoded or allocated for them
@@ -279,7 +279,10 @@ impl Samples<'_> {
         if self.block_in_rsi >= p.rsi {
             self.block_in_rsi = 0;
             if p.pad {
-                self.pos = self.pos.div_ceil(8).saturating_mul(8);
+                let skip = ((8 - (self.pos % 8)) % 8) as u32;
+                if skip != 0 && self.read(skip)? != 0 {
+                    return Err(Self::broken());
+                }
             }
         }
         self.blocks += 1;
@@ -368,6 +371,7 @@ impl Samples<'_> {
     /// The zero blocks option: a fundamental sequence gives how many blocks of mapped zeros, the
     /// rest of the 64-block segment (or of the interval) for 4.
     fn zero_blocks(&mut self, first: bool) -> Result<(), Skip> {
+        // Code 4 (`fs() + 1` is 5): the rest of the 64-block segment, or of the interval.
         const REST: u64 = 5;
         let p = self.packing;
         let left = (p.rsi - self.block_in_rsi) as u64;

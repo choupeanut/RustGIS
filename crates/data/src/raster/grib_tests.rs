@@ -2371,6 +2371,18 @@ fn ccsds_this_reader_doesnt_read_is_said() {
         assert!(e.contains(&format!("1 field left out: GRIB2 CCSDS packing with {why} (template 5.42), not read yet")), "{e}");
     }
     refused(&Aec::new(33, 8, 2, 8).message(&x, Pick::Raw), "1 field left out: values of 33 bits");
+    // A readable field beside a refused one pins the notice and its LossCode.
+    let mut mixed = Aec::new(8, 8, 2, 8).message(&x, Pick::Auto);
+    mixed.extend(Aec::new(8, 8, 2, 8 | 1).message(&x, Pick::Auto));
+    let r = read_bytes(&mixed, "t").unwrap();
+    assert_eq!(r.bands.len(), 1);
+    assert_eq!(
+        r.lost.iter().filter(|l| !l.contains("sphere")).map(|l| (l.text.as_str(), l.loss)).collect::<Vec<_>>(),
+        [(
+            "1 field left out: GRIB2 CCSDS packing with signed values (template 5.42), not read yet",
+            Some(crate::loss::LossCode::DroppedFeature),
+        )]
+    );
     // Clean input says nothing (`aec_values` fails on any notice but the sphere's).
     aec_values(&Aec::new(8, 8, 2, 8).message(&x, Pick::Auto));
 }
@@ -2464,6 +2476,11 @@ fn ccsds_pads_between_intervals_only() {
     assert_eq!(aec_values(&a.payload(16, &padded)), want);
     // One interval: no octet is skipped after it, so its stream ends where its last block does.
     assert_eq!(aec_values(&a.payload(8, &padded[..2])), [200.0; 8]);
+    // Non-zero bits in the padding before the next interval are refused as damage rather than
+    // silently skipped.
+    let mut bad_pad = padded.clone();
+    bad_pad[1] |= 0x01;
+    refused(&a.payload(16, &bad_pad), "1 field left out: damaged (a damaged CCSDS data section)");
     // The same blocks with no padding between them, as a flag 32 that the writer ignored would
     // leave them: the second starts 3 bits late and the stream ends inside it, said, not zero-filled.
     let mut w = Bits::default();
