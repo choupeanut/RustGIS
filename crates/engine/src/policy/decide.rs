@@ -29,7 +29,12 @@ impl DecisionContext {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let held = super::protected_files::held_place(_node, &self.protected_roots);
-            let passed = matches!(held, Held::No | Held::Unlisted(_));
+            // A file found with the one the call names (a Shapefile's part, the style beside it)
+            // in a protected root keeps the guard, which refuses it as it is opened. When the
+            // named file is itself in one (or can't be resolved), it decides alone, as when its
+            // parts weren't listed: only the user's approval runs it, with no guard, as before.
+            let passed =
+                matches!(held, Held::No | Held::Unlisted(_) | Held::Protected { with: true, .. } | Held::Unresolved { with: true, .. });
             self.seen.borrow_mut().push((super::protected_files::bound(_node), passed));
             held
         }
@@ -52,7 +57,9 @@ impl DecisionContext {
 /// not a second look, so a file swapped after it is still guarded. A step the user approved while
 /// that was so keeps the guard its review fixed (`approved`, [`Node::guard_opens`]), with the
 /// roots as they are now when they can be listed. `None` when the decision didn't check them, or
-/// found one in a root (which only the user's approval runs) or couldn't resolve one.
+/// found the file the call names in a root (which only the user's approval runs, files found with
+/// it included) or couldn't resolve it. Found only with that file, a file in a root keeps the
+/// guard, so an approved run refuses it as it opens it.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn open_guard(
     context: &DecisionContext,
@@ -169,7 +176,7 @@ fn kind<'n>(s: &Session, k: &Kind, node: &'n Node, context: &DecisionContext) ->
                     }
                     (Ask, Why::Level(e))
                 }
-                AgentAccess::CliYes if full_access_asks(node.id()) => (Ask, Why::LogOrSql),
+                AgentAccess::CliYes if full_access_asks(node.id(), !users_project) => (Ask, Why::LogOrSql),
                 AgentAccess::CliYes if e == Files => match context.held(node) {
                     Held::No => runs,
                     held => (Ask, Why::Files(held)),
@@ -200,7 +207,7 @@ fn kind<'n>(s: &Session, k: &Kind, node: &'n Node, context: &DecisionContext) ->
                 Edits => m.has(Permission::Edit),
                 Files => {
                     m.has(Permission::Files)
-                        || (node.id() == "raster.mosaic" && crate::cmd::imagery::mosaic_stays_in_project(s, &node.params))
+                        || s.registry.get(node.id()).and_then(|spec| spec.stays_in_project).is_some_and(|stays| stays(s, &node.params))
                 }
                 Network => m.has(Permission::Network),
                 Plugin => matches!(&node.op, Op::Tool(t) if t.plugin().is_some_and(|p| p.0.manifest.id == m.id)) && m.has(Permission::Edit),
@@ -247,7 +254,7 @@ fn at_level<'n>(s: &Session, access: AssistantAccess, node: &'n Node, context: &
     let by_effect = strictest(node.effects.iter().map(|e| match e {
         Edits | History => (Allow, Why::Runs),
         Files if in_folder => (Allow, Why::Runs),
-        Files | Network | Plugin | Automation if full && !full_access_asks(node.id()) => (Allow, Why::Runs),
+        Files | Network | Plugin | Automation if full && !full_access_asks(node.id(), private_project) => (Allow, Why::Runs),
         Files | Network if full => (Ask, Why::LogOrSql),
         Reserved if full && full_access_runs(node.id()) => (Allow, Why::Runs),
         Files | Network => (Remember, Why::Level(e)),
@@ -265,7 +272,7 @@ fn at_level<'n>(s: &Session, access: AssistantAccess, node: &'n Node, context: &
         return by_effect;
     }
     if (full || folder.is_some()) && node.effects.contains(Files) && !node.effects.contains(Unreviewed) {
-        if full_access_asks(node.id()) {
+        if full_access_asks(node.id(), private_project) {
             // Its files are still checked, so a run the user approves keeps the guard on them (#4005).
             context.check_for_guard(node);
             return (Ask, Why::LogOrSql);
@@ -375,10 +382,6 @@ fn why_text(why: Why<'_>, (yourself, full_level): (&str, &str)) -> String {
         Why::LogOrSql => {
             format!("it writes the command log or saved sources, or runs SQL whose files can't be listed before it runs; {yourself}")
         }
-        Why::Files(Held::Unlisted(Unlisted::Style { path, files: Some(_) })) => format!(
-            "a QGIS style (.qml) beside {} would be read too, and the pictures a style names may be anywhere on this computer; add it with \"qgisStyle\": false to leave the style unread",
-            path.display()
-        ),
         Why::Files(Held::Unlisted(Unlisted::Replaces(path))) => {
             format!("{} already exists and isn't the open project's file; save to a new file, or {yourself}", path.display())
         }
@@ -387,10 +390,10 @@ fn why_text(why: Why<'_>, (yourself, full_level): (&str, &str)) -> String {
         }
         Why::Files(Held::Unlisted(Unlisted::Refused(refused))) => refused.clone(),
         Why::Files(Held::Unlisted(Unlisted::LargeFolder(dir))) => format!(
-            "{} has too many entries for RustGIS to list a raster's companion files (world file, .aux.xml, .prj) before it runs; move the raster and its companion files to a smaller folder, or {yourself}",
+            "{} has too many entries for RustGIS to list a file's companion files (a raster's world file, .aux.xml and .prj, a Shapefile's .shx, .dbf and .prj) before it runs; move the file and its companion files to a smaller folder, or {yourself}",
             dir.display()
         ),
-        Why::Files(Held::No | Held::Unlisted(Unlisted::Unknown | Unlisted::UnlistedFolder(_) | Unlisted::Style { .. })) => {
+        Why::Files(Held::No | Held::Unlisted(Unlisted::Unknown | Unlisted::UnlistedFolder(_))) => {
             format!("RustGIS can't list every file it would read or write before it runs; {yourself}")
         }
         Why::Files(Held::UnknownRoots) => {
@@ -454,12 +457,14 @@ fn refusal(s: &Session, k: &Kind, n: &Node) -> String {
 }
 
 /// File effects targeting the log or settings, or SQL whose sources cannot be inferred from
-/// a database parameter.
-fn full_access_asks(id: &str) -> bool {
+/// a database parameter. The session script reads the log too, but in an agent's own session (a
+/// standalone server's, `private`) the log holds only the agent's commands: there it is an
+/// ordinary file command.
+fn full_access_asks(id: &str, private: bool) -> bool {
     matches!(
         id,
         "project.log" | "project.exportLog" | "sources.save" | "sources.favourite" | "sources.remove" | "sql.query" | "layer.addSql"
-    )
+    ) || (id == "project.sessionScript" && !private)
 }
 
 /// The `Reserved` commands the assistant's Full access runs without asking: they work with data,
@@ -509,8 +514,6 @@ mod tests {
     #[test]
     fn decide_refusal_text_names_each_reason() {
         let path = std::path::Path::new("C:/data/dem.tif");
-        let style = Unlisted::Style { path: path.into(), files: Some(vec![path.into()]) };
-        let unlistable_style = Unlisted::Style { path: path.into(), files: None };
         let replaces = Unlisted::Replaces(path.into());
         let unchecked = Unlisted::Unchecked(path.into());
         let large = Unlisted::LargeFolder("C:/data".into());
@@ -529,13 +532,11 @@ mod tests {
             (Why::Connection, "saved connections, sign-ins or keys"),
             (Why::LogOrSql, "the command log or saved sources, or runs SQL"),
             (Why::Files(Held::Unlisted(&Unlisted::Unknown)), "can't list every file it would read or write"),
-            (Why::Files(Held::Unlisted(&style)), "add it with \"qgisStyle\": false"),
-            (Why::Files(Held::Unlisted(&unlistable_style)), "can't list every file it would read or write"),
             (Why::Files(Held::Unlisted(&replaces)), "dem.tif already exists and isn't the open project's file"),
             (Why::Files(Held::Unlisted(&unchecked)), "couldn't check C:/data/dem.tif against the open project's file"),
             (Why::Files(Held::Unlisted(&refused)), "this project hasn't been saved yet; use Save As (project.saveAs with a path)"),
             (Why::Files(Held::Unlisted(&unreadable)), "can't list every file it would read or write"),
-            (Why::Files(Held::Unlisted(&large)), "C:/data has too many entries for RustGIS to list a raster's companion files"),
+            (Why::Files(Held::Unlisted(&large)), "C:/data has too many entries for RustGIS to list a file's companion files"),
             (Why::Files(Held::UnknownRoots), "couldn't list its own settings and plugin folders"),
             (Why::Files(Held::Protected { path, with: false }), "C:/data/dem.tif is in, or links into, RustGIS's own settings"),
             (Why::Files(Held::Protected { path, with: true }), "a file it reads or writes with C:/data/dem.tif is in, or links into"),
@@ -546,7 +547,6 @@ mod tests {
             "asks you first",
             "reserved to you",
             "already exists",
-            "qgisStyle",
             "is in, or links into",
             "couldn't resolve",
             "can't list every file",

@@ -45,6 +45,10 @@ pub(crate) fn mosaic_work(_: &Session, p: &Value) -> Result<Work, String> {
     #[cfg(not(target_arch = "wasm32"))]
     Ok(Box::new(move || {
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        // The list is a file: a folder (an Arc/Info grid's, named like a list) is not read, as before the grid reader.
+        if rustgis_data::raster::aig::is_grid_path(&path) {
+            return Err(format!("{path} is not a regular file"));
+        }
         // Absolute, as a raster file's path is kept, so a project saved elsewhere finds the list.
         let path = std::path::absolute(&path).map(|p| p.display().to_string()).unwrap_or(path);
         let mut raster =

@@ -2588,6 +2588,114 @@ fn unknown_params_are_said() {
     assert!(said.len() < 500 && said.contains("995 more"), "{said}");
 }
 
+/// A model's call with a key the command or tool doesn't read is refused and changes nothing, at
+/// any access level; a script's lines are checked whole before line 1 runs, so an earlier file
+/// write or Undo never runs. Saved tasks and the user's own scripts still run without the key and
+/// say so.
+#[test]
+fn a_models_unknown_params_are_refused() {
+    use rustgis_engine::policy::{AgentAccess, AssistantAccess, Call, Effects, Outcome, Revocation, Scope};
+    struct Live;
+    impl Revocation for Live {
+        fn allows(&self, _: Effects) -> bool {
+            true
+        }
+    }
+    let live = || std::sync::Arc::new(Live);
+    let mut s = world();
+    let order = |s: &Session| s.map().layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
+    let (before, depth, layers) = (order(&s), s.undo_depth(), s.map().layers.len());
+    let move_down = Call::command("layer.moveDown", json!({"layer": "Cities", "steps": 13}));
+    let dir = std::env::temp_dir().join(format!("rustgis-strict-keys-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let saved = dir.join("should-not-write.rgis");
+    let script =
+        format!("project.saveAs {}\nlayer.rename {{\"layer\": \"Rivers\", \"name\": \"Streams\", \"colour\": 1}}", json!({"path": saved}));
+    let batch = Call::command("gp.batch", json!({"tool": "buffer", "inputs": ["Cities"], "params": {"distance": 20, "unit": "Miles"}}));
+    // One that would ask before an edit or file write is refused before it would ask.
+    let review = Scope::agent(AgentAccess::Review, false, "strict-review", None, live());
+    assert!(matches!(s.review(&review, &move_down), Outcome::Refused(why) if why.contains("doesn't read 'steps'")));
+    assert!(matches!(
+        s.review(&review, &Call::script(&script)),
+        Outcome::Refused(why) if why.contains("line 2") && why.contains("layer.rename doesn't read 'colour'")
+    ));
+    assert!(matches!(
+        s.review(&review, &batch),
+        Outcome::Refused(why) if why.contains("Buffer doesn't read 'unit'")
+    ));
+    let ask_assistant = Scope::assistant(6, live()).with_access(AssistantAccess::Ask);
+    let script_cmd = Call::command("script.run", json!({"script": &script}));
+    assert!(matches!(
+        s.review(&ask_assistant, &script_cmd),
+        Outcome::Refused(why) if why.contains("line 2") && why.contains("layer.rename doesn't read 'colour'")
+    ));
+    let full_assistant_script = Scope::assistant(6, live()).with_access(AssistantAccess::Full);
+    let e = s.run_scoped(full_assistant_script, &script_cmd).unwrap_err().to_string();
+    assert!(e.contains("line 2") && e.contains("layer.rename doesn't read 'colour'"), "{e}");
+    assert!(!saved.exists(), "script.run line 1 wrote {} before line 2 was refused", saved.display());
+    let scopes = [
+        Scope::agent(AgentAccess::Full, false, "strict", None, live()),
+        Scope::agent(AgentAccess::Level(AssistantAccess::Full), true, "strict-relay", None, live()),
+        Scope::assistant(7, live()).with_access(AssistantAccess::Full),
+    ];
+    for scope in scopes {
+        // Refused before anyone would be asked about it.
+        let Outcome::Refused(why) = s.review(&scope, &move_down) else { panic!("not refused in review") };
+        assert!(why.contains("doesn't read 'steps'") && why.contains("its parameters:"), "{why}");
+        let e = s.run_scoped(scope.clone(), &move_down).unwrap_err().to_string();
+        assert!(e.starts_with("[error.invalid-parameter] layer.moveDown doesn't read 'steps', so nothing was run"), "{e}");
+        assert!(e.contains("its parameters: {"), "{e}");
+        // A script is checked whole before line 1 runs: the file on line 1 is never written.
+        let Outcome::Refused(why) = s.review(&scope, &Call::script(&script)) else { panic!("script not refused in review") };
+        assert!(why.contains("line 2") && why.contains("layer.rename doesn't read 'colour'"), "{why}");
+        let e = s.run_scoped(scope.clone(), &Call::script(&script)).unwrap_err().to_string();
+        assert!(e.contains("line 2") && e.contains("layer.rename doesn't read 'colour'"), "{e}");
+        assert!(!saved.exists(), "line 1 wrote {} before line 2 was refused", saved.display());
+        // A batch tool run with an unread tool key is refused before it runs.
+        let Outcome::Refused(why) = s.review(&scope, &batch) else { panic!("batch not refused in review") };
+        assert!(why.contains("Buffer doesn't read 'unit'"), "{why}");
+        let e = s.run_scoped(scope.clone(), &batch).unwrap_err().to_string();
+        assert!(e.contains("Buffer doesn't read 'unit', so nothing was run; its parameters: input, distance, units"), "{e}");
+        // A tool's parameter it doesn't read: no buffer is made in kilometers.
+        let buffer = Call::tool("buffer", json!({"input": "Cities", "distance": 20, "unit": "Miles"}));
+        let e = s.run_scoped(scope, &buffer).unwrap_err().to_string();
+        assert!(e.contains("Buffer doesn't read 'unit', so nothing was run; its parameters: input, distance, units"), "{e}");
+        assert_eq!((order(&s), s.undo_depth(), s.map().layers.len()), (before.clone(), depth, layers));
+    }
+    // Line 1 edit.undo + line 2 unread key leaves both Undo and Redo untouched.
+    s.run("layer.moveDown", &json!({"layer": "Cities"})).unwrap();
+    let (depth_after_edit, redo_before) = (s.undo_depth(), s.redo_label());
+    let undo_script = "edit.undo {}\nlayer.rename {\"layer\": \"Rivers\", \"name\": \"Streams\", \"colour\": 1}";
+    let full_agent = Scope::agent(AgentAccess::Full, false, "strict-undo", None, live());
+    let e = s.run_scoped(full_agent, &Call::script(undo_script)).unwrap_err().to_string();
+    assert!(e.contains("line 2") && e.contains("layer.rename doesn't read 'colour'"), "{e}");
+    assert_eq!((s.undo_depth(), s.redo_label()), (depth_after_edit, redo_before));
+    // A trusted user-authored task whose step runs script.run keeps warning behaviour, even when
+    // started by a Full Assistant.
+    s.run(
+        "task.new",
+        &json!({
+            "name": "Saved rename",
+            "steps": [{"title": "Run", "command": "script.run", "params": {"script": "layer.rename {\"layer\": \"Rivers\", \"name\": \"Streams\", \"colour\": 1}"}}]
+        }),
+    )
+    .unwrap();
+    let mark = s.notice_mark();
+    let full_assistant = Scope::assistant(8, live()).with_access(AssistantAccess::Full);
+    s.run_scoped(full_assistant, &Call::command("task.run", json!({"task": "Saved rename"}))).unwrap();
+    let said: Vec<&str> = s.notices_since(mark).iter().map(|n| n.text.as_str()).collect();
+    assert!(said.contains(&"layer.rename ignores 'colour' (it reads layer, name)"), "{said:?}");
+    assert!(s.map().layer_by_name("Streams").is_some());
+    // The user's own script runs its line without the key, and says so.
+    let mark = s.notice_mark();
+    s.run("script.run", &json!({"script": "layer.rename {\"layer\": \"Streams\", \"name\": \"Rivers\", \"colour\": 1}"})).unwrap();
+    let said: Vec<&str> = s.notices_since(mark).iter().map(|n| n.text.as_str()).collect();
+    assert!(said.contains(&"layer.rename ignores 'colour' (it reads layer, name)"), "{said:?}");
+    assert!(s.map().layer_by_name("Rivers").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A GeometryCollection of several members is refused by what is wrong with it.
 #[test]
 fn a_geometry_collection_of_several_is_refused_as_such() {
@@ -14478,7 +14586,12 @@ fn dbf_encoding_rejects_values_of_the_wrong_type() {
 fn a_qgis_style_given_with_a_files_contents_is_applied_to_its_layers() {
     use base64::Engine;
     let points = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"n":1},"geometry":{"type":"Point","coordinates":[8.5,47.4]}}]}"#;
-    let qml = r#"<qgis version="3.40.0"><layerOpacity>0.4</layerOpacity><renderer-v2 type="singleSymbol"><symbols><symbol type="marker" name="0"><layer class="SvgMarker"><Option type="Map"><Option name="name" value="/etc/hostname" type="QString"/></Option></layer></symbol></symbols></renderer-v2></qgis>"#;
+    let marker =
+        r#"<layer class="SvgMarker"><Option type="Map"><Option name="name" value="/etc/hostname" type="QString"/></Option></layer>"#;
+    let qml = format!(
+        r#"<qgis version="3.40.0"><layerOpacity>0.4</layerOpacity><renderer-v2 type="singleSymbol"><symbols><symbol type="marker" name="0">{marker}{marker}</symbol></symbols></renderer-v2></qgis>"#
+    );
+    let code = rustgis_data::loss::LossCode::DroppedMarkerPicture;
     let transparency = |s: &Session, r: &Value| s.map().layer(r["layer"].as_u64().unwrap() as u32).map(|l| l.transparency);
 
     let mut s = new_session(rustgis_engine::Project::default());
@@ -14490,6 +14603,12 @@ fn a_qgis_style_given_with_a_files_contents_is_applied_to_its_layers() {
     assert_eq!(r["qgisStyle"]["file"], "sites.qml", "{r}");
     let notes = serde_json::to_string(&r["qgisStyle"]["notes"]).unwrap();
     assert!(notes.contains("reads only images embedded in it"), "{notes}");
+    assert_eq!(r["qgisStyle"]["notes"][0]["loss"], code.spec().id, "{r}");
+    assert_eq!(r["qgisStyle"]["notes"][0]["count"], 2, "{r}");
+    assert!(s.losses_given().iter().any(|(given, _)| *given == code), "{:?}", s.losses_given());
+    let losses: Vec<_> = s.notices_since(mark).iter().filter(|notice| notice.loss() == Some(code)).collect();
+    assert_eq!(losses.len(), 1, "{losses:?}");
+    assert!(losses[0].text.contains("count 2"), "{}", losses[0].text);
     let said: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
     assert!(said.iter().any(|t| t.contains("Applied the QGIS style beside the file (sites.qml) to sites")), "{said:?}");
     s.run("edit.undo", &Value::Null).unwrap();
@@ -14501,6 +14620,17 @@ fn a_qgis_style_given_with_a_files_contents_is_applied_to_its_layers() {
     let r = s.run("layer.addDataBytes", &json!({"fileName": "sites.geojson", "data": data, "qgisStyleText": qml})).unwrap();
     assert_eq!(transparency(&s, &r), Some(60.0));
     assert_eq!(r["qgisStyle"]["file"], "sites.qml", "{r}");
+    assert_eq!(r["qgisStyle"]["notes"][0]["loss"], code.spec().id, "{r}");
+    assert!(s.losses_given().iter().any(|(given, _)| *given == code), "{:?}", s.losses_given());
+
+    // Embedded in the style, the same picture needs no file or folder and gives no picture loss.
+    let svg = base64::engine::general_purpose::STANDARD
+        .encode(r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 4"><rect width="8" height="4" fill="#c81e1e"/></svg>"##);
+    let embedded = qml.replace("/etc/hostname", &format!("base64:{svg}"));
+    let mut s = new_session(rustgis_engine::Project::default());
+    let r = s.run("layer.addDataText", &json!({"fileName": "sites.geojson", "text": points, "qgisStyleText": embedded})).unwrap();
+    assert!(r["qgisStyle"]["notes"].as_array().is_some_and(|notes| notes.iter().all(|note| note["loss"] != code.spec().id)), "{r}");
+    assert!(!s.losses_given().iter().any(|(given, _)| *given == code), "{:?}", s.losses_given());
 
     // One that doesn't read: the layer as it is, and that said.
     let mut s = new_session(rustgis_engine::Project::default());
@@ -14533,17 +14663,47 @@ fn a_qgis_style_beside_a_raster_it_doesnt_fit_is_noted_not_applied() {
     std::fs::write(&file, "ncols 2\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 1\nNODATA_value -9999\n1 2\n3 4\n").unwrap();
     std::fs::write(
         dir.join("grid.qml"),
-        r#"<qgis version="4.2.3" layerType="Raster"><pipe><rasterrenderer type="singlebandgray" grayBand="5"/></pipe><layerOpacity>0.2</layerOpacity></qgis>"#,
+        r#"<qgis version="4.2.3" layerType="Raster"><renderer-v2 type="singleSymbol"><symbols><symbol type="marker" name="0"><layer class="SvgMarker"><Option type="Map"><Option name="name" value="missing.svg"/></Option></layer></symbol></symbols></renderer-v2><pipe><rasterrenderer type="singlebandgray" grayBand="5"/></pipe><layerOpacity>0.2</layerOpacity></qgis>"#,
     )
     .unwrap();
     let mut s = new_session(rustgis_engine::Project::default());
     let mark = s.notice_mark();
     let r = s.run("layer.addData", &json!({"path": file.display().to_string()})).unwrap();
     let l = s.map().layers.iter().find(|l| l.raster.is_some()).unwrap();
+    let layer_id = l.id;
     assert_eq!(l.transparency, 0.0, "the raster is left as it was, its opacity too");
     assert!(serde_json::to_string(&r["qgisStyle"]["notes"]).unwrap().contains("band 5 of a raster with 1"), "{r}");
+    let picture_codes = [rustgis_data::loss::LossCode::DroppedMarkerPicture, rustgis_data::loss::LossCode::DroppedStylePicture];
+    assert!(
+        r["qgisStyle"]["notes"]
+            .as_array()
+            .is_some_and(|notes| notes.iter().all(|note| picture_codes.iter().all(|code| note["loss"] != code.spec().id))),
+        "{r}"
+    );
+    assert!(s.losses_given().iter().all(|(given, _)| !picture_codes.contains(given)), "{:?}", s.losses_given());
     let said: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
     assert!(!said.iter().any(|t| t.contains("Applied the QGIS style beside the file")), "{said:?}");
+
+    // Importing a vector style onto the raster likewise applies none of its symbols. The skipped
+    // note says that; the picture parsed for those symbols was not lost from the raster.
+    std::fs::write(
+        dir.join("vector.qml"),
+        r#"<qgis version="4.2.3"><renderer-v2 type="singleSymbol"><symbols><symbol type="marker" name="0"><layer class="SvgMarker"><Option type="Map"><Option name="name" value="missing.svg"/></Option></layer></symbol></symbols></renderer-v2></qgis>"#,
+    )
+    .unwrap();
+    let imported = s.run("style.importQgis", &json!({"layer": layer_id, "path": dir.join("vector.qml").display().to_string()})).unwrap();
+    assert!(
+        imported["notes"].as_array().is_some_and(|notes| {
+            notes.iter().any(|note| note["text"].as_str().is_some_and(|text| text.contains("feature layer's symbols")))
+                && notes.iter().all(|note| picture_codes.iter().all(|code| note["loss"] != code.spec().id))
+        }),
+        "{imported}"
+    );
+    // A graphics layer keeps each graphic's own symbol, so it lost no picture either.
+    s.run("graphics.add", &json!({"shape": "point", "points": [[0, 45]]})).unwrap();
+    let graphics = s.map().layers.iter().find(|l| l.graphics).map(|l| l.id).unwrap();
+    s.run("style.importQgis", &json!({"layer": graphics, "path": dir.join("vector.qml").display().to_string()})).unwrap();
+    assert!(s.losses_given().iter().all(|(given, _)| !picture_codes.contains(given)), "{:?}", s.losses_given());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

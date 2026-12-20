@@ -14,11 +14,13 @@
 //! [`tool`] and run by [`run`] like the rest.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+pub(crate) mod apart;
 pub mod attribute_join;
 pub mod control;
 pub mod convert;
 pub mod density;
 pub mod dggs;
+pub mod findings;
 pub mod geodesic;
 pub mod georef;
 mod join;
@@ -86,6 +88,8 @@ pub enum ParamKind {
     PolygonLayer,
     /// A point layer.
     PointLayer,
+    /// A line layer (#2643).
+    LineLayer,
     /// A field of the associated input (the longest `<input>_` name prefix, else the first layer).
     Field,
     /// Several field names entered as text, with suggestions from the associated input (tools
@@ -195,6 +199,9 @@ pub struct ToolResult {
     /// Losses identified by the producer. Consumers that display plain text read both
     /// `messages` and the text of these losses.
     pub losses: Vec<rustgis_data::loss::LossMessage>,
+    /// What a check found, feature by feature, for the session to keep beside the layer it
+    /// checked (Check Geometry's). `None` for every other tool.
+    pub findings: Option<Box<findings::GeometryFindings>>,
 }
 
 /// Access to the map's layers by name.
@@ -226,6 +233,12 @@ pub trait Inputs {
     /// The rows of a layer a tool reads: its selection, and the features its definition query
     /// keeps. Empty means every row.
     fn selection(&self, layer: &str) -> &[usize];
+    /// The rows of a layer a tool told to read every feature whatever is selected reads (Check
+    /// Geometry's `selectedOnly: false`): those its definition query keeps. Empty means every row,
+    /// as where there is no definition query.
+    fn query_rows(&self, _layer: &str) -> &[usize] {
+        &[]
+    }
     /// A layer read a piece at a time rather than whole, for a tool that keeps none of its
     /// features once it is done with them (Clip's input): each piece in turn, every row of it, in
     /// the layer's order and the system the run works in, to `visit`; [`Inputs::dataset`] then
@@ -607,6 +620,15 @@ pub fn published_tools() -> impl Iterator<Item = &'static ToolSpec> {
     TOOLS.iter().chain(external)
 }
 
+/// The "; did you mean …?" ending for a tool name that no published tool has: up to three
+/// published tools closest to it by id and name, or nothing when none is close. Text only:
+/// nothing runs in place of the tool asked for.
+pub fn tool_suggestions(name: &str) -> String {
+    let tools: Vec<&ToolSpec> = published_tools().collect();
+    let ids = rustgis_data::suggest::closest(name, tools.iter().map(|t| (t.id, t.name)), rustgis_data::suggest::MAX);
+    rustgis_data::suggest::did_you_mean(&ids, "")
+}
+
 /// Resolves only published schemas and captures the same publication's runner and generation.
 /// IDs precede names; builtin display names, then a built-in tool's former name
 /// ([`FORMER_NAMES`]), precede external display names. Missing publication
@@ -947,8 +969,10 @@ fn pole_loop_note(spec: &ToolSpec, inputs: &dyn Inputs, p: &Value, read: impl Fn
     // `None` for all of them.
     let mut reads: Vec<(&rustgis_data::Dataset, Option<Vec<usize>>, Option<(usize, usize)>)> = Vec::new();
     let (mut layers, mut rings, mut features) = (Vec::new(), 0usize, 0usize);
-    let params =
-        spec.params.iter().filter(|param| matches!(param.kind, ParamKind::Layer | ParamKind::PolygonLayer | ParamKind::VectorLayer));
+    let params = spec
+        .params
+        .iter()
+        .filter(|param| matches!(param.kind, ParamKind::Layer | ParamKind::PolygonLayer | ParamKind::LineLayer | ParamKind::VectorLayer));
     for param in params {
         let Some(name) = p.get(param.name).and_then(Value::as_str) else { continue };
         let Some(ds) = inputs.dataset(name) else { continue };
@@ -1007,11 +1031,12 @@ fn validate_pole_inputs(spec: &ToolSpec, inputs: &dyn Inputs, p: &Value) -> Resu
             | "spatialJoin"
             | "selectByLocation"
     ) {
-        for param in spec
-            .params
-            .iter()
-            .filter(|p| matches!(p.kind, ParamKind::Layer | ParamKind::PolygonLayer | ParamKind::PointLayer | ParamKind::VectorLayer))
-        {
+        for param in spec.params.iter().filter(|p| {
+            matches!(
+                p.kind,
+                ParamKind::Layer | ParamKind::PolygonLayer | ParamKind::PointLayer | ParamKind::LineLayer | ParamKind::VectorLayer
+            )
+        }) {
             if let Some(name) = p.get(param.name).and_then(Value::as_str)
                 && let Some(ds) = inputs.dataset(name)
             {

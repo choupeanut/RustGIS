@@ -219,7 +219,14 @@ fn search(s: &mut Session, p: &Value) -> CmdResult {
                 Ok(fetched) => (fetched, true),
                 Err(e) => {
                     let url = crate::service_logins::fetch_url(anonymous, &stac::search_url(&api, &search).map_err(|_| e.clone())?);
-                    (crate::render::rustgis_tiles::cache::download_blocking_with_origin(&url).map_err(|_| e)?, false)
+                    // The POST's error is said, unless asking again by address says the network's
+                    // cause (#4972): then the server wasn't reached either way.
+                    let got = crate::render::rustgis_tiles::cache::download_blocking_with_origin(&url);
+                    let network = |again: &str| {
+                        use rustgis_data::error::ErrorCode;
+                        matches!(ErrorCode::from_message(again), Some(ErrorCode::NetworkTimeout | ErrorCode::NetworkUnreachable))
+                    };
+                    (got.map_err(|again| if network(&again) { again } else { e })?, false)
                 }
             }
         } else {
@@ -395,6 +402,9 @@ fn add_asset(s: &mut Session, p: &Value) -> CmdResult {
     let href = stac::sign_blocking(&href, i.signs_with_planetary_computer())?;
     let mut add = json!({"url": href, "name": name});
     // This value comes from the freshly fetched item (or a conservative JSON parser), never a caller's reach claim.
+    if i.origin_reach == crate::render::rustgis_tiles::address::Reach::Forbidden {
+        return Err("this STAC item's origin is forbidden from fetching assets".into());
+    }
     if i.origin_reach == crate::render::rustgis_tiles::address::Reach::Public {
         add["fromDocument"] = json!(true);
     }

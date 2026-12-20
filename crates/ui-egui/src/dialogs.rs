@@ -131,6 +131,10 @@ pub struct Dialogs {
     pub list: Vec<String>,
     /// The database or GeoPackage file whose tables were last listed.
     pub listed: Option<String>,
+    /// The package whose tables are being listed off the frame (#4650), and where its own answer
+    /// lands: a newer listing replaces it, so an older one's answer is never taken for it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub listing: Option<(String, crate::Slot<crate::Landed>)>,
     /// Add Delimited Text's file, picked before the dialog opens.
     pub csv: Option<CsvFile>,
     /// Explicit column selections survive coordinate-system changes, including a pick of None.
@@ -149,6 +153,7 @@ pub struct Dialogs {
 }
 
 /// A file picked for Add Delimited Text.
+#[derive(Clone)]
 pub struct CsvFile {
     pub name: String,
     pub source: CsvSource,
@@ -156,9 +161,71 @@ pub struct CsvFile {
 
 /// Where a file picked for Add Delimited Text is: on disk, or (in the browser) its bytes, kept
 /// until it is added.
+#[derive(Clone)]
 pub enum CsvSource {
     Path(String),
     Bytes(Vec<u8>),
+}
+
+/// Saved Add Delimited Text dialog inputs carried across a desktop background `readjob` so a
+/// failed read restores the file, explicit column picks, coordinate system, and separator.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+pub(crate) struct CsvRetry {
+    opened: u64,
+    file: CsvFile,
+    a: String,
+    b: String,
+    c: String,
+    text: String,
+    mode: &'static str,
+    list: Vec<String>,
+    csv_picked: bool,
+}
+
+/// Handles completion of a desktop Add Delimited Text `readjob`: remembers a valid CRS on success,
+/// and restores the dialog with its file, picks, and error on failure (never on Cancel or after a
+/// project switch, and never overwriting a newer dialog).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn csv_add_landed(app: &mut RustGisApp, retry: CsvRetry, result: crate::Landed) {
+    match result {
+        crate::Landed::Ran(Ok(_)) => {
+            app.remember_crs_if_listed(retry.text.trim());
+        }
+        crate::Landed::Ran(Err(e)) => {
+            // Command failures are already recorded as session notices by `run_with_prepared_inner`
+            // (`command_failed`), so declining to overwrite another open dialog never drops the error silently.
+            if app.dialogs.open.is_none() {
+                app.dialogs.replace_with(Dialogs {
+                    open: Some("addCsv"),
+                    csv: Some(retry.file),
+                    a: retry.a,
+                    b: retry.b,
+                    c: retry.c,
+                    text: retry.text,
+                    mode: retry.mode,
+                    list: retry.list,
+                    csv_picked: retry.csv_picked,
+                    csv_crs_dirty: false,
+                    error: Some(e),
+                    reset_collapse: true,
+                    ..Dialogs::default()
+                });
+            } else if app.dialogs.open == Some("addCsv") && app.dialogs.opened == retry.opened {
+                app.dialogs.csv = Some(retry.file);
+                app.dialogs.a = retry.a;
+                app.dialogs.b = retry.b;
+                app.dialogs.c = retry.c;
+                app.dialogs.text = retry.text;
+                app.dialogs.mode = retry.mode;
+                app.dialogs.list = retry.list;
+                app.dialogs.csv_picked = retry.csv_picked;
+                app.dialogs.csv_crs_dirty = false;
+                app.dialogs.error = Some(e);
+            }
+        }
+        crate::Landed::NotRun(_) => {}
+    }
 }
 
 /// A drawing picked for Import DXF.
@@ -1081,8 +1148,14 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
             }
         }
         if let Some(e) = &app.dialogs.error {
-            let translated = i18n::file_size_error(e, i18n::fmt);
-            ui.label(egui::RichText::new(translated.as_deref().unwrap_or(e)).color(t.red));
+            match i18n::file_size_error(e, i18n::fmt) {
+                Some(translated) => {
+                    ui.label(egui::RichText::new(translated).color(t.red));
+                }
+                None => {
+                    ui.push_id("dialog_error", |ui| crate::diagnosticlog::error_line(ui, e, |text| text.color(t.red)));
+                }
+            }
         }
         if let Some(i) = &app.dialogs.info {
             ui.label(egui::RichText::new(i).color(t.green));
@@ -1107,6 +1180,11 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
         }
         if which == "addCsv" {
             app.dialogs.csv = None;
+        }
+        // A package's listing still on its way: its answer is dropped with the dialog.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            app.dialogs.listing = None;
         }
         if which == "addDxf" {
             app.dialogs.dxf = None;
@@ -1664,14 +1742,18 @@ fn csv_columns(file: &CsvFile, separator: &str, crs: &str) -> Result<Value, Stri
     }
 }
 
-/// Puts the columns read (`info.fileColumns`' answer) in the dialog, the ones found picked; an
-/// error leaves none.
+/// Puts the columns read (`info.fileColumns`' answer) in the dialog. When the user has not made
+/// explicit column picks (`!d.csv_picked`), the suggestions are filled in (or cleared on error);
+/// explicit picks (`d.csv_picked`) survive both failed column reads (such as an invalid or partial
+/// CRS) and separator changes so Add never silently falls back to automatic columns.
 fn show_columns(d: &mut Dialogs, found: Result<Value, String>) {
     let text = |v: &Value| v.as_str().unwrap_or("").to_string();
     match found {
         Ok(v) => {
             d.list = v["columns"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
-            (d.a, d.b, d.c) = (text(&v["x"]), text(&v["y"]), text(&v["wkt"]));
+            if !d.csv_picked {
+                (d.a, d.b, d.c) = (text(&v["x"]), text(&v["y"]), text(&v["wkt"]));
+            }
             if let Some((code, _)) = SEPARATORS.iter().find(|(c, _)| v["delimiter"].as_str() == Some(*c)) {
                 d.mode = *code;
             }
@@ -1679,26 +1761,11 @@ fn show_columns(d: &mut Dialogs, found: Result<Value, String>) {
         }
         Err(e) => {
             d.list.clear();
-            (d.a, d.b, d.c) = (String::new(), String::new(), String::new());
-            // Nothing picked is left, so a corrected coordinate system finds the columns again.
-            d.csv_picked = false;
+            if !d.csv_picked {
+                (d.a, d.b, d.c) = (String::new(), String::new(), String::new());
+            }
             d.error = Some(e);
         }
-    }
-}
-
-/// After the columns are read again: the x/y columns (or the WKT column) picked before stay picked
-/// when the file still has them; otherwise the ones found are.
-fn keep_picked(d: &mut Dialogs, [x, y, wkt]: [String; 3]) {
-    let has = |c: &String| !c.is_empty() && d.list.contains(c);
-    let (xy, w) = (has(&x) && has(&y), has(&wkt));
-    if xy {
-        (d.a, d.b, d.c) = (x, y, String::new());
-    } else if w {
-        (d.a, d.b, d.c) = (String::new(), String::new(), wkt);
-    } else {
-        // The picks are gone with the old columns, so later defaults may follow the CRS again.
-        d.csv_picked = false;
     }
 }
 
@@ -1723,6 +1790,7 @@ fn add_csv(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
     );
     let mut reread = false;
     let mut crs_committed = false;
+    let mut crs_enter = false;
     egui::Grid::new("csv").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
         let columns = app.dialogs.list.clone();
         for (i, label) in ["X column", "Y column", "WKT column"].into_iter().enumerate() {
@@ -1741,22 +1809,38 @@ fn add_csv(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
             } else {
                 v.clone()
             };
+            let mut chose_auto = false;
             let menu = egui::ComboBox::from_id_salt(("csv_column", i)).selected_text(selected).width(240.0).show_ui(ui, |ui| {
-                let mut picked = ui.selectable_value(v, String::new(), tl!("None")).clicked();
+                let mut picked = false;
+                if ui.selectable_label(!d.csv_picked, tl!("Automatic")).clicked() {
+                    chose_auto = true;
+                }
+                picked |= ui.selectable_label(d.csv_picked && v.is_empty(), tl!("None")).clicked();
+                if picked {
+                    v.clear();
+                }
                 for c in &columns {
-                    picked |= ui.selectable_value(v, c.clone(), c.as_str()).clicked();
+                    if ui.selectable_label(d.csv_picked && *v == *c, c.as_str()).clicked() {
+                        *v = c.clone();
+                        picked = true;
+                    }
                 }
                 picked
             });
             menu.response.labelled_by(input_label.id);
-            // Selecting the suggested name also pins it as an explicit choice.
-            d.csv_picked |= menu.inner.unwrap_or(false);
-            // x/y columns or a WKT column, not both.
-            if *v != before && !v.is_empty() {
-                if i == 2 {
-                    (d.a, d.b) = (String::new(), String::new());
-                } else {
-                    d.c.clear();
+            if chose_auto {
+                d.csv_picked = false;
+                reread = true;
+            } else if menu.inner.unwrap_or(false) {
+                // Selecting any explicit entry (including None or a suggested column) pins it.
+                d.csv_picked = true;
+                // x/y columns or a WKT column, not both.
+                if *v != before && !v.is_empty() {
+                    if i == 2 {
+                        (d.a, d.b) = (String::new(), String::new());
+                    } else {
+                        d.c.clear();
+                    }
                 }
             }
             ui.end_row();
@@ -1776,6 +1860,8 @@ fn add_csv(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
             &Tokens::get(ui.ctx()),
         );
         let response = response.labelled_by(input_label.id);
+        // Pressing Enter in the coordinate-system box commits the CRS edit without running Add.
+        crs_enter = (response.has_focus() || response.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
         app.dialogs.csv_crs_dirty |= response.changed() || taken;
         if (response.lost_focus() || taken) && app.dialogs.csv_crs_dirty {
             app.dialogs.csv_crs_dirty = false;
@@ -1797,25 +1883,20 @@ fn add_csv(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
                 })
                 .response
                 .labelled_by(input_label.id);
-            reread = app.dialogs.mode != before;
+            reread |= app.dialogs.mode != before;
             ui.end_row();
         }
     });
-    // Only untouched defaults follow a committed CRS edit (Enter also ends a single-line edit).
-    // Parsing a PROJ string registers it, so never parse while the user is still typing.
-    // Another separator keeps explicit picks when their columns still exist.
+    // Only untouched defaults follow a committed CRS edit; explicit picks survive failed reads
+    // and separator changes so Add never silently falls back to automatic columns.
     let crs = app.dialogs.text.trim();
     if (reread || (crs_committed && !app.dialogs.csv_picked))
         && let Some(file) = &app.dialogs.csv
     {
         let found = csv_columns(file, app.dialogs.mode, crs);
-        let picked = [app.dialogs.a.clone(), app.dialogs.b.clone(), app.dialogs.c.clone()];
         show_columns(&mut app.dialogs, found);
-        if reread && app.dialogs.csv_picked {
-            keep_picked(&mut app.dialogs, picked);
-        }
     }
-    buttons(app, ui, "Add", |app| {
+    buttons_with_enter(app, ui, "Add", true, !crs_enter, |app| {
         let mut p = json!({});
         if app.dialogs.csv_picked {
             for (key, v) in [("x", &app.dialogs.a), ("y", &app.dialogs.b), ("wkt", &app.dialogs.c)] {
@@ -1831,21 +1912,51 @@ fn add_csv(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
             p["delimiter"] = json!(app.dialogs.mode);
         }
         let file = app.dialogs.csv.take().ok_or("choose a file first")?;
-        let r = match &file.source {
+        match &file.source {
             CsvSource::Path(path) => {
                 p["path"] = json!(path);
-                add_data_file(app, p)
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let retry = CsvRetry {
+                        opened: app.dialogs.opened,
+                        file: file.clone(),
+                        a: app.dialogs.a.clone(),
+                        b: app.dialogs.b.clone(),
+                        c: app.dialogs.c.clone(),
+                        text: app.dialogs.text.clone(),
+                        mode: app.dialogs.mode,
+                        list: app.dialogs.list.clone(),
+                        csv_picked: app.dialogs.csv_picked,
+                    };
+                    let r = crate::readjob::run_delimited_text(app, p, retry);
+                    if r.is_err() {
+                        app.dialogs.csv = Some(file);
+                    }
+                    r.map(|_| ())
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let r = add_data_file(app, p);
+                    if r.is_err() {
+                        app.dialogs.csv = Some(file);
+                    } else {
+                        let crs = app.dialogs.text.trim().to_string();
+                        app.remember_crs_if_listed(&crs);
+                    }
+                    r.map(|_| ())
+                }
             }
-            CsvSource::Bytes(bytes) => app.open_bytes_with(&file.name, bytes, Some(p)),
-        };
-        // Kept for another try; a system is remembered once its import has started.
-        if r.is_err() {
-            app.dialogs.csv = Some(file);
-        } else {
-            let crs = app.dialogs.text.trim().to_string();
-            app.remember_crs_if_listed(&crs);
+            CsvSource::Bytes(bytes) => {
+                let r = app.open_bytes_with(&file.name, bytes, Some(p));
+                if r.is_err() {
+                    app.dialogs.csv = Some(file);
+                } else {
+                    let crs = app.dialogs.text.trim().to_string();
+                    app.remember_crs_if_listed(&crs);
+                }
+                r.map(|_| ())
+            }
         }
-        r.map(|_| ())
     })
 }
 
@@ -2091,7 +2202,7 @@ fn add_service(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
     if let Some(conn) = &app.ui.service {
         ui.separator();
         if let Some(e) = &conn.error {
-            ui.colored_label(t.red, e);
+            ui.push_id("service_error", |ui| crate::diagnosticlog::error_line(ui, e, |text| text.color(t.red)));
         }
         // A refused or failed request: plainly, with what the server said folded below (#509).
         if let Some(f) = &conn.failure {
@@ -2148,7 +2259,7 @@ fn add_service(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
                             Some(crate::i18n::fmt("Searching all {total} layers…", &[("total", &total)]))
                         }
                         Some(Err(e)) => {
-                            ui.colored_label(t.red, e);
+                            ui.push_id("search_error", |ui| crate::diagnosticlog::error_line(ui, e, |text| text.color(t.red)));
                             None
                         }
                         // The search's own notes, beside the listing's: more matches than it
@@ -2772,9 +2883,15 @@ fn gpkg_add_layer(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
         app.dialogs.c.clear();
         app.dialogs.info = None;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.dialogs.listing.as_ref().is_some_and(|(path, _)| path != app.dialogs.a.trim()) {
+        app.dialogs.listing = None;
+    }
     // Listed here, on the frame: a GeoPackage's tables in place, without reading their features;
     // a file of several layers (a KML, a zip) only within the size every computer reads, as
     // before #2408, as it is read whole to list it.
+    #[cfg(not(target_arch = "wasm32"))]
+    tables_landed(app);
     let path = app.dialogs.a.trim().to_string();
     // Only a file of several layers is refused past the floor: it is read whole to list it. Others
     // are listed as before #2408 (a Shapefile or FlatGeobuf by name, a spreadsheet by its sheets).
@@ -2786,6 +2903,14 @@ fn gpkg_add_layer(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
     };
     #[cfg(target_arch = "wasm32")]
     let too_large = || false;
+    if list {
+        // Any new List Tables request supersedes a package listing still on its way, including
+        // synchronous listings, size refusals and admission failures.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            app.dialogs.listing = None;
+        }
+    }
     if list && too_large() {
         app.dialogs.listed = None;
         app.dialogs.list.clear();
@@ -2796,20 +2921,23 @@ fn gpkg_add_layer(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
             &[("limit", &(rustgis_engine::data::io::BYTES_FLOOR >> 20).to_string())],
         ));
     } else if list {
-        match app.run("info.fileLayers", json!({"path": path})) {
-            Ok(v) => {
-                app.dialogs.list = v["layers"].as_array().into_iter().flatten().filter_map(|t| t.as_str().map(str::to_string)).collect();
-                app.dialogs.listed = Some(path.clone());
-                app.dialogs.error = None;
-                app.dialogs.info = Some(crate::i18n::fmt("{n} tables with geometry", &[("n", &app.dialogs.list.len().to_string())]));
+        let p = json!({"path": path});
+        // An ArcGIS package is unpacked and listed off the frame (#4650); what lands fills the list.
+        #[cfg(not(target_arch = "wasm32"))]
+        if app.reads_off_frame && rustgis_engine::cmd::layer::lists_package_ahead(&p) {
+            let slot = crate::Slot::default();
+            match crate::readjob::run_with_reply(app, "info.fileLayers", p, slot.clone()) {
+                Ok(_) => app.dialogs.listing = Some((path.clone(), slot)),
+                Err(e) => tables_listed(app, &path, Err(e)),
             }
-            Err(e) => {
-                app.dialogs.listed = None;
-                app.dialogs.list.clear();
-                app.dialogs.c.clear();
-                app.dialogs.info = None;
-                app.dialogs.error = Some(e);
-            }
+        } else {
+            let listed = app.run("info.fileLayers", p);
+            tables_listed(app, &path, listed);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let listed = app.run("info.fileLayers", p);
+            tables_listed(app, &path, listed);
         }
     }
     buttons(app, ui, "Load", |app| {
@@ -3138,8 +3266,21 @@ pub(crate) fn buttons_enabled(
     enabled: bool,
     f: impl FnOnce(&mut RustGisApp) -> Result<(), String>,
 ) -> bool {
+    buttons_with_enter(app, ui, ok, enabled, true, f)
+}
+
+/// OK/Cancel row where Enter submission can be suppressed when a child field (such as a CRS input)
+/// consumes Enter to commit its own edit.
+fn buttons_with_enter(
+    app: &mut RustGisApp,
+    ui: &mut egui::Ui,
+    ok: &str,
+    enabled: bool,
+    allow_enter: bool,
+    f: impl FnOnce(&mut RustGisApp) -> Result<(), String>,
+) -> bool {
     let mut close = false;
-    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift) && enter_is_the_dialogs(ui);
+    let enter = allow_enter && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift) && enter_is_the_dialogs(ui);
     ui.add_space(4.0);
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
         let t = Tokens::get(ui.ctx());
@@ -3732,9 +3873,108 @@ fn calculation_preview(rows: &[rustgis_engine::cmd::edit::CalculationPreview]) -
     crate::i18n::fmt("Preview: {values}", &[("values", &values.join(" · "))])
 }
 
+/// Puts List Tables' answer for the file at `path` in the dialog: its tables, or why there are none.
+fn tables_listed(app: &mut RustGisApp, path: &str, listed: Result<Value, String>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        app.dialogs.listing = None;
+    }
+    match listed {
+        Ok(v) => {
+            app.dialogs.list = v["layers"].as_array().into_iter().flatten().filter_map(|t| t.as_str().map(str::to_string)).collect();
+            app.dialogs.listed = Some(path.to_string());
+            app.dialogs.error = None;
+            app.dialogs.info = Some(crate::i18n::fmt("{n} tables with geometry", &[("n", &app.dialogs.list.len().to_string())]));
+        }
+        Err(e) => {
+            app.dialogs.listed = None;
+            app.dialogs.list.clear();
+            app.dialogs.c.clear();
+            app.dialogs.info = None;
+            app.dialogs.error = Some(e);
+        }
+    }
+}
+
+/// List Tables' answer for a package, once it has landed off the frame (#4650): the answer to
+/// the latest listing asked for ([`Dialogs::listing`]), put in the dialog only when it still
+/// matches the current path.
+#[cfg(not(target_arch = "wasm32"))]
+fn tables_landed(app: &mut RustGisApp) {
+    let Some((path, slot)) = &app.dialogs.listing else { return };
+    if path != app.dialogs.a.trim() {
+        app.dialogs.listing = None;
+        return;
+    }
+    let Some(landed) = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() else { return };
+    let Some((path, _)) = app.dialogs.listing.take() else { return };
+    let listed = match landed {
+        crate::Landed::Ran(listed) => listed,
+        crate::Landed::NotRun(why) => Err(why),
+    };
+    tables_listed(app, &path, listed);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// List Tables' package listing lands off the frame (#4650): it fills the list for the package
+    /// it was asked for, says why when it failed, and an older listing's answer is dropped when a
+    /// newer package, a synchronous file listing, or a path edit supersedes it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn list_tables_fills_its_list_when_a_package_listing_lands() {
+        let landed = |slot: &crate::Slot<crate::Landed>, l: crate::Landed| *slot.lock().unwrap() = Some(l);
+        let mut app = RustGisApp::with_sample();
+        let (first, second): (crate::Slot<crate::Landed>, crate::Slot<crate::Landed>) = Default::default();
+        app.dialogs.a = "/data/A.lpkx".into();
+        app.dialogs.listing = Some(("/data/A.lpkx".into(), first.clone()));
+        // B asked for while A is still being listed: A's answer, landing first, isn't B's.
+        app.dialogs.a = "/data/B.lpkx".into();
+        app.dialogs.listing = Some(("/data/B.lpkx".into(), second.clone()));
+        landed(&first, crate::Landed::Ran(Ok(json!({"layers": ["a/one.shp"]}))));
+        tables_landed(&mut app);
+        assert!(app.dialogs.list.is_empty() && app.dialogs.listed.is_none(), "{:?}", app.dialogs.list);
+        tables_landed(&mut app);
+        assert!(app.dialogs.listing.is_some(), "still waiting for B");
+        landed(&second, crate::Landed::Ran(Ok(json!({"layers": ["p20/towns.shp", "p20/roads.shp"]}))));
+        tables_landed(&mut app);
+        assert_eq!(app.dialogs.list, ["p20/towns.shp", "p20/roads.shp"]);
+        assert_eq!(app.dialogs.listed.as_deref(), Some("/data/B.lpkx"));
+        assert_eq!(app.dialogs.info.as_deref(), Some("2 tables with geometry"));
+        assert!(app.dialogs.listing.is_none() && app.dialogs.error.is_none());
+        // Stopped before it ran: why, and no list.
+        let third: crate::Slot<crate::Landed> = Default::default();
+        app.dialogs.listing = Some(("/data/B.lpkx".into(), third.clone()));
+        landed(&third, crate::Landed::NotRun("Cancelled".into()));
+        tables_landed(&mut app);
+        assert!(app.dialogs.list.is_empty() && app.dialogs.listed.is_none());
+        assert_eq!(app.dialogs.error.as_deref(), Some("Cancelled"));
+        // Synchronous non-package listing while a package is pending: the older package's late
+        // answer does not replace or clear the GeoPackage's tables.
+        let fourth: crate::Slot<crate::Landed> = Default::default();
+        app.dialogs.a = "/data/A.lpkx".into();
+        app.dialogs.listing = Some(("/data/A.lpkx".into(), fourth.clone()));
+        app.dialogs.a = "/data/G.gpkg".into();
+        tables_listed(&mut app, "/data/G.gpkg", Ok(json!({"layers": ["roads"]})));
+        assert!(app.dialogs.listing.is_none());
+        landed(&fourth, crate::Landed::NotRun("Cancelled".into()));
+        tables_landed(&mut app);
+        assert_eq!(app.dialogs.list, ["roads"]);
+        assert_eq!(app.dialogs.listed.as_deref(), Some("/data/G.gpkg"));
+        assert!(app.dialogs.error.is_none());
+        // Editing the path while a package is pending drops the pending reply instead of showing
+        // its result or error beside the new path.
+        let fifth: crate::Slot<crate::Landed> = Default::default();
+        app.dialogs.a = "/data/A.lpkx".into();
+        app.dialogs.listing = Some(("/data/A.lpkx".into(), fifth.clone()));
+        app.dialogs.a = "/data/C.gpkg".into();
+        landed(&fifth, crate::Landed::NotRun("Failed".into()));
+        tables_landed(&mut app);
+        assert!(app.dialogs.listing.is_none());
+        assert!(app.dialogs.error.is_none());
+    }
 
     /// Export Table's picker tells apart standalone tables that share a name, which the project
     /// allows, so the one written is the one meant; a name used once stays as it is.
@@ -4835,6 +5075,29 @@ mod tests {
         assert!(signature.bottom() <= input.top(), "the signature {signature:?} floats over the box {input:?}");
     }
 
+    /// Live validation and the stored submission error in Calculate Field keep separate
+    /// Technical details disclosures so toggling one does not toggle the other.
+    #[test]
+    fn calculate_field_live_and_stored_diagnostics_toggle_independently() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = RustGisApp::new(Session::new(rustgis_engine::Project::default()));
+        app.run("layer.addDataText", json!({"fileName": "pops.csv", "text": "pop_est,name\n1,a\n"})).unwrap();
+        app.run("edit.enable", json!({"on": true})).unwrap();
+        let id = app.session.project.tables[0].id;
+        app.run("ui.dialog", json!({"name": "calculateField", "table": id})).unwrap();
+        app.dialogs.text = "1 +".into();
+        app.dialogs.error = Some("[error.memory-budget-exceeded] Trace Network: too many points. Select fewer points".into());
+        let mut h = app_harness(app);
+        h.run_steps(3);
+        assert_eq!(h.query_all_by_label("Technical details").count(), 2, "live validation and stored error each show Technical details");
+        assert!(h.query_by_label("Trace Network: too many points. Select fewer points").is_some());
+        assert!(h.query_by_label_contains("[error.").is_none());
+        h.query_all_by_label("Technical details").nth(1).unwrap().click();
+        h.run();
+        assert_eq!(h.query_all_by_label("Copy diagnostics").count(), 1, "only the clicked disclosure opens");
+        assert!(h.query_by_label_contains("[error.memory-budget-exceeded]").is_some());
+    }
+
     /// Select By Attributes' box of several lines suggests as it is typed: Enter takes the field
     /// offered, not Apply; no error while a word is still being chosen; Escape closes the list,
     /// not the dialog.
@@ -5358,8 +5621,9 @@ mod tests {
             h.run_steps(2);
             let expected = if pick.is_none() { ("X", "Y") } else { (before.0.as_str(), before.1.as_str()) };
             assert_eq!((&*h.state().dialogs.a, &*h.state().dialogs.b), expected, "pick {pick:?}");
-            // Enter also confirms Add through the dialog's usual OK/Cancel row.
-            assert_eq!(h.state().dialogs.open, if pick == Some("None") { Some("addCsv") } else { None });
+            // Pressing Enter in the coordinate-system box commits the CRS edit without submitting Add.
+            assert_eq!(h.state().dialogs.open, Some("addCsv"));
+            assert!(h.state().session.map().layers.is_empty());
             assert!(h.state().dialogs.error.is_none());
         }
     }
@@ -5668,17 +5932,15 @@ mod tests {
         assert!(first.contains("/FeatureServer/0?") && !first.contains("/query"), "{asked:?}");
     }
 
-    /// A JPEG's address added with Advanced's scan ticked is a raster to georeference; unticked it
-    /// stays a geotagged photo, and the tick isn't sent for another address (#3682).
+    /// A geotagged JPEG's address added with Advanced's scan ticked is a raster to georeference; unticked it
+    /// stays a photo, and the tick isn't sent for another address (#3682).
     #[test]
     fn add_data_from_url_can_open_a_jpeg_as_a_scan() {
-        use base64::Engine as _;
         use egui_kittest::kittest::Queryable;
         const SCAN: &str = "Open as a scan (a picture with no coordinates)";
-        // A grey pixel with no EXIF, so no GPS position.
-        const PIXEL: &str = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAFA3PEY8MlBGQUZaVVBfeMiCeG5uePWvuZHI////////////////////////////////////////////////////wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAABP/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8Aa//Z";
         let _turn = crate::fetching::turn();
-        let pixel = base64::engine::general_purpose::STANDARD.decode(PIXEL).unwrap();
+        // A JPEG with a GPS position: one without opens as a scan with no tick (#4857).
+        let pixel = rustgis_engine::data::photo::example(true, (43.467_157, "N"), (11.885_126, "E"));
         let point = br#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[0,0]}}]}"#;
         rustgis_engine::render::rustgis_tiles::cache::set_fetcher_with_origin(move |url, ceiling, done, _| {
             use rustgis_engine::render::rustgis_tiles::{address::Origin, cache};
@@ -5717,10 +5979,8 @@ mod tests {
             if scan {
                 assert_eq!(georeferenced, Some(false), "{added}: {said:?}");
             } else if added == jpeg {
-                assert!(
-                    layer.is_none() && said.iter().any(|t| t.contains("photo left out")),
-                    "{added}: a photo without a position is left out: {said:?}"
-                );
+                let is_photos = layer.is_some_and(|l| rustgis_engine::data::photo::is_photo_layer(&l.dataset));
+                assert!(is_photos, "{added}: a photo with a position is a layer of photos: {said:?}");
             } else {
                 // `"as": "scan"` would refuse a GeoJSON: the leftover tick isn't sent.
                 assert!(layer.is_some(), "{added}: {:?} {said:?}", h.state().dialogs.error);
@@ -6202,6 +6462,221 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(h.state().session.map().layer_by_name("points").is_some());
+    }
+
+    /// A failed desktop background `readjob` for Add Delimited Text reopens the dialog with the
+    /// file, explicit column picks, coordinate system, separator, and error intact.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn add_csv_background_failure_restores_file_picks_and_error() {
+        use egui_kittest::kittest::Queryable;
+
+        let dir = tempfile::tempdir().unwrap();
+        let csv_path = dir.path().join("points.csv");
+        std::fs::write(&csv_path, "lon,lat,name\n10,20,Alpha\n").unwrap();
+        let path_str = csv_path.display().to_string();
+
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        open_csv(&mut app, &path_str, CsvSource::Path(path_str.clone())).unwrap();
+        app.dialogs.csv_picked = true;
+        app.dialogs.a = "lon".into();
+        app.dialogs.b = "lat".into();
+        app.dialogs.text = "EPSG:99999999".into();
+        app.dialogs.mode = ",";
+        let mut h = app_harness(app);
+        h.run_steps(2);
+        h.get_by_label("Add").click();
+        h.run_steps(2);
+        assert!(h.state().background_busy());
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while crate::readjob::land(h.state_mut()) {
+            assert!(std::time::Instant::now() < end, "background CSV read never landed");
+            std::thread::yield_now();
+        }
+        let d = &h.state().dialogs;
+        assert_eq!(d.open, Some("addCsv"), "failed background read should reopen Add Delimited Text");
+        assert!(d.csv.as_ref().is_some_and(|f| f.name == path_str), "file must be restored");
+        assert!(d.csv_picked && d.a == "lon" && d.b == "lat", "explicit picks must be restored: {} {}", d.a, d.b);
+        assert_eq!(d.text, "EPSG:99999999");
+        assert_eq!(d.mode, ",");
+        assert!(d.error.is_some(), "failure reason must be shown in the dialog");
+    }
+
+    /// Explicit X/Y/WKT picks survive both a failed column read (invalid CRS) and a separator
+    /// change, never quietly resetting `csv_picked` to Automatic.
+    #[test]
+    fn add_csv_preserves_explicit_picks_across_bad_crs_and_separator_change() {
+        let mut d = Dialogs { csv_picked: true, a: "east".into(), b: "north".into(), ..Dialogs::default() };
+        show_columns(&mut d, Err("unknown CRS".into()));
+        assert!(d.csv_picked && d.a == "east" && d.b == "north", "failed read must keep explicit picks");
+        assert!(d.list.is_empty() && d.error.as_deref() == Some("unknown CRS"));
+
+        show_columns(&mut d, Ok(json!({"columns": ["a;b"], "x": "", "y": "", "wkt": "", "delimiter": ";"})));
+        assert!(d.csv_picked && d.a == "east" && d.b == "north", "separator change must keep explicit picks");
+        assert_eq!(d.mode, ";");
+    }
+
+    /// Pressing Enter inside Add Delimited Text's coordinate-system box commits the CRS edit
+    /// without submitting Add.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn add_csv_enter_in_crs_box_commits_without_running_add() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+
+        let dir = tempfile::tempdir().unwrap();
+        let csv_path = dir.path().join("points.csv");
+        std::fs::write(&csv_path, "X,Y,Longitude,Latitude\n1000000,200000,-74,40\n").unwrap();
+        let path_str = csv_path.display().to_string();
+
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        open_csv(&mut app, &path_str, CsvSource::Path(path_str.clone())).unwrap();
+        let mut h = app_harness(app);
+        h.run_steps(2);
+        assert_eq!((&*h.state().dialogs.a, &*h.state().dialogs.b), ("Longitude", "Latitude"));
+        h.get_by_role_and_label(Role::TextInput, "Coordinate system").click();
+        h.run_steps(2);
+        h.event(egui::Event::Text("EPSG:2263".into()));
+        h.run_steps(2);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(2);
+        assert_eq!(h.state().dialogs.open, Some("addCsv"), "Enter in CRS box must not submit Add");
+        assert!(!h.state().background_busy(), "Enter in CRS box must not queue layer.addData");
+        assert!(!h.state().dialogs.csv_crs_dirty, "Enter in CRS box must commit the CRS edit");
+        assert_eq!((&*h.state().dialogs.a, &*h.state().dialogs.b), ("X", "Y"), "committed CRS must refresh automatic columns");
+    }
+
+    /// Selecting Automatic after an explicit column pick rereads suggestions even when the
+    /// separator does not change.
+    #[test]
+    fn add_csv_choosing_automatic_refreshes_inferred_columns() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = RustGisApp::new(Session::new(rustgis_engine::Project::default()));
+        open_csv(&mut app, "points.csv", CsvSource::Bytes(b"Longitude,Latitude,chosen_x,chosen_y\n-74,40,10,20\n".to_vec())).unwrap();
+        let mut h = app_harness(app);
+        h.run_steps(3);
+        assert_eq!((&*h.state().dialogs.a, &*h.state().dialogs.b), ("Longitude", "Latitude"));
+
+        h.get_by_role_and_label(Role::ComboBox, "X column").click();
+        h.run_steps(2);
+        h.get_by_role_and_label(Role::Button, "chosen_x").click();
+        h.run_steps(2);
+        assert!(h.state().dialogs.csv_picked && h.state().dialogs.a == "chosen_x");
+
+        h.get_by_role_and_label(Role::ComboBox, "X column").click();
+        h.run_steps(2);
+        h.get_by_role_and_label(Role::Button, "Automatic").click();
+        h.run_steps(2);
+        assert!(!h.state().dialogs.csv_picked, "choosing Automatic must clear explicit picks");
+        assert_eq!(
+            (&*h.state().dialogs.a, &*h.state().dialogs.b),
+            ("Longitude", "Latitude"),
+            "choosing Automatic must refresh inferred columns"
+        );
+    }
+
+    /// A failed desktop background read never overwrites a newer Add Delimited Text dialog or
+    /// another open dialog, while still reporting the failure as a session notice.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn add_csv_background_failure_does_not_overwrite_newer_dialog_and_notifies() {
+        use egui_kittest::kittest::Queryable;
+
+        let dir = tempfile::tempdir().unwrap();
+        let csv_a = dir.path().join("first.csv");
+        let csv_b = dir.path().join("second.csv");
+        std::fs::write(&csv_a, "lon,lat,name\n10,20,A\n").unwrap();
+        std::fs::write(&csv_b, "lon,lat,name\n30,40,B\n").unwrap();
+        let path_a = csv_a.display().to_string();
+        let path_b = csv_b.display().to_string();
+
+        // Case 1: newer addCsv dialog opened while first read is in flight.
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        open_csv(&mut app, &path_a, CsvSource::Path(path_a.clone())).unwrap();
+        app.dialogs.text = "EPSG:99999999".into();
+        let mut h = app_harness(app);
+        h.run_steps(2);
+        h.get_by_label("Add").click();
+        h.run_steps(2);
+        assert!(h.state().background_busy());
+        open_csv(h.state_mut(), &path_b, CsvSource::Path(path_b.clone())).unwrap();
+        let mark = h.state().session.notice_mark();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while crate::readjob::land(h.state_mut()) {
+            assert!(std::time::Instant::now() < end, "background CSV read never landed");
+            std::thread::yield_now();
+        }
+        assert_eq!(h.state().dialogs.open, Some("addCsv"));
+        assert!(h.state().dialogs.csv.as_ref().is_some_and(|f| f.name == path_b), "stale failure must not overwrite newer addCsv dialog");
+        assert!(h.state().session.notices_since(mark).iter().any(|n| n.error), "failure must still emit an error notice");
+
+        // Case 2: unrelated dialog opened while read is in flight.
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        open_csv(&mut app, &path_a, CsvSource::Path(path_a.clone())).unwrap();
+        app.dialogs.text = "EPSG:99999999".into();
+        let mut h = app_harness(app);
+        h.run_steps(2);
+        h.get_by_label("Add").click();
+        h.run_steps(2);
+        assert!(h.state().background_busy());
+        h.state_mut().run("ui.dialog", json!({"name": "bookmark"})).unwrap();
+        let mark = h.state().session.notice_mark();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while crate::readjob::land(h.state_mut()) {
+            assert!(std::time::Instant::now() < end, "background CSV read never landed");
+            std::thread::yield_now();
+        }
+        assert_eq!(h.state().dialogs.open, Some("bookmark"), "stale failure must not overwrite another open dialog");
+        assert!(h.state().session.notices_since(mark).iter().any(|n| n.error), "failure must still emit an error notice");
+    }
+
+    /// Add Delimited Text submitted while `project.open` is in progress waits for the incoming
+    /// project and lands there (with its completion preserved).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn add_csv_submitted_during_project_open_follows_opened_project() {
+        use egui_kittest::kittest::Queryable;
+
+        let dir = tempfile::tempdir().unwrap();
+        let proj_path = dir.path().join("incoming.rgis");
+        {
+            let mut s = Session::new(rustgis_engine::Project::new("Incoming"));
+            s.run("project.save", &json!({"path": proj_path.display().to_string()})).unwrap();
+        }
+        let csv_path = dir.path().join("points.csv");
+        std::fs::write(&csv_path, "lon,lat,name\n10,20,Alpha\n").unwrap();
+        let path_str = csv_path.display().to_string();
+
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        app.run("project.open", json!({"path": proj_path.display().to_string()})).unwrap();
+        open_csv(&mut app, &path_str, CsvSource::Path(path_str.clone())).unwrap();
+        app.dialogs.text = "EPSG:3857".into();
+        let mut h = app_harness(app);
+        h.run_steps(2);
+        h.get_by_label("Add").click();
+        h.run_steps(2);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while crate::readjob::land(h.state_mut()) {
+            assert!(std::time::Instant::now() < end, "deferred CSV read never landed");
+            std::thread::yield_now();
+        }
+        assert_eq!(h.state().session.project.name, "incoming");
+        assert!(
+            h.state().session.map().layer_by_name("points").is_some(),
+            "CSV submitted during project.open should land in the incoming project: {:?}",
+            h.state().session.notices
+        );
+        assert!(
+            h.state().ui.recent_crs.iter().any(|c| c == "EPSG:3857"),
+            "deferred CSV completion should still remember the chosen CRS on success"
+        );
     }
 
     /// Helper to attach an editable PostGIS layer with a known table name and baseline versions.

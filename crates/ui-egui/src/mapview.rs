@@ -108,12 +108,24 @@ pub struct Popup {
     /// The project it was opened on (`Session::opened`): answers still on their way when another
     /// project opens are dropped.
     pub opened: u64,
+    /// Weak identity stamps for vector layers shown in this popup when it opened, so reloads or
+    /// edits refresh or close stale attributes without holding a strong `Arc` copy of the table (#2643).
+    layer_stamps: Option<Vec<LayerStamp>>,
     /// The WMS layers being asked what is at the point, whose features join the list.
     pub asks: Vec<Ask>,
     /// When it opened: it waits for the WMS layers' answers up to [`ASK_WAIT`] from then.
     since: web_time::Instant,
     pixel_read: Option<crate::Slot<Result<rustgis_engine::cmd::reads::Read, String>>>,
     pixel_control: std::sync::Arc<rustgis_engine::analysis::control::Control>,
+}
+
+/// Non-owning identity of a layer shown in an open Identify popup: `rows` is a `Weak` handle so
+/// edits can mutate in place without forcing `Arc::make_mut` to copy the whole table (#2643).
+struct LayerStamp {
+    id: u32,
+    instance: u64,
+    replacement: u64,
+    rows: std::sync::Weak<rustgis_engine::data::Table>,
 }
 
 /// How long a pop-up waits for the WMS layers asked before it shows what was found: then their
@@ -182,11 +194,33 @@ impl Popup {
             index: 0,
             map,
             opened,
+            layer_stamps: None,
             asks,
             since: web_time::Instant::now(),
             pixel_read: None,
             pixel_control: rustgis_engine::analysis::control::Control::stoppable(),
         }
+    }
+
+    /// Captures weak identity stamps for the vector layers listed in this popup from `map`, so a
+    /// subsequent reload or edit is detected even if it lands before the first visible frame (#2643).
+    pub(crate) fn capture_layers(&mut self, map: &rustgis_engine::map::Map) {
+        let results = self.info["results"].as_array().cloned().unwrap_or_else(|| vec![self.info.clone()]);
+        let mut stamps = Vec::new();
+        for r in &results {
+            if let Some(id) = r.get("layerId").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok())
+                && !stamps.iter().any(|s: &LayerStamp| s.id == id)
+                && let Some(layer) = map.layer(id)
+            {
+                stamps.push(LayerStamp {
+                    id,
+                    instance: layer.instance_id(),
+                    replacement: layer.replacement_revision(),
+                    rows: layer.dataset.features.allocation_key(),
+                });
+            }
+        }
+        self.layer_stamps = Some(stamps);
     }
 
     /// Whether it waits for the WMS layers asked, to show their answers and what was found
@@ -723,8 +757,8 @@ impl MapView {
             self.tile_errors.clear();
             self.drape = Default::default();
             // With their relays: what the old project's frames approximated on workers isn't the
-            // new one's.
-            self.tilt_drape = Default::default();
+            // new one's. The drape's mesh builds still take turns with the old project's.
+            self.tilt_drape = self.tilt_drape.for_another_project();
             self.tilt_settle.relay = Default::default();
             self.motion_frame.relay = Default::default();
             self.filling = false;
@@ -1398,22 +1432,6 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
         }
         false
     };
-    // A tilted map moving on the CPU: its bands drawn flat once are laid over the tilted ground
-    // (see `tilt_drape`), or failing that it redraws every frame. On the GPU it re-projects.
-    // So does a flat map turning (to a bearing other than its frame's): drawn again for every
-    // step of a turn, on the UI thread, a busy map (a tiled overlay) took over a hundred
-    // milliseconds a frame. Its drape is one band round the view; panning it shifts its frame.
-    let turned = !globe_view && cam.pitch == 0.0 && cam.bearing != 0.0 && !gpu_ok;
-    let tilted = !globe_view && (cam.pitch != 0.0 || (turned && app.map.tex_camera.bearing != cam.bearing)) && !gpu_ok;
-    let tilt_draped = if tilted && moving {
-        let (key, tiles) = drape_state(app);
-        app.map.tilt_drape.prepare(ui.ctx(), app.session.map_mut(), key, tiles, w, h, ppp, time)
-    } else {
-        if !tilted && !turned {
-            app.map.tilt_drape.clear();
-        }
-        false
-    };
     let draft = globe_view && moving && !draped;
     let render_ppp = if draft { (ppp * 0.6).max(0.5) } else { ppp };
     let key = Key {
@@ -1474,6 +1492,42 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(TILE_REDRAW_GAP));
         }
     }
+    // A tilted map moving on the CPU: its bands drawn flat once are laid over the tilted ground
+    // (see `tilt_drape`), or failing that it redraws every frame. On the GPU it re-projects.
+    // So does a flat map turning (to a bearing other than its frame's): drawn again for every
+    // step of a turn, on the UI thread, a busy map (a tiled overlay) took over a hundred
+    // milliseconds a frame. Its drape is one band round the view; panning it shifts its frame.
+    let turned = !globe_view && cam.pitch == 0.0 && cam.bearing != 0.0 && !gpu_ok;
+    // A tilted view the GPU has no current scene for (just tilted, resized, or tried again after
+    // a map change: every command, a zoom too, is a revision) is tried off the UI thread, the
+    // drape standing in meanwhile and kept, so a decline finds it: made here, a city's scene held
+    // the window for seconds before the GPU declined it and the CPU drew it. A worker the system
+    // refused (or that panicked) falls back to the UI thread, as `flat_settle` and `turned_off` do.
+    let gpu_trying = gpu_ok
+        && cfg!(not(target_arch = "wasm32"))
+        && !app.map.inline_frames
+        && !globe_view
+        && cam.pitch != 0.0
+        && !app.map.tilt_settle.failed(key)
+        && !app
+            .map
+            .gpu_frame
+            .as_ref()
+            .is_some_and(|f| !f.has_images && f.follows(&cam) && app.map.key.is_some_and(|k| k.rev == key.rev && k.size == key.size));
+    let tilted = !globe_view && (cam.pitch != 0.0 || (turned && app.map.tex_camera.bearing != cam.bearing)) && (!gpu_ok || gpu_trying);
+    // A map change's first drape (the first tilt, a zoom command, an edit) is drawn off the UI
+    // thread too, the last drape, or failing that the last frame, standing in: drawn here, a city's
+    // buildings held the window for seconds. Headless shots draw it at once.
+    let first_off_frame = !app.map.inline_frames;
+    let tilt_draped = if tilted && moving {
+        let (drape_key, tiles) = drape_state(app);
+        app.map.tilt_drape.prepare_with(ui.ctx(), app.session.map_mut(), drape_key, tiles, w, h, ppp, time, first_off_frame)
+    } else {
+        if !tilted && !turned {
+            app.map.tilt_drape.clear();
+        }
+        false
+    };
     if app.map.view_px != key.size {
         // Not the first size: the view has a picture to hold only after that.
         if app.map.view_px != [0, 0] {
@@ -1644,7 +1698,11 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
                         }
                     }
                     rustgis_engine::render::RenderOutput::Gpu(scene) => {
-                        if !show_gpu_frame(app, scene, uploaded(done.prepared), &done.view, k, time) {
+                        if show_gpu_frame(app, scene, uploaded(done.prepared), &done.view, k, time) {
+                            // The GPU scene is now on screen: stop any drape worker started while
+                            // trying the GPU off the UI thread.
+                            app.map.tilt_drape.clear();
+                        } else {
                             // Device limits can decline a scene: compose the CPU fallback on
                             // the worker too, keeping oversized images off the UI thread.
                             app.map.tilt_settle.start(ui.ctx(), k, done.map, done.view);
@@ -1703,7 +1761,7 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
             let upload = gpu_upload(app, gpu_ok);
             app.map.tilt_settle.start_prepared(ui.ctx(), key, app.session.map().clone(), view, backend, upload);
             // A worker the system refused wakes no frame: the next draws it here.
-            if (flat_settle || turned_off) && app.map.tilt_settle.failed(key) {
+            if (flat_settle || turned_off || gpu_trying) && app.map.tilt_settle.failed(key) {
                 ui.ctx().request_repaint();
             }
         }
@@ -1724,7 +1782,8 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
                 app.map.gpu_frame = None;
                 draped = app.map.drape.prepare(ui.ctx(), app.session.map_mut(), drape_key, tiles, w, h, ppp, time);
             } else if tilted {
-                tilt_draped = app.map.tilt_drape.prepare(ui.ctx(), app.session.map_mut(), drape_key, tiles, w, h, ppp, time);
+                tilt_draped =
+                    app.map.tilt_drape.prepare_with(ui.ctx(), app.session.map_mut(), drape_key, tiles, w, h, ppp, time, first_off_frame);
             } else if app.map.preview_attempt != Some(key)
                 && !reprojects
                 // The last frame, shifted, stands in while the worker draws or waits for a
@@ -1754,6 +1813,11 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
         let (drape_key, tiles) = drape_state(app);
         app.map.tilt_drape.warm(ui.ctx(), app.session.map_mut(), drape_key, tiles, w, h, ppp, time);
     }
+    // The first drape of a tilt being drawn off the UI thread while moving, none yet to show: the
+    // last frame stands in (as it is, filling the view) until it lands, rather than the view drawn
+    // here. Only while moving (at rest `settling` already owns the exact frame, and animation
+    // playback renders synchronously).
+    let drape_pending = tilted && moving && !tilt_draped && app.map.tilt_drape.pending();
     let interacting = moving && (!globe_view || draped) && (!tilted || tilt_draped);
     if (globe_view || tilted) && moving {
         // Wake up once the motion has settled, for the full-resolution frame.
@@ -1957,7 +2021,11 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
     // the view (moved to the camera below). A scene that doesn't is drawn here as before.
     let defer_moving =
         contents_off && moving && motion.is_none() && !turning && if gpu_vector { scene_holds(app, cam, w, h) } else { has_picture };
-    app.map.change_waiting = stale && !fast_engaged && defer_moving;
+    // While moving on a tilted view, a pending first drape or a revision change whose drape still
+    // shows an earlier revision keeps capture readiness false until resolved, without blocking
+    // same-revision in-motion drape captures.
+    let tilted_change_waiting = tilted && moving && (drape_pending || app.map.key.is_some_and(|k| k.rev != key.rev));
+    app.map.change_waiting = stale && !fast_engaged && (defer_moving || tilted_change_waiting);
     if stale
         && !fast_engaged
         && !motion_off
@@ -1967,6 +2035,7 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
         && !defer_moving
         && !draped
         && !tilt_draped
+        && !drape_pending
         && (motion.is_some()
             || (gpu_ok && !texture_motion)
             || turning
@@ -2061,7 +2130,7 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
             app.session.record_extent();
             app.map.camera_moved = false;
         }
-    } else if stale && !settling && !hold {
+    } else if stale && !settling && !hold && !drape_pending {
         ui.ctx().request_repaint();
     }
 
@@ -2082,7 +2151,7 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
     } else if globe_view {
         app.map.drape.paint_space(ui.ctx(), &painter, rect, app.session.map(), ppp);
     } else if tilt_draped || fade.is_some() {
-        app.map.tilt_drape.paint(&painter, rect, app.session.map());
+        app.map.tilt_drape.paint(ui.ctx(), &painter, rect, app.session.map());
     } else {
         painter.rect_filled(rect, 0.0, c32(background));
     }
@@ -2520,9 +2589,9 @@ fn tex_rect(app: &RustGisApp, cam: Camera, rect: Rect, globe_view: bool) -> Rect
             _ => rect,
         };
     }
-    // A tilted frame isn't shifted (its perspective moves with the camera; the drape stands in
-    // while it moves): it fills the view.
-    if old.pitch != 0.0 || cam.pitch != 0.0 {
+    // A tilted or turned frame isn't shifted (its perspective or bearing moves with the camera;
+    // the drape stands in while it moves): it fills the view.
+    if old.pitch != 0.0 || cam.pitch != 0.0 || old.bearing != cam.bearing {
         return rect;
     }
     let (tw, th) = if app.map.tex_size.0 > 0.0 { app.map.tex_size } else { (w, h) };
@@ -2580,6 +2649,11 @@ struct MovingLabel {
     class: String,
     project: u64,
     map: usize,
+    /// Non-owning layer and table identity when grabbed, so a reload or edit cancels the drag
+    /// without holding a strong `Arc` clone or reacting to unrelated background reads (#2643).
+    layer_instance: u64,
+    replacement: u64,
+    rows: std::sync::Weak<rustgis_engine::data::Table>,
 }
 
 /// The layer's label drawn at a point of the map view (relative to it as `rect` is), topmost first:
@@ -3907,9 +3981,13 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
         } else if let Some(l) = label
             && let Some((layer, feature, class)) = l.collide.source
             && let Some(class) = label_class_name(app, layer, class)
+            && let Some(layer_ref) = app.session.map().layer(layer)
         {
             let (project, map) = (app.session.opened, app.session.project.active_map);
-            app.map.moving_label = Some(MovingLabel { label: l, layer, feature, class, project, map });
+            let layer_instance = layer_ref.instance_id();
+            let replacement = layer_ref.replacement_revision();
+            let rows = layer_ref.dataset.features.allocation_key();
+            app.map.moving_label = Some(MovingLabel { label: l, layer, feature, class, project, map, layer_instance, replacement, rows });
             DragKind::Label { origin }
         } else if middle {
             crate::boxedit::cancel(app);
@@ -3967,7 +4045,14 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
     // Esc, another tool, or another map or project shown drops it where it was.
     if let Some((_, DragKind::Label { origin })) = app.map.drag {
         let same = app.map.moving_label.as_ref().is_some_and(|m| {
-            m.project == app.session.opened && m.map == app.session.project.active_map && app.session.tool == Tool::MoveLabel
+            m.project == app.session.opened
+                && m.map == app.session.project.active_map
+                && app.session.tool == Tool::MoveLabel
+                && app.session.map().layer(m.layer).is_some_and(|l| {
+                    l.instance_id() == m.layer_instance
+                        && l.replacement_revision() == m.replacement
+                        && l.dataset.features.allocation_key().ptr_eq(&m.rows)
+                })
         });
         if !same || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             app.map.cancel_label_drag();
@@ -4354,7 +4439,9 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
                 app.map.popup = match r {
                     Ok(v) if !v.is_null() => {
                         select_first_found(app, &v);
-                        Some(Popup::new(v, c, app.session.project.active_map, app.session.opened))
+                        let mut popup = Popup::new(v, c, app.session.project.active_map, app.session.opened);
+                        popup.capture_layers(app.session.map());
+                        Some(popup)
                     }
                     _ => {
                         clear_selection_quietly(app);
@@ -5116,22 +5203,72 @@ enum Home<'a> {
 /// removed layer leave its list, and it closes when the one it shows is gone or another map is in
 /// view. Checked once per change of the session.
 fn follow_popup(app: &mut RustGisApp) {
-    if app.map.popup_rev == app.session.revision {
+    // Fallback for callers that construct a Popup directly without calling `capture_layers`.
+    if let Some(pp) = &mut app.map.popup
+        && pp.layer_stamps.is_none()
+        && pp.map == app.session.project.active_map
+    {
+        pp.capture_layers(app.session.map());
+    }
+    // Check owner-layer stamps before the revision-only return so a streamed read that replaces a
+    // layer's features via `sync_source_with` (without bumping `session.revision`) refreshes the
+    // popup immediately, while unrelated background `source::wake()` calls leave it open (#2643).
+    let stamps_changed = app.map.popup.as_ref().is_some_and(|pp| {
+        if pp.map != app.session.project.active_map || pp.opened != app.session.opened {
+            return true;
+        }
+        let map = app.session.map();
+        pp.layer_stamps.as_ref().is_some_and(|stamps| {
+            stamps.iter().any(|s| {
+                map.layer(s.id).is_none_or(|l| {
+                    l.instance_id() != s.instance
+                        || l.replacement_revision() != s.replacement
+                        || !l.dataset.features.allocation_key().ptr_eq(&s.rows)
+                })
+            })
+        })
+    });
+    if app.map.popup_rev == app.session.revision && !stamps_changed {
         return;
     }
     app.map.popup_rev = app.session.revision;
     let active = app.session.project.active_map;
     let map = app.session.map();
     let Some(pp) = &mut app.map.popup else { return };
-    // Another map in view, however it came (a tab, the Browser, a command).
-    if pp.map != active {
+    // Another map in view, or another project.
+    if pp.map != active || pp.opened != app.session.opened {
         app.map.popup = None;
         return;
     }
-    let results = pp.info["results"].as_array().cloned().unwrap_or_else(|| vec![pp.info.clone()]);
+    let mut changed_layers = std::collections::HashSet::new();
+    let mut reloaded_windowed = std::collections::HashSet::new();
+    let mut replaced_instances = std::collections::HashSet::new();
+    if let Some(stamps) = &pp.layer_stamps {
+        for s in stamps {
+            if let Some(l) = map.layer(s.id) {
+                if l.instance_id() != s.instance {
+                    replaced_instances.insert(s.id);
+                    continue;
+                }
+                let replaced = l.replacement_revision() != s.replacement;
+                let rows_changed = replaced || !l.dataset.features.allocation_key().ptr_eq(&s.rows);
+                if replaced && l.dataset.windowed {
+                    reloaded_windowed.insert(s.id);
+                } else if rows_changed {
+                    changed_layers.insert(s.id);
+                }
+            }
+        }
+    }
+    let has_results_array = pp.info.get("results").and_then(Value::as_array).is_some();
+    let mut results = pp.info["results"].as_array().cloned().unwrap_or_else(|| vec![pp.info.clone()]);
     let home = |r: &Value| match r.get("layerId").and_then(Value::as_u64) {
         None => Home::NoLayer,
-        Some(id) => u32::try_from(id).ok().and_then(|id| map.layer(id)).map_or(Home::LayerGone, Home::Layer),
+        Some(id) => u32::try_from(id)
+            .ok()
+            .filter(|id| !replaced_instances.contains(id))
+            .and_then(|id| map.layer(id))
+            .map_or(Home::LayerGone, Home::Layer),
     };
     // The feature ids sought in each layer, found in one pass over it.
     let mut sought: std::collections::HashMap<u32, std::collections::HashSet<u64>> = Default::default();
@@ -5141,9 +5278,36 @@ fn follow_popup(app: &mut RustGisApp) {
         }
     }
     let mut found = std::collections::HashSet::new();
+    let mut refreshed: std::collections::HashMap<(u32, u64), (usize, serde_json::Map<String, Value>)> = Default::default();
     for (id, fids) in &sought {
         if let Some(layer) = map.layer(*id) {
-            found.extend(layer.dataset.features.rows().filter(|f| fids.contains(&f.id())).map(|f| (*id, f.id())));
+            let refresh = changed_layers.contains(id);
+            for (row, f) in layer.dataset.features.rows().enumerate() {
+                if !fids.contains(&f.id()) {
+                    continue;
+                }
+                found.insert((*id, f.id()));
+                if refresh {
+                    let mut attrs = serde_json::Map::new();
+                    for (i, field) in layer.dataset.fields.iter().enumerate() {
+                        attrs.insert(field.name.clone(), json!(layer.dataset.value(row, i).to_string()));
+                    }
+                    refreshed.insert((*id, f.id()), (row, attrs));
+                }
+            }
+        }
+    }
+    let mut attributes_updated = false;
+    if !changed_layers.is_empty() {
+        for r in &mut results {
+            if let (Some(id), Some(fid)) = (r.get("layerId").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()), r["fid"].as_u64())
+                && let Some((row, attrs)) = refreshed.get(&(id, fid))
+                && let Some(obj) = r.as_object_mut()
+            {
+                obj.insert("row".into(), json!(*row));
+                obj.insert("attributes".into(), Value::Object(attrs.clone()));
+                attributes_updated = true;
+            }
         }
     }
     let here: Vec<bool> = results
@@ -5152,8 +5316,15 @@ fn follow_popup(app: &mut RustGisApp) {
             // A tile layer's answer, while the layer draws (as `with_answers` keeps them).
             Home::NoLayer => r["tileLayer"].as_str().is_none_or(|name| map.tiles.iter().any(|t| t.name == name && t.draws())),
             Home::LayerGone => false,
-            // A streamed layer holds a window of its features: one outside it isn't gone.
-            Home::Layer(l) => r["fid"].as_u64().is_none_or(|fid| l.dataset.windowed || found.contains(&(l.id, fid))),
+            // A streamed layer holds a window of its features: one outside it isn't gone, unless
+            // the layer itself was reloaded and its old window cleared (#2643).
+            Home::Layer(l) => {
+                if reloaded_windowed.contains(&l.id) {
+                    false
+                } else {
+                    r["fid"].as_u64().is_none_or(|fid| l.dataset.windowed || found.contains(&(l.id, fid)))
+                }
+            }
         })
         .collect();
     let index = pp.index.min(results.len().saturating_sub(1));
@@ -5162,6 +5333,14 @@ fn follow_popup(app: &mut RustGisApp) {
         return;
     }
     if here.iter().all(|h| *h) {
+        if attributes_updated {
+            let mut info = results.first().cloned().unwrap_or_else(|| pp.info.clone());
+            if has_results_array && let Value::Object(o) = &mut info {
+                o.insert("results".into(), Value::Array(results));
+            }
+            pp.info = info;
+        }
+        pp.capture_layers(map);
         return;
     }
     let kept: Vec<Value> = results.iter().zip(here).filter(|(_, h)| *h).map(|(r, _)| r.clone()).collect();
@@ -5171,6 +5350,7 @@ fn follow_popup(app: &mut RustGisApp) {
         o.insert("results".into(), Value::Array(kept));
     }
     pp.info = info;
+    pp.capture_layers(map);
 }
 
 /// Adds what the WMS layers asked answer to the popup, asking a layer from a project once its
@@ -6378,7 +6558,7 @@ fn shown_layers(session: &rustgis_engine::Session) -> u64 {
         (g.id, g.visible, g.min_scale.map(f64::to_bits), g.max_scale.map(f64::to_bits), &g.children, g.parent).hash(&mut h);
     }
     for t in &map.tiles {
-        (&t.name, &t.url, t.draws(), t.over).hash(&mut h);
+        (&t.name, &t.url, t.draws(), t.over, &t.mask).hash(&mut h);
     }
     // What is drawn, not how it looks: view effects and colour vision, like a layer's style,
     // keep the frame until the exact one (at most `KEEP_FRAME_S`).
@@ -7762,7 +7942,7 @@ mod tests {
             cache::set_fetcher_with_origin(move |url, ceiling, done, _| {
                 let clean = cache::split_download_limit(&url).0.to_string();
                 log.lock().unwrap().push((clean.clone(), ceiling));
-                let origin = Origin::with_observed_reach(&clean, observed.min(ceiling)).unwrap();
+                let origin = Origin::with_observed_reach(&clean, observed.narrow(ceiling)).unwrap();
                 done(Ok(cache::Fetched {
                     validators: Default::default(),
                     bytes: b"<WMS_Capabilities version=\"1.3.0\"/>".to_vec(),
@@ -7909,7 +8089,7 @@ mod tests {
         use rustgis_engine::render::rustgis_tiles::address::Origin;
         let _turn = crate::fetching::turn();
         cache::set_fetcher_with_origin(move |url, ceiling, done, _| {
-            let origin = Origin::with_observed_reach(cache::split_download_limit(&url).0, ceiling.min(Reach::Public)).unwrap();
+            let origin = Origin::with_observed_reach(cache::split_download_limit(&url).0, ceiling.narrow(Reach::Public)).unwrap();
             done(Ok(cache::Fetched { validators: Default::default(), bytes: b"<WMS_Capabilities version=\"1.3.0\"/>".to_vec(), origin }));
         });
         let template = |host: &str| {
@@ -9915,6 +10095,232 @@ mod tests {
         assert_eq!(app.session.map().layers[0].source.as_ref().unwrap().error, None);
     }
 
+    /// A tilted view the GPU declines (over the device's limits) is tried off the UI thread, its
+    /// drape standing in, and the drape is kept through each try: after a zoom command (a new
+    /// revision) the GPU is tried again and declines again while the drape it finds shows.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_tilted_view_the_gpu_declines_keeps_its_drape_through_each_try() {
+        use rustgis_engine::data::{Dataset, Geometry, GeometryType};
+        // A device whose buffers can't hold the block's walls.
+        let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+        let defaults = std::sync::Arc::clone(&setup.device_descriptor);
+        setup.device_descriptor = std::sync::Arc::new(move |adapter| {
+            let mut d = defaults(adapter);
+            d.required_limits.max_buffer_size = 1 << 18;
+            d.required_limits.max_storage_buffer_binding_size = d.required_limits.max_storage_buffer_binding_size.min(1 << 18);
+            d
+        });
+        let setup = egui_wgpu::WgpuSetup::CreateNew(setup);
+        let instance = pollster::block_on(setup.new_instance());
+        let Ok(rs) = pollster::block_on(egui_wgpu::RenderState::create(
+            &egui_wgpu::WgpuConfiguration { wgpu_setup: setup, ..Default::default() },
+            &instance,
+            None,
+            egui_wgpu::RendererOptions::PREDICTABLE,
+        )) else {
+            return;
+        };
+        let mut session = rustgis_engine::Session::new(rustgis_engine::Project::default());
+        {
+            let m = session.map_mut();
+            m.layers.clear();
+            m.basemap = rustgis_engine::map::Basemap::Blank;
+            let mut ds = Dataset::new("block", GeometryType::Polygon, vec![]);
+            let n = 20_000;
+            let ring: Vec<Coord> = (0..=n)
+                .map(|i| {
+                    let a = std::f64::consts::TAU * f64::from(i % n) / f64::from(n);
+                    Coord::new(10.0 + 0.5 * a.cos(), 48.0 + 0.5 * a.sin())
+                })
+                .collect();
+            ds.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+            let id = m.add_dataset(ds);
+            if let Some(l) = m.layer_mut(id) {
+                l.extrusion = Some(rustgis_engine::map::effects::Extrusion { height: 20_000.0, ..Default::default() });
+            }
+            m.camera =
+                Camera { center: rustgis_engine::geom::lonlat_to_merc(Coord::new(10.0, 48.0)), res: 200.0, bearing: 0.0, pitch: 0.0 };
+        }
+        let mut app = RustGisApp::new(session);
+        app.set_render_state(Some(rs));
+        app.map.gpu_enabled = true;
+        let mut h =
+            egui_kittest::Harness::builder().with_size(vec2(900.0, 600.0)).with_step_dt(1.0 / 60.0).with_max_steps(10_000).build_ui_state(
+                |ui, app: &mut RustGisApp| {
+                    let ctx = ui.ctx().clone();
+                    app.logic(&ctx);
+                    app.ui(ui);
+                },
+                app,
+            );
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let step = |h: &mut egui_kittest::Harness<'_, RustGisApp>, what: &str| {
+            assert!(std::time::Instant::now() < end, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(2)); // test-wait: polling for frames drawn off the UI thread
+            h.step();
+        };
+        let settle = |h: &mut egui_kittest::Harness<'_, RustGisApp>, what: &str| {
+            while h.state().map.key.is_none_or(|k| k.draft || k.rev != h.state().session.revision) || h.state().map.drawing() {
+                assert!(h.state().map.tilt_drape.drawn() || h.state().session.map().camera.pitch == 0.0, "{what}: the drape was let go");
+                step(h, what);
+            }
+        };
+        settle(&mut h, "the flat frame did not arrive");
+        h.state_mut().run("map.setPitch", json!({"pitch": 55})).unwrap();
+        h.step();
+        assert!(h.state().map.drawing(), "the GPU is tried off the UI thread");
+        assert!(h.state().map.tilt_drape.drawn() || h.state_mut().map.tilt_drape.pending(), "with the drape standing in");
+        // It lands with the map moving (at rest, the exact frame shown, it waits for the next move).
+        while !h.state().map.tilt_drape.drawn() {
+            let now = h.ctx.input(|i| i.time);
+            h.state_mut().map.last_interaction = now;
+            step(&mut h, "the drape did not land");
+        }
+        settle(&mut h, "the tilted frame did not arrive");
+        let cam = h.state().session.map().camera;
+        assert_eq!(h.state().map.gpu_turn_declined, Some(super::declined_at(h.state().session.revision, &cam)), "the GPU declined it");
+        assert!(h.state().map.gpu_frame.is_none());
+        // A zoom command: tried again, the drape standing in and kept through the decline.
+        h.state_mut().run("map.zoomIn", json!({})).unwrap();
+        h.step();
+        assert!(h.state().map.drape_painted, "the drape stands in");
+        settle(&mut h, "the zoomed frame did not arrive");
+        let cam = h.state().session.map().camera;
+        assert_eq!(h.state().map.gpu_turn_declined, Some(super::declined_at(h.state().session.revision, &cam)), "tried again");
+        assert!(h.state().map.gpu_frame.is_none() && h.state().map.tilt_drape.drawn());
+    }
+
+    /// A tilt's first drape, and the drape after a zoom command (a change, as every command is),
+    /// are drawn off the UI thread with their buildings: drawn here, a city's held the window for
+    /// seconds. The flat frame stands in for the first, the last drape for the next.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_tilts_first_drape_and_a_zoom_commands_are_drawn_off_the_ui_thread() {
+        let mut app = RustGisApp::with_sample();
+        app.session.run("layer.extrusion", &json!({"layer": "Countries", "type": "height", "height": 50})).unwrap();
+        let mut h =
+            egui_kittest::Harness::builder().with_size(vec2(900.0, 600.0)).with_step_dt(1.0 / 60.0).with_max_steps(10_000).build_ui_state(
+                |ui, app: &mut RustGisApp| {
+                    let ctx = ui.ctx().clone();
+                    app.logic(&ctx);
+                    app.ui(ui);
+                },
+                app,
+            );
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let step = |h: &mut egui_kittest::Harness<'_, RustGisApp>, what: &str| {
+            assert!(std::time::Instant::now() < end, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(2)); // test-wait: polling for frames drawn off the UI thread
+            h.step();
+        };
+        while h.state().map.key.is_none_or(|k| k.draft) || h.state().map.drawing() {
+            step(&mut h, "the flat frame did not arrive");
+        }
+        // Held, the drape's worker waits to build the buildings' mesh: it can't land early.
+        let held = h.state().map.tilt_drape.hold_mesh_slot();
+        assert!(held.is_some());
+        h.state_mut().run("map.setPitch", json!({"pitch": 55})).unwrap();
+        for _ in 0..3 {
+            let now = h.ctx.input(|i| i.time);
+            h.state_mut().map.last_interaction = now;
+            h.step();
+            assert!(!h.state().map.tilt_drape.drawn(), "no drape drawn in the frame");
+            assert!(h.state_mut().map.tilt_drape.pending(), "it is drawn off the UI thread");
+            assert!(!h.state().map.drape_painted, "the flat frame stands in");
+            assert!(h.state().map.drawing(), "a pending first drape keeps capture readiness false");
+        }
+        drop(held);
+        // It lands with the map moving.
+        while !h.state().map.drape_painted {
+            let now = h.ctx.input(|i| i.time);
+            h.state_mut().map.last_interaction = now;
+            step(&mut h, "the drape did not land");
+        }
+        while h.state().map.key.is_none_or(|k| k.draft || k.cam.4 == 0) || h.state().map.drawing() {
+            step(&mut h, "the tilted frame did not arrive");
+        }
+        let held = h.state().map.tilt_drape.hold_mesh_slot();
+        assert!(held.is_some());
+        let zoomed = h.state().session.map().camera.res / 2.0;
+        h.state_mut().run("map.zoomIn", json!({})).unwrap();
+        // The frame that starts the next drape (the exact frame, drawn off the UI thread too, can
+        // land in any later one).
+        h.step();
+        assert!(h.state().map.drape_painted, "the last drape stands in");
+        assert!(h.state_mut().map.tilt_drape.pending(), "the next is drawn off the UI thread");
+        drop(held);
+        while h.state().map.key.is_none_or(|k| k.draft || k.cam.2 != (zoomed * 1000.0) as i64) || h.state().map.drawing() {
+            step(&mut h, "the zoomed frame did not arrive");
+        }
+    }
+
+    /// A tilted GPU map whose scene already succeeded still routes a zoom command (which bumps
+    /// the revision) through the settle worker off the UI thread instead of rebuilding on it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_tilted_gpu_zoom_command_retries_off_the_ui_thread() {
+        let setup = egui_wgpu::WgpuSetup::CreateNew(egui_wgpu::WgpuSetupCreateNew::without_display_handle());
+        let instance = pollster::block_on(setup.new_instance());
+        let Ok(rs) = pollster::block_on(egui_wgpu::RenderState::create(
+            &egui_wgpu::WgpuConfiguration { wgpu_setup: setup, ..Default::default() },
+            &instance,
+            None,
+            egui_wgpu::RendererOptions::PREDICTABLE,
+        )) else {
+            return;
+        };
+        let mut session = rustgis_engine::Session::new(rustgis_engine::Project::default());
+        {
+            let m = session.map_mut();
+            m.layers.clear();
+            m.basemap = rustgis_engine::map::Basemap::Blank;
+            m.camera =
+                Camera { center: rustgis_engine::geom::lonlat_to_merc(Coord::new(10.0, 48.0)), res: 200.0, bearing: 0.0, pitch: 55.0 };
+        }
+        let mut app = RustGisApp::new(session);
+        app.set_render_state(Some(rs));
+        app.map.gpu_enabled = true;
+        let mut h =
+            egui_kittest::Harness::builder().with_size(vec2(900.0, 600.0)).with_step_dt(1.0 / 60.0).with_max_steps(10_000).build_ui_state(
+                |ui, app: &mut RustGisApp| {
+                    let ctx = ui.ctx().clone();
+                    app.logic(&ctx);
+                    app.ui(ui);
+                },
+                app,
+            );
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let settle = |h: &mut egui_kittest::Harness<'_, RustGisApp>, what: &str| {
+            while h.state().map.key.is_none_or(|k| k.draft || k.rev != h.state().session.revision) || h.state().map.drawing() {
+                assert!(std::time::Instant::now() < end, "{what}");
+                std::thread::sleep(std::time::Duration::from_millis(2)); // test-wait: polling for frames drawn off the UI thread
+                h.step();
+            }
+        };
+        settle(&mut h, "the tilted GPU frame did not arrive");
+        assert!(h.state().map.gpu_frame.is_some(), "the GPU drew the tilted scene");
+        h.state_mut().run("map.zoomIn", json!({})).unwrap();
+        h.step();
+        assert!(h.state().map.drawing(), "the zoomed GPU scene is built off the UI thread");
+        settle(&mut h, "the zoomed GPU frame did not arrive");
+        assert!(h.state().map.gpu_frame.is_some());
+        assert!(!h.state().map.tilt_drape.drawn(), "the drape is cleared once the GPU scene lands");
+    }
+
+    /// Turning a square flat map from 0 to 45 degrees keeps the retained texture filling the view
+    /// rather than collapsing one dimension while the first turned drape is pending.
+    #[test]
+    fn tex_rect_keeps_full_rect_when_bearing_changes() {
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 600.0));
+        let base = Camera { center: Coord::new(0.0, 0.0), res: 100.0, bearing: 0.0, pitch: 0.0 };
+        app.map.tex_camera = base;
+        app.map.tex_size = (600.0, 600.0);
+        let turned = Camera { bearing: 45.0, ..base };
+        assert_eq!(tex_rect(&app, turned, rect, false), rect);
+    }
+
     /// Over terrain the settled frame's mesh is finer than the moving drape's (#1523): the
     /// frame fades in over the drape, rather than replacing it at once, which made the relief's
     /// outline jump.
@@ -10447,5 +10853,101 @@ mod tests {
         // Drawing a new feature doesn't have the limit.
         add_vertex(&mut app, Tool::CreateLine, Coord::new(0.2, 0.2));
         assert_eq!(app.map.sketch.len(), limit + 1);
+    }
+
+    /// An open Identify popup survives unrelated background source reads (`source::wake()`),
+    /// refreshes attributes when its layer is edited without holding a strong `Arc` copy, and
+    /// closes a windowed layer's stale entry when that layer is reloaded (#2643).
+    #[test]
+    fn popup_refreshes_attributes_and_ignores_unrelated_source_wake() {
+        let mut app = RustGisApp::with_sample();
+        let cities = app.session.map().layer_by_name("Cities").unwrap();
+        let layer_id = cities.id;
+        let fid = cities.dataset.features.row(0).unwrap().id();
+        let name_idx = cities.dataset.field_index("name").unwrap();
+        let orig_name = cities.dataset.value(0, name_idx).to_string();
+        let info = json!({
+            "layer": "Cities",
+            "layerId": layer_id,
+            "row": 0,
+            "fid": fid,
+            "attributes": {"name": orig_name},
+            "results": [{
+                "layer": "Cities",
+                "layerId": layer_id,
+                "row": 0,
+                "fid": fid,
+                "attributes": {"name": orig_name}
+            }]
+        });
+        let mut popup = Popup::new(info, Coord::new(0.0, 0.0), app.session.project.active_map, app.session.opened);
+        popup.capture_layers(app.session.map());
+        app.map.popup = Some(popup);
+        app.map.popup_rev = app.session.revision;
+        // Unrelated background source reads must NOT close the popup.
+        rustgis_engine::map::source::wake();
+        follow_popup(&mut app);
+        assert!(app.map.popup.is_some(), "unrelated source::wake() must not close popup");
+        // Popup holds only a Weak allocation key, so editing replaces the allocation without
+        // forcing an extra copy from a strong Popup Arc.
+        let before_key = app.session.map().layer(layer_id).unwrap().dataset.features.allocation_key();
+        app.run("edit.setValue", json!({"layer": layer_id, "row": 0, "field": "name", "value": "Renamed City"})).unwrap();
+        assert!(!before_key.ptr_eq(&app.session.map().layer(layer_id).unwrap().dataset.features.allocation_key()));
+        follow_popup(&mut app);
+        let pp = app.map.popup.as_ref().expect("popup stays open with refreshed attributes");
+        assert_eq!(pp.info["attributes"]["name"], json!("Renamed City"));
+        assert_eq!(pp.info["results"][0]["attributes"]["name"], json!("Renamed City"));
+        // A direct feature update without bumping `session.revision` (as a streamed window install
+        // does) still refreshes the popup because `follow_popup` checks owner-layer stamps first.
+        app.session.map_mut().layer_mut(layer_id).unwrap().dataset.features.set_value(
+            0,
+            name_idx,
+            rustgis_engine::data::Value::Text("Streamed City".into()),
+        );
+        follow_popup(&mut app);
+        let pp = app.map.popup.as_ref().expect("popup stays open after streamed update");
+        assert_eq!(pp.info["attributes"]["name"], json!("Streamed City"));
+        // Reloading a windowed (streamed) layer closes its stale popup entry.
+        {
+            let l = app.session.map_mut().layer_mut(layer_id).unwrap();
+            l.dataset.windowed = true;
+            l.touch_replacement();
+        }
+        app.session.revision += 1;
+        follow_popup(&mut app);
+        assert!(app.map.popup.is_none(), "reloading a windowed layer must close its stale popup");
+        // Multi-result popup: dropping a removed or reloaded layer's result also drops its stamp
+        // so subsequent frames do not re-scan remaining layers.
+        let rivers = app.session.map().layer_by_name("Rivers").unwrap();
+        let rivers_id = rivers.id;
+        let river_fid = rivers.dataset.features.row(0).unwrap().id();
+        let countries = app.session.map().layer_by_name("Countries").unwrap();
+        let countries_id = countries.id;
+        let country_fid = countries.dataset.features.row(0).unwrap().id();
+        let multi = json!({
+            "layer": "Rivers",
+            "layerId": rivers_id,
+            "row": 0,
+            "fid": river_fid,
+            "attributes": {},
+            "results": [
+                {"layer": "Rivers", "layerId": rivers_id, "row": 0, "fid": river_fid, "attributes": {}},
+                {"layer": "Countries", "layerId": countries_id, "row": 0, "fid": country_fid, "attributes": {}}
+            ]
+        });
+        let mut popup = Popup::new(multi, Coord::new(0.0, 0.0), app.session.project.active_map, app.session.opened);
+        popup.capture_layers(app.session.map());
+        app.map.popup = Some(popup);
+        app.map.popup_rev = app.session.revision;
+        {
+            let l = app.session.map_mut().layer_mut(countries_id).unwrap();
+            l.dataset.windowed = true;
+            l.touch_replacement();
+        }
+        follow_popup(&mut app);
+        let pp = app.map.popup.as_ref().expect("popup stays open for surviving Rivers result");
+        let stamps = pp.layer_stamps.as_ref().unwrap();
+        assert_eq!(stamps.len(), 1, "dropped Countries result must not keep a stale stamp");
+        assert_eq!(stamps[0].id, rivers_id);
     }
 }

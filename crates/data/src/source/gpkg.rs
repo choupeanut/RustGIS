@@ -1158,12 +1158,12 @@ impl FeatureSource for GpkgSource {
         &self,
         check_workspace: &dyn Fn(usize) -> Result<()>,
         workspace_left: &dyn Fn() -> usize,
-        mixed: &std::cell::Cell<usize>,
+        split: &super::split::SplitProgress,
         visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
     ) -> Option<Result<Batch>> {
         Some(self.visit_rows(
             None,
-            super::chunk_memory::ReadRows::Whole { check_workspace, visit, mixed: Some(mixed) },
+            super::chunk_memory::ReadRows::Whole { check_workspace, workspace_left: None, visit, split: Some(split) },
             Some(workspace_left),
             None,
         ))
@@ -1174,7 +1174,12 @@ impl FeatureSource for GpkgSource {
         check_workspace: &dyn Fn(usize) -> Result<()>,
         visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
     ) -> Option<Result<Batch>> {
-        Some(self.visit_rows(None, super::chunk_memory::ReadRows::Whole { check_workspace, visit, mixed: None }, None, None))
+        Some(self.visit_rows(
+            None,
+            super::chunk_memory::ReadRows::Whole { check_workspace, workspace_left: None, visit, split: None },
+            None,
+            None,
+        ))
     }
 
     fn visit_whole_rows_with_workspace(
@@ -1185,7 +1190,7 @@ impl FeatureSource for GpkgSource {
     ) -> Option<Result<Batch>> {
         Some(self.visit_rows(
             None,
-            super::chunk_memory::ReadRows::Whole { check_workspace, visit, mixed: None },
+            super::chunk_memory::ReadRows::Whole { check_workspace, workspace_left: None, visit, split: None },
             Some(workspace_left),
             None,
         ))
@@ -1214,7 +1219,7 @@ impl FeatureSource for GpkgSource {
         let fields: Vec<Field> = keep.iter().filter_map(|&k| self.info.fields.get(k).cloned()).collect();
         Some(self.visit_rows(
             None,
-            super::chunk_memory::ReadRows::Whole { check_workspace, visit, mixed: None },
+            super::chunk_memory::ReadRows::Whole { check_workspace, workspace_left: None, visit, split: None },
             Some(workspace_left),
             Some(&fields),
         ))
@@ -2028,8 +2033,11 @@ fn create(
     let layout = plan(name, geometry_type, fields, multi_points, mixed, srs_id);
     // The page size goes first: it can't change once anything is written.
     let page = page_size(fields, first).map_or_else(String::new, |p| format!("PRAGMA page_size = {p};"));
+    // The page cache a read takes, not SQLite's 2 MB: with less, filling the spatial index
+    // ([`fill_index`]) writes its nodes out to the file and reads them back again and again.
+    // It changes no byte of the file.
     conn.execute_batch(&format!(
-        "{page} PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF;
+        "{page} PRAGMA cache_size = -{PAGE_CACHE_KIB}; PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF;
         PRAGMA application_id = 1196444487; PRAGMA user_version = 10400;
         {METADATA} {FEATURE_METADATA} BEGIN;"
     ))

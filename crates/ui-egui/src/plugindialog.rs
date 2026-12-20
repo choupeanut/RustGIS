@@ -391,7 +391,8 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                             ui.add(egui::Label::new(RichText::new(t).monospace()).selectable(true));
                         }
                         Err(e) => {
-                            ui.colored_label(ui.visuals().error_fg_color, e);
+                            let red = ui.visuals().error_fg_color;
+                            crate::diagnosticlog::error_line(ui, e, |text| text.color(red));
                         }
                     },
                 );
@@ -412,7 +413,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
             if !ready {
                 d.result = None;
             }
-        } else if tab_clicked || again || d.opening {
+        } else if tab_clicked || again || (d.opening && c.run_on_open) {
             run = ready;
             d.again = false;
             // A tab that can't run yet doesn't show the last one's answer.
@@ -480,6 +481,7 @@ fn layer_kind(kind: &str) -> Option<ParamKind> {
         "vectorLayer" | "table" => ParamKind::VectorLayer,
         "polygonLayer" => ParamKind::PolygonLayer,
         "pointLayer" => ParamKind::PointLayer,
+        "lineLayer" => ParamKind::LineLayer,
         "rasterLayer" => ParamKind::RasterLayer,
         _ => return None,
     })
@@ -767,6 +769,7 @@ mod tests {
         let parts = json!({"name": "part", "label": "Part", "kind": "choice", "tabs": true,
             "choices": ["Authors", "Sources", "Contributing"], "default": "Sources"});
         commands.push(json!({"id": "qt", "label": "Echo Tabs", "form": [parts.clone()]}));
+        commands.push(json!({"id": "qo", "label": "Echo Tabs Manual", "runOnOpen": false, "form": [parts.clone()]}));
         commands.push(json!({"id": "qr", "label": "Echo Tabs Required", "form": [
             {"name": "note", "label": "Note", "kind": "text", "required": true}, parts
         ]}));
@@ -1144,6 +1147,20 @@ mod tests {
         h.run();
         assert_eq!(echoed(&h), json!({"part": "Authors"}));
         plugins::unload("ui-dialog-tabs");
+    }
+
+    /// A tabbed dialog with `"runOnOpen": false` stays idle until the user clicks a tab (#2642).
+    #[test]
+    fn a_tab_dialog_with_run_on_open_false_waits_for_a_click() {
+        let mut h = launch("ui-dialog-tabs-opt-out");
+        h.state_mut().run_by_user("plugin:ui-dialog-tabs-opt-out/qo", Value::Null).unwrap();
+        h.run();
+        assert!(dialog(&h).result.is_none(), "must not run on open when runOnOpen is false");
+        assert!(dialog(&h).asked.is_none());
+        h.get_by_label("Sources").click();
+        h.run();
+        assert_eq!(echoed(&h), json!({"part": "Sources"}));
+        plugins::unload("ui-dialog-tabs-opt-out");
     }
 
     /// With a required field empty, the dialog doesn't run on opening, and a tab clicked only

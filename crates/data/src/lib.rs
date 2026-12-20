@@ -71,6 +71,7 @@ pub mod source;
 pub mod source_layers;
 pub mod sqlite;
 pub mod subject;
+pub mod suggest;
 pub mod sync;
 pub mod threads;
 pub mod time;
@@ -132,6 +133,10 @@ pub enum DataError {
     /// which Zarr reads as its fill value, told apart from a slice that can't be read.
     #[error("{0}: none of the slice's chunks could be read")]
     NoChunks(String),
+    /// A request that failed in the network, its cause known to the transport
+    /// ([`source::remote::Transport`]), with its message.
+    #[error("{1}")]
+    Network(source::remote::Transport, String),
     /// Stopped because its run was cancelled ([`progress`]).
     #[error("cancelled")]
     Cancelled,
@@ -148,6 +153,7 @@ impl DataError {
             Self::Login(_) => Some(error::ErrorCode::SourceAccessDenied),
             Self::MissingGeoreferencing(_) => Some(error::ErrorCode::MissingGeoreferencing),
             Self::NoReader(_) => Some(error::ErrorCode::UnsupportedFormat),
+            Self::Network(cause, _) => Some(cause.code()),
             _ => None,
         }
     }
@@ -261,6 +267,7 @@ impl DataError {
             DataError::Unsupported(m) => DataError::Unsupported(without_secret(m, secret)),
             DataError::NoReader(m) => DataError::NoReader(without_secret(m, secret)),
             DataError::NoChunks(m) => DataError::NoChunks(without_secret(m, secret)),
+            DataError::Network(cause, m) => DataError::Network(cause, without_secret(m, secret)),
             DataError::Io(e) => DataError::Io(redact_io(e, secret)),
             DataError::Cancelled => DataError::Cancelled,
         }
@@ -549,8 +556,8 @@ pub struct Features {
     id_floor: u64,
 }
 
-pub use columns::Table;
 use columns::measured;
+pub use columns::{ColumnSnapshot, Table};
 
 /// One piece of a layer's storage that copies of it share (a part of a column, or of the ids or
 /// geometry), without keeping it: what Undo's memory budget counts once however many snapshots
@@ -593,6 +600,15 @@ impl Piece {
             return measured(geoms, &block);
         }
         0
+    }
+
+    /// What an edit that adds, removes or moves rows allocates rebuilding it, where that is more
+    /// than a copy of its [`measure`](Piece::measure): a column chunk kept as numbers is rebuilt
+    /// as values, three times its size, while Undo keeps the numbers. 0 for anything else, and
+    /// once nothing holds it.
+    pub fn rebuilt_bytes(&self) -> usize {
+        let Some(held) = self.held.upgrade() else { return 0 };
+        held.downcast_ref::<columns::Col>().map_or(0, columns::Col::rebuilt_bytes)
     }
 }
 
@@ -853,7 +869,9 @@ impl<'de> serde::de::Visitor<'de> for RowsVisitor {
                     "row widths would add too much attribute padding: repair the layer's extra attributes before opening it",
                 ));
             }
-            features.try_extend_read(part, next_width).map_err(|_| A::Error::custom("not enough memory to store the layer's rows"))?;
+            features
+                .try_extend_read(part, next_width, None)
+                .map_err(|_| A::Error::custom("not enough memory to store the layer's rows"))?;
             progress::check().map_err(A::Error::custom)?;
             if last {
                 return Ok(features);
@@ -1590,6 +1608,73 @@ pub fn find_field(fields: &[Field], name: &str) -> std::result::Result<Option<us
 /// The rows a thread of [`ReadPlaces::of`] takes at a time.
 const PLACES_PIECE: usize = 512;
 
+/// The box in longitude/latitude of every place of `features` that `to` converts, as
+/// [`Dataset::lonlat_extent_of`] finds it, on `threads` threads, this one among them: each takes
+/// the next [`PLACES_PIECE`] rows until none are left, calling `look` before each piece (with the
+/// run's probe installed) and stopping all of them when it fails, and once more after they all
+/// finish. A box joined from boxes is the same whichever thread boxed which rows. A thread the OS
+/// refuses leaves its share to the others; one that panics passes its panic on.
+fn rows_lonlat_extent<E: Send>(
+    features: &Features,
+    to: &raster::Reprojection,
+    threads: usize,
+    look: &(impl Fn() -> std::result::Result<(), E> + Sync),
+) -> std::result::Result<Extent, E> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+    let n = features.len();
+    let boxed = |rows: std::ops::Range<usize>, out: &mut Extent| {
+        for g in rows.filter_map(|i| features.geometry(i)) {
+            g.for_each_coord(|c| {
+                if let Some(l) = to.point(c) {
+                    out.expand(l);
+                }
+            });
+        }
+    };
+    if threads <= 1 || cfg!(target_arch = "wasm32") {
+        let mut out = Extent::EMPTY;
+        for start in (0..n).step_by(PLACES_PIECE) {
+            look()?;
+            boxed(start..start.saturating_add(PLACES_PIECE).min(n), &mut out);
+        }
+        look()?;
+        return Ok(out);
+    }
+    let next = AtomicUsize::new(0);
+    let stopped = AtomicBool::new(false);
+    let probe = progress::current();
+    let work = || -> std::result::Result<Extent, E> {
+        let _probe = progress::install(probe.clone());
+        let mut out = Extent::EMPTY;
+        while !stopped.load(Relaxed) {
+            let start = next.fetch_add(PLACES_PIECE, Relaxed);
+            if start >= n {
+                break;
+            }
+            if let Err(e) = look() {
+                stopped.store(true, Relaxed);
+                return Err(e);
+            }
+            boxed(start..start.saturating_add(PLACES_PIECE).min(n), &mut out);
+        }
+        Ok(out)
+    };
+    let boxes = std::thread::scope(|scope| {
+        let others: Vec<_> = (1..threads).filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok()).collect();
+        let mut boxes = vec![work()];
+        for h in others {
+            match h.join() {
+                Ok(r) => boxes.push(r),
+                Err(p) => std::panic::resume_unwind(p),
+            }
+        }
+        boxes
+    });
+    // A Cancel that came after the last piece was taken, which no thread may have seen.
+    look()?;
+    boxes.into_iter().try_fold(Extent::EMPTY, |all, e| Ok(all.union(&e?)))
+}
+
 /// Places a reader keeps in the source's system, counted across a whole read.
 #[derive(Default)]
 pub(crate) struct ReadPlaces {
@@ -1762,24 +1847,60 @@ impl Dataset {
         self.features.rows().filter_map(RowRef::geometry).fold(Extent::EMPTY, |e, g| e.union(&g.extent()))
     }
 
+    /// The box in longitude/latitude already kept for this dataset's current geometry and system,
+    /// without scanning its rows.
+    pub fn kept_lonlat_extent(&self) -> Option<Extent> {
+        self.features.kept_lonlat_extent(self.coord_crs())
+    }
+
     /// The box around its features' geometry in longitude/latitude: [`Dataset::extent`] through
     /// [`Dataset::extent_to_lonlat`].
     ///
     /// Found once for its geometry: kept by the reader's pass that converted each place
-    /// ([`Features::keep_lonlat_extent`]) or by the first call.
+    /// ([`Features::keep_lonlat_extent`]) or by the first call, which converts them on several
+    /// threads for a large layer.
     pub fn lonlat_extent(&self) -> Extent {
+        let Ok(e) = self.lonlat_extent_looking(|| Ok::<(), std::convert::Infallible>(()));
+        e
+    }
+
+    /// [`Dataset::lonlat_extent`] for a command that can be cancelled (an export): stopped when
+    /// its run is asked to stop ([`progress::check`]), looked at between pieces of rows, keeping
+    /// nothing then.
+    pub fn lonlat_extent_checked(&self) -> Result<Extent> {
+        self.lonlat_extent_looking(progress::check)
+    }
+
+    /// [`Dataset::lonlat_extent`], stopped when `look` fails.
+    fn lonlat_extent_looking<E: Send>(&self, look: impl Fn() -> std::result::Result<(), E> + Sync) -> std::result::Result<Extent, E> {
         let crs = self.coord_crs();
         if let Some(e) = self.features.kept_lonlat_extent(crs) {
-            return e;
+            look()?;
+            return Ok(e);
         }
         let generation = raster::crs::grid_generation();
-        let e = self.lonlat_extent_of(self.features.rows().filter_map(RowRef::geometry));
         // Not kept when the system can't be converted (empty, as nothing converts), which a later
-        // look should try again.
-        if self.drawn_conversion().is_ok() {
-            self.features.keep_lonlat_extent(crs, generation, e);
-        }
-        e
+        // look should try again. As `lonlat_extent_of` converts: where the map draws them.
+        let Ok(to) = self.drawn_conversion().map(raster::Reprojection::unnoted) else {
+            look()?;
+            return Ok(Extent::EMPTY);
+        };
+        let e = if to.is_identity() {
+            let n = self.features.len();
+            let mut out = Extent::EMPTY;
+            for start in (0..n).step_by(PLACES_PIECE) {
+                look()?;
+                for g in (start..start.saturating_add(PLACES_PIECE).min(n)).filter_map(|i| self.features.geometry(i)) {
+                    out = out.union(&g.extent());
+                }
+            }
+            look()?;
+            out
+        } else {
+            rows_lonlat_extent(&self.features, &to, io::conversion_threads(self.features.len()), &look)?
+        };
+        self.features.keep_lonlat_extent(crs, generation, e);
+        Ok(e)
     }
 
     /// The box in longitude/latitude around `geometries` (its own): exactly that of their places
@@ -2392,6 +2513,101 @@ mod tests {
         ds.lonlat_extent_of(ds.features.rows().filter_map(RowRef::geometry))
     }
 
+    /// 20,000 lines held in UTM zone 31N, every 97th reaching where UTM has no place, and the
+    /// layer's westernmost and northernmost places in rows in the middle.
+    fn many_utm_lines() -> Dataset {
+        let utm = raster::Crs::from_epsg(32631).unwrap();
+        let mut ds = Dataset::new("lines", GeometryType::Polyline, vec![]);
+        for i in 0..20_000u32 {
+            let (x, y) = (400_000.0 + f64::from(i % 1000) * 13.0, 5_300_000.0 + f64::from(i % 700) * 11.0);
+            let end = match i {
+                13_337 => Coord::new(250_000.0, y),
+                7_001 => Coord::new(x, 5_900_000.0),
+                _ if i % 97 == 0 => Coord::new(1e9, y),
+                _ => Coord::new(x + 500.0, y + 300.0),
+            };
+            ds.push(Some(Geometry::Line(vec![vec![Coord::new(x, y), end]])), vec![]);
+        }
+        (ds.held_in, ds.crs) = (utm, Some(utm));
+        ds
+    }
+
+    /// A large layer's box in longitude/latitude found on several threads is the one found on
+    /// one, which is the box of every place converted, and is what the layer's extent gives.
+    #[test]
+    fn a_large_layers_lonlat_box_is_found_on_threads_as_on_one() {
+        let ds = many_utm_lines();
+        let to = ds.drawn_conversion().map(raster::Reprojection::unnoted).unwrap();
+        let on = |threads| rows_lonlat_extent(&ds.features, &to, threads, &|| Ok::<(), std::convert::Infallible>(())).unwrap();
+        let alone = on(1);
+        assert_eq!(alone, fresh_lonlat_extent(&ds));
+        for threads in [2, 3, 8] {
+            assert_eq!(on(threads), alone, "on {threads} threads");
+        }
+        assert_eq!(ds.lonlat_extent(), alone);
+        // Rows 13,337 and 7,001 hold the westernmost and northernmost places.
+        let west = to.point(Coord::new(250_000.0, 5_300_000.0 + f64::from(13_337u32 % 700) * 11.0)).unwrap();
+        let north = to.point(Coord::new(400_000.0 + f64::from(7_001u32 % 1000) * 13.0, 5_900_000.0)).unwrap();
+        assert_eq!((alone.min_x, alone.max_y), (west.x, north.y));
+    }
+
+    /// An export's look at the layer's box in longitude/latitude stops when its run is
+    /// cancelled, on whichever thread sees it, and keeps no box; the next look finds the whole box.
+    #[test]
+    fn a_cancelled_lonlat_box_stops_and_keeps_nothing() {
+        let ds = many_utm_lines();
+        let utm = ds.coord_crs();
+        let probe = std::sync::Arc::new(progress::tests::Counted { after_checks: Some(3), ..Default::default() });
+        {
+            let _probe = progress::install(Some(probe.clone()));
+            assert!(matches!(ds.lonlat_extent_checked(), Err(DataError::Cancelled)));
+        }
+        assert_eq!(ds.features.kept_lonlat_extent(utm), None, "a stopped look keeps no box");
+        assert_eq!(ds.lonlat_extent_checked().unwrap(), fresh_lonlat_extent(&ds));
+        assert_eq!(ds.features.kept_lonlat_extent(utm), Some(fresh_lonlat_extent(&ds)));
+    }
+
+    /// Checked extent lookup honors Cancel on every path: identity scans between pieces (without
+    /// keeping a partial box), cached boxes, and datasets whose CRS cannot be converted.
+    #[test]
+    fn a_cancelled_lonlat_box_stops_on_identity_cached_and_unconvertible() {
+        let mut lonlat = Dataset::new("pts", GeometryType::Point, vec![]);
+        for i in 0..(PLACES_PIECE * 3 + 5) {
+            let x = -10.0 + (i as f64) * 0.01;
+            let y = 40.0 + ((i % 100) as f64) * 0.01;
+            lonlat.push(Some(Geometry::Point(Coord::new(x, y))), vec![]);
+        }
+        let expected = fresh_lonlat_extent(&lonlat);
+        let probe = std::sync::Arc::new(progress::tests::Counted { after_checks: Some(2), ..Default::default() });
+        {
+            let _probe = progress::install(Some(probe));
+            assert!(matches!(lonlat.lonlat_extent_checked(), Err(DataError::Cancelled)));
+        }
+        assert_eq!(lonlat.features.kept_lonlat_extent(raster::Crs::LonLat), None, "a stopped identity look keeps no box");
+        assert_eq!(lonlat.lonlat_extent_checked().unwrap(), expected);
+
+        // Cached box still observes an already-cancelled probe.
+        let cached = utm_lines();
+        let cached_expected = cached.lonlat_extent();
+        assert_eq!(cached.features.kept_lonlat_extent(cached.coord_crs()), Some(cached_expected));
+        let cancelled = std::sync::Arc::new(progress::tests::Counted { after_checks: Some(0), ..Default::default() });
+        {
+            let _probe = progress::install(Some(cancelled));
+            assert!(matches!(cached.lonlat_extent_checked(), Err(DataError::Cancelled)));
+        }
+
+        // Unavailable conversion still observes an already-cancelled probe.
+        let mut unconvertible = Dataset::new("bad", GeometryType::Point, vec![]);
+        unconvertible.push(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![]);
+        unconvertible.held_in = raster::Crs::Epsg(65_535);
+        assert!(unconvertible.drawn_conversion().is_err());
+        let cancelled = std::sync::Arc::new(progress::tests::Counted { after_checks: Some(0), ..Default::default() });
+        {
+            let _probe = progress::install(Some(cancelled));
+            assert!(matches!(unconvertible.lonlat_extent_checked(), Err(DataError::Cancelled)));
+        }
+    }
+
     /// A whole read's pass over each place keeps the layer's box in longitude/latitude, so its
     /// extent doesn't convert every place again: the box a fresh pass finds, the places of a
     /// feature with one that can't be converted included. A copy shares it; a change to the
@@ -2701,6 +2917,25 @@ mod tests {
         assert!(!fired);
         let ((), fired) = before_rows_copy(Box::new(|| panic!("no existing column was copied")), || features.add_column(Value::Null));
         assert!(!fired);
+    }
+
+    /// The most an edit of rows allocates, as the edit gate reads it ([`Piece::rebuilt_bytes`]
+    /// beside each piece's size), covers deleting rows from chunks kept as numbers: the rows left
+    /// are rebuilt as values, three times the numbers, while the snapshot keeps the numbers.
+    #[test]
+    fn deleting_rows_of_typed_chunks_fits_in_what_the_edit_gate_charges() {
+        let rows: Vec<Feature> = (0..4 * columns::PART).map(|i| Feature::new(i as u64 + 1, None, vec![Value::Int(i as i64)])).collect();
+        let input = Features::from(rows);
+        let stored = input.pieces().map(|p| p.measure(memory::allocation_block)).sum::<usize>() as u64;
+        let bound = input.pieces().map(|p| p.measure(memory::allocation_block).max(p.rebuilt_bytes())).sum::<usize>() as u64;
+        let delete = |features: &mut Features| features.retain_rows(|r| !r.id().is_multiple_of(100));
+        let mut features = input.clone();
+        let ((), fired) = before_rows_copy_past(bound, Box::new(|| panic!("the delete fits in the bound")), || delete(&mut features));
+        assert!(!fired);
+        assert_eq!(features.len(), 4 * columns::PART - 4 * columns::PART / 100);
+        // The stored size alone is too small for it.
+        let mut features = input.clone();
+        assert!(before_rows_copy_past(stored, Box::new(|| {}), || delete(&mut features)).1);
     }
 
     /// Columns cancelled before their first row charge nothing: a room too small for them doesn't

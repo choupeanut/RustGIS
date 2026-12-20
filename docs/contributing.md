@@ -114,7 +114,7 @@ Other workspace tasks:
 | `cargo xtask test-hygiene` | Check tests for documented timer waits (`// test-wait:`), `#[ignore = "..."]` reasons and tautological assertions |
 | `cargo xtask attribution` | Check that every image and font file has a row in `ATTRIBUTION.md` (its path, a directory above it or a pattern in backticks; a bare name covers a file at the repository root) |
 | `cargo xtask rows [--update]` | Check that direct `Feature` row accesses outside `rustgis-data` stay within `xtask/row-uses.txt`; `--update` writes a lower count |
-| `cargo xtask memory` | Measure peak memory of representative CLI workflows against `xtask/memory-limits.txt` (Linux) |
+| `cargo xtask memory` | Measure peak memory of representative CLI workflows against `xtask/memory-limits.txt` (Linux); `--formats` only reports what each file format takes once read, as a multiple of its size on disk |
 | `cargo xtask commands` | Refresh `crates/engine/command-surface.txt` after adding, removing or renaming a registered command or parameter |
 | `cargo xtask schema [--check]` | Regenerate `schema/project.schema.json` from the saved project types, or verify it is up to date (`--check`) |
 | `cargo xtask notices` | Regenerate the shipped `THIRD-PARTY-LICENSES.txt` files after changing dependencies, or after adding code or data from another project to `INCLUDED` in `xtask/src/notices.rs` (with its licence text in `third-party/`); requires `cargo-about` |
@@ -420,7 +420,16 @@ pane (see [AI Assistant](user-guide/assistant.md#choosing-a-model)).
 5. When it passes, publish a GitHub release tagged `v<version>` (the tag must match `Cargo.toml`).
 
 The **Release** workflow then builds and attaches the Windows installers, zip and MSIX, the
-macOS DMGs, the Linux tarballs, `.deb` and `.rpm` packages and AppImages, and `SHA256SUMS`. To try the packaging locally:
+macOS DMGs, the Linux tarballs, `.deb` and `.rpm` packages and AppImages, the MCP bundles
+(`.mcpb`) and `SHA256SUMS`.
+The **Docker images** workflow publishes the web app and command line images for the release, then
+lists its version in the MCP Registry (**MCP Registry** workflow, from `server.json` plus the
+release's MCP bundles, which it waits for; not for pre-releases). Nothing needs doing for that; if
+the listing fails, rerun the failed job, or run
+`gh workflow run mcp-registry.yml -R opengeos/RustGIS --ref main -f version=<version>`, which
+publishes the `server.json` of that release's tag. The listing records each bundle's checksum, so
+don't replace a `.mcpb` on a release once it's listed: clients would refuse the new file. Fix it in
+a new release instead. To try the packaging locally:
 
 ```sh
 cargo build --release --locked -p rustgis -p rustgis-cli

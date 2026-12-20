@@ -504,11 +504,14 @@ fn find_file(dir: &Path, name: &str) -> Result<Option<PathBuf>> {
 /// The `hdr.adf` of the grid `path` is: that file when `path` is one (named so in any case), or the one in the
 /// folder `path`, which is looked for by its two usual spellings (`hdr.adf`, `HDR.ADF`) and no other: a few stats,
 /// not a look through the folder, since this decides where Add Data sends a path before any reading is done.
+/// A folder that is a Zarr store ([`super::zarr::is_store`]) is not a grid by its folder, though a file in it named `hdr.adf` is.
 /// `None` for anything else, and for a folder that can't be looked into (reading it then says why).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn grid_header(path: &Path) -> Option<PathBuf> {
     if path.is_dir() {
-        return ["hdr.adf", "HDR.ADF"].iter().map(|name| path.join(name)).find(|header| header.is_file());
+        // A Zarr store is a Zarr store, whatever else is in its folder: its route (variable, scale) comes first.
+        let header = ["hdr.adf", "HDR.ADF"].iter().map(|name| path.join(name)).find(|header| header.is_file());
+        return header.filter(|_| !super::zarr::is_store(path));
     }
     let is_header = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("hdr.adf"));
     (is_header && path.is_file()).then(|| path.to_path_buf())
@@ -1183,6 +1186,21 @@ mod tests {
             assert_eq!(source_path(&both.join("HDR.ADF")), Some(both.join("HDR.ADF")));
             assert_eq!(source_path(&both.join("hdr.adf")), Some(both.clone()));
         }
+    }
+
+    /// A Zarr store that also holds an `hdr.adf` is a Zarr store by its folder (its variable and scale are read as before);
+    /// the header named on its own is still a grid.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_zarr_store_is_not_a_grid_by_its_folder() {
+        let guard = TempDir::new("rustgis-aig-zarr");
+        let dir = guard.0.join("cube.zarr");
+        write_files(&dir, &constant(7), false);
+        assert!(is_grid_path(&dir.to_string_lossy()));
+        std::fs::write(dir.join("zarr.json"), "{}").unwrap();
+        assert!(!is_grid_path(&dir.to_string_lossy()));
+        assert!(grid_header(&dir).is_none() && source_path(&dir).is_none());
+        assert!(is_grid_path(&dir.join("hdr.adf").to_string_lossy()));
     }
 
     #[test]

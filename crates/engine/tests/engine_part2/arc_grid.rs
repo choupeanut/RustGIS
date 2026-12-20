@@ -154,21 +154,57 @@ fn an_explicit_header_in_any_case_is_the_one_added() {
     std::fs::create_dir_all(&only).unwrap();
     write_grid(&only);
     std::fs::rename(only.join("hdr.adf"), only.join("Hdr.Adf")).unwrap();
+    let mut paths = vec![only.join("Hdr.Adf")];
     let both = root.0.join("both");
     std::fs::create_dir_all(&both).unwrap();
     write_grid(&both);
-    std::fs::copy(both.join("hdr.adf"), both.join("HDR.ADF")).unwrap();
-    // The other spelling is a floating-point grid, which isn't read yet.
-    let mut stale = std::fs::read(both.join("hdr.adf")).unwrap();
-    stale[16..20].copy_from_slice(&2i32.to_be_bytes());
-    std::fs::write(both.join("hdr.adf"), stale).unwrap();
-    // A file system that doesn't tell the two spellings apart holds one file.
-    if std::fs::read(both.join("HDR.ADF")).unwrap() != std::fs::read(both.join("hdr.adf")).unwrap() {
-        for path in [only.join("Hdr.Adf"), both.join("HDR.ADF")] {
-            let result = s.run("layer.addData", &json!({"path": path})).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-            let layer = s.map().layer(result["layer"].as_u64().unwrap() as u32).unwrap();
-            let r = layer.raster.as_ref().and_then(|r| r.data.as_ref()).unwrap();
-            assert_eq!((r.width, r.height, r.value(0, 0, 0)), (4, 2, Some(9.0)), "{}", path.display());
-        }
+    // A file system that doesn't tell the two spellings apart holds one file under both: it has no such fixture, so
+    // `HDR.ADF` is looked for before it is made (copying would truncate the header it copies from).
+    if !both.join("HDR.ADF").exists() {
+        std::fs::copy(both.join("hdr.adf"), both.join("HDR.ADF")).unwrap();
+        // The other spelling is a floating-point grid, which isn't read yet.
+        let mut stale = std::fs::read(both.join("hdr.adf")).unwrap();
+        stale[16..20].copy_from_slice(&2i32.to_be_bytes());
+        std::fs::write(both.join("hdr.adf"), stale).unwrap();
+        paths.push(both.join("HDR.ADF"));
     }
+    for path in paths {
+        let result = s.run("layer.addData", &json!({"path": path})).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let layer = s.map().layer(result["layer"].as_u64().unwrap() as u32).unwrap();
+        let r = layer.raster.as_ref().and_then(|r| r.data.as_ref()).unwrap();
+        assert_eq!((r.width, r.height, r.value(0, 0, 0)), (4, 2, Some(9.0)), "{}", path.display());
+    }
+}
+
+/// Mosaic Rasters takes file paths whose files its inputs don't list, so a folder named like a raster file stays refused
+/// ("not a regular file") even when it holds an Arc/Info grid: it would read the grid's companion files unchecked.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn mosaic_rasters_refuses_a_grid_folder_named_like_a_raster_file() {
+    let root = Scratch::new("mosaic");
+    let mut s = crate::common::new_session(Project::default());
+    let inputs: Vec<_> = ["a.tif", "b.tif"]
+        .iter()
+        .map(|name| {
+            let dir = root.0.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            write_grid(&dir);
+            dir.display().to_string()
+        })
+        .collect();
+    let e = s.run("raster.mosaic", &json!({"inputs": inputs, "name": "joined"})).unwrap_err();
+    assert!(e.contains("not a regular file"), "{e}");
+}
+
+/// The same for a STAC mosaic's list: a grid folder called `tiles.json` is not read as a list.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_stac_mosaic_list_that_is_a_grid_folder_is_refused() {
+    let root = Scratch::new("stac-list");
+    let mut s = crate::common::new_session(Project::default());
+    let dir = root.0.join("tiles.json");
+    std::fs::create_dir_all(&dir).unwrap();
+    write_grid(&dir);
+    let e = s.run("stac.addMosaic", &json!({"path": dir})).unwrap_err();
+    assert!(e.contains("not a regular file"), "{e}");
 }

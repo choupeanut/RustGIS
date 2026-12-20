@@ -174,6 +174,33 @@ fn labels_convert_pauses_for_the_read_worker() {
     drop(grant);
 }
 
+/// `style.apply` reading `$area` on an uncached pole-reaching layer asked over the MCP relay pauses
+/// for the desktop read worker rather than scanning inline on the UI thread (#4381).
+#[test]
+fn polar_style_apply_pauses_for_the_read_worker() {
+    use rustgis_engine::data::{Dataset, Geometry, GeometryType};
+    use rustgis_engine::geom::Coord;
+    let mut s = Session::new(Project::default());
+    let ring = [(-180.0, 90.0), (180.0, 90.0), (-90.0, -90.0), (90.0, -80.0), (-180.0, 90.0)];
+    let mut ds = Dataset::new("Polar", GeometryType::Polygon, vec![]);
+    ds.push(Some(Geometry::Polygon(vec![vec![ring.iter().map(|&(x, y)| Coord::new(x, y)).collect()]])), vec![]);
+    let id = s.map_mut().add_dataset(ds);
+    s.run("style.new", &json!({"layer": id, "name": "by area"})).unwrap();
+    s.project.styles[0].labels.default.by.text = Some("$area".into());
+    let relay = Relay::start(0).unwrap();
+    let grant = relay.grant(true).unwrap();
+    let (_, rx) = queue(&relay, &grant, command(1, "style.apply", json!({"layer": id, "name": "by area"})));
+    assert_eq!(relay.poll(&mut s), 0, "must not scan polygon areas inline");
+    assert!(rx.try_recv().is_err(), "no reply before the worker completes");
+    let done = worker(relay.take_archive_read().unwrap());
+    finish(&relay, &mut s, done);
+    let answer = reply(&rx);
+    assert_eq!(answer["result"]["isError"], false, "{answer}");
+    assert_eq!(s.map().layer(id).unwrap().labels.default.by.text.as_deref(), Some("$area"));
+    relay.stop();
+    drop(grant);
+}
+
 fn finish(relay: &Relay, session: &mut Session, done: Result<reads::Read, String>) {
     relay.begin_archive_landing(session);
     let result = done.and_then(|read| reads::read_land(session, read));
@@ -757,4 +784,42 @@ fn shape_conversion_preview_uses_the_worker_without_implicitly_applying() {
     assert_eq!(s.undo_depth(), depth);
     assert!(s.circle_spec(id, 0).is_none());
     relay.stop();
+}
+
+/// An attached agent's listing of an ArcGIS package, once approved, waits for its read: nothing is
+/// unpacked as the relay polls, and the reply carries the package's layer (#4650). A file that
+/// isn't a package is answered as the relay polls, as before.
+#[test]
+fn an_approved_package_listing_pauses_for_the_read_worker() {
+    use crate::tests::package_listing::{package, plain_file, towns_folder, unpacked};
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, path) = package(dir.path());
+    let mark = s.notice_mark();
+    let relay = Relay::start(0).unwrap();
+    let grant = relay.grant_reviewed(false).unwrap();
+    let (id, rx) = queue(&relay, &grant, command(1, "info.fileLayers", json!({"path": path})));
+    assert_eq!(relay.poll(&mut s), 0);
+    assert_eq!(grant.pending().len(), 1);
+    grant.decide(id, true);
+    relay.poll(&mut s);
+    let ahead = relay.take_archive_read().expect("the package must be listed on a read thread");
+    assert!(!unpacked(dir.path()), "unpacked as the relay polled");
+    finish(&relay, &mut s, worker(ahead));
+    let answer = reply(&rx);
+    assert_eq!(answer["result"]["isError"], false, "{answer}");
+    let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+    let listed: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(listed, json!({"count": 1, "folder": towns_folder(dir.path()), "layers": ["p30/towns.geojson"]}));
+
+    let (id, rx) = queue(&relay, &grant, command(2, "info.fileLayers", json!({"path": plain_file(dir.path())})));
+    relay.poll(&mut s);
+    assert_eq!(grant.pending().len(), 1);
+    grant.decide(id, true);
+    relay.poll(&mut s);
+    assert!(relay.take_archive_read().is_none(), "a plain file is listed as the relay polls");
+    let answer = reply(&rx);
+    assert_eq!(answer["result"]["isError"], false, "{answer}");
+    assert_eq!(answer["result"]["content"][0]["text"], r#"{"count":1,"layers":["plain"]}"#, "{answer}");
+    // Clean files: no warning, no loss, nothing said.
+    assert!(s.notices_since(mark).is_empty(), "{:?}", s.notices_since(mark));
 }

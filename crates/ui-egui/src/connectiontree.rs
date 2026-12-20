@@ -583,7 +583,7 @@ fn level(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, c: &Connection, node: &s
             });
         }
         Some(Err(Some(e))) => {
-            ui.label(RichText::new(crate::connectionui::translated(&e)).small().color(t.red));
+            crate::diagnosticlog::error_line(ui, &crate::connectionui::translated(&e), |text| text.small().color(t.red));
             ui.horizontal(|ui| {
                 if ui.small_button(tl!("Retry")).clicked() {
                     app.ui.connection_tree.entries.remove(&key);
@@ -1293,7 +1293,7 @@ mod tests {
                 let clean = cache::split_download_limit(&url).0.to_string();
                 log.lock().unwrap().push((clean.clone(), ceiling));
                 let body = if clean.contains("10.0.") { &collections } else { &landing };
-                let origin = Origin::with_observed_reach(&clean, observed.min(ceiling)).unwrap();
+                let origin = Origin::with_observed_reach(&clean, observed.narrow(ceiling)).unwrap();
                 done(Ok(cache::Fetched { validators: Default::default(), bytes: body.clone().into_bytes(), origin }));
             });
             let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));

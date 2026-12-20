@@ -184,14 +184,29 @@ pub(crate) fn reset_sources(s: &mut Session, path: &std::path::Path, table: &str
     let (mut n, mut failed) = (0, Vec::new());
     let mut notes = Vec::new();
     let canonical = std::fs::canonicalize(path).ok();
+    #[cfg(unix)]
+    let dev_ino = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+    };
+    let same_file = |p: &str| {
+        #[cfg(unix)]
+        if let Some(a) = dev_ino {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(m) = std::fs::metadata(p) {
+                return (m.dev(), m.ino()) == a;
+            }
+        }
+        match (canonical.as_ref(), std::fs::canonicalize(p).ok()) {
+            (Some(a), Some(b)) => *a == b,
+            _ => std::path::Path::new(p) == path,
+        }
+    };
     for map in &mut s.project.maps {
         for l in map.layers.iter_mut() {
             if let Some(source) = &mut l.source
                 && source.table.as_deref().is_none_or(|t| t.eq_ignore_ascii_case(table))
-                && source.path.as_deref().is_some_and(|p| match (canonical.as_ref(), std::fs::canonicalize(p).ok()) {
-                    (Some(a), Some(b)) => *a == b,
-                    _ => std::path::Path::new(p) == path,
-                })
+                && source.path.as_deref().is_some_and(same_file)
             {
                 if !reopen {
                     // Its rows were written: what reading them said may no longer hold.
@@ -461,6 +476,20 @@ pub(super) fn read_candidate(name: &str, edit: &rustgis_map::source::GpkgEdit) -
     Ok(Candidate { dataset: ds, edit: baseline, notes, matched: editable.matched })
 }
 
+/// Refuses a table read again as the other kind than the layer held (#1971): one in the undefined
+/// Cartesian system an older version held as longitude/latitude now reads as a local engineering
+/// drawing, which the layer's map can't show.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn kind_kept(name: &str, held: &rustgis_data::Dataset, read: &rustgis_data::Dataset) -> Result<(), String> {
+    if read.geometry_type == rustgis_data::GeometryType::None {
+        return Ok(());
+    }
+    match held.coord_crs().engineering_mismatch(read.coord_crs()) {
+        Some(why) => Err(format!("{name}: {why}; add the table again with Add Data")),
+        None => Ok(()),
+    }
+}
+
 fn discard_edits(s: &mut Session, p: &Value) -> CmdResult {
     #[cfg(target_arch = "wasm32")]
     {
@@ -472,6 +501,7 @@ fn discard_edits(s: &mut Session, p: &Value) -> CmdResult {
         let (id, name, edit) = gpkg_layer(s, p)?;
         let old = s.map().layer(id).ok_or("no such layer")?;
         let Candidate { mut dataset, edit: baseline, mut notes, matched } = read_candidate(&old.dataset.name, &edit)?;
+        kind_kept(&name, &old.dataset, &dataset)?;
         let n = dataset.features.len();
         let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
         if l.dataset.geometry_type != dataset.geometry_type {

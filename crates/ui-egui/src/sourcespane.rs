@@ -276,10 +276,12 @@ fn attempt(app: &mut RustGisApp) -> Option<crate::PrefUpdate> {
 pub fn save_prefs_at_exit(app: &mut RustGisApp, wait: std::time::Duration) {
     let deadline = web_time::Instant::now() + wait;
     save_sources_at_exit(app, deadline);
-    // The windows of their own: only busy keeps them, as anything else isn't tried again.
+    // The windows of their own and checked shortcut saves: only busy keeps them, as anything else
+    // isn't tried again.
     let windows_left = crate::detach::save_at_exit(app, deadline).then_some(crate::PrefsLeft::Busy);
+    let shortcuts_left = crate::shortcutui::save_at_exit(app, deadline).then_some(crate::PrefsLeft::Busy);
     let left = app.services.retry_prefs.as_ref().and_then(|retry| retry(deadline.saturating_duration_since(web_time::Instant::now())));
-    if let Some(left) = left.or(windows_left) {
+    if let Some(left) = left.or(windows_left).or(shortcuts_left) {
         let (why, said) = match left {
             crate::PrefsLeft::Busy => {
                 ("another copy of RustGIS kept its preferences busy", crate::tl!("another copy of RustGIS kept its preferences busy"))
@@ -1001,7 +1003,7 @@ mod tests {
             let clean = cache::split_download_limit(&url).0.to_string();
             let links = if clean == first { json!([{"rel":"next","type":"application/geo+json","href":next}]) } else { json!([]) };
             let body = json!({"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[0,0]},"properties":{}}],"links":links});
-            let origin = Origin::with_observed_reach(&clean, Reach::Public.min(ceiling)).unwrap();
+            let origin = Origin::with_observed_reach(&clean, Reach::Public.narrow(ceiling)).unwrap();
             done(Ok(cache::Fetched { validators: Default::default(), bytes: body.to_string().into_bytes(), origin }));
         });
         let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));

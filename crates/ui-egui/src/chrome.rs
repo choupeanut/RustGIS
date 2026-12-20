@@ -725,6 +725,7 @@ fn readouts(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     // Data cubes' summaries plugin commands left to read off the frame (#3183), with callbacks in
     // the browser (#3883).
     summaries_status(app, ui, t);
+    geolibre_run_status(app, ui, t);
     crate::geocodeui::status(app, ui);
 }
 
@@ -789,7 +790,8 @@ fn source_open_status(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
     sep(ui, t);
     ui.spinner();
     let mut cancel = size.cancel_first(ui, cancellable);
-    let label = if sources.iter().any(|(source, _)| source.lidar_crs.is_some() || source.is_database()) {
+    // A DuckDB table converted again as its project opens (#4605) is opened, not read for dates.
+    let label = if sources.iter().any(|(source, _)| source.lidar_crs.is_some() || source.is_database() || source.duckdb.is_some()) {
         tl!("Opening layers…")
     } else {
         tl!("Reading dates…")
@@ -852,8 +854,40 @@ fn summaries_status(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
 }
 
+/// The GeoLibre run a plugin command left to the app in the web app (#3890), naming its tool and
+/// command, with Cancel: the command runs again once the run has landed, or says it was cancelled.
+/// A cancelled run the page started still holds the runner until it ends, so it stays, its Cancel
+/// off. The runner gives no count, so only the spinner shows it is running.
+fn geolibre_run_status(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
+    let Some((running, _, cancelled)) = &app.gp.left_run else { return };
+    let (name, command, cancelled) = (running.name.clone(), running.command.clone(), *cancelled);
+    let size = StripSize::of(app);
+    sep(ui, t);
+    ui.spinner();
+    let mut cancel = size.cancel_first(ui, !cancelled);
+    cancel |= size.cancel_last(ui, !cancelled);
+    let title = crate::pluginstart::title(app, &command);
+    let text = if cancelled {
+        crate::i18n::fmt("Cancelling {tool}…", &[("tool", &name)])
+    } else {
+        crate::i18n::fmt("Running {tool} for {command}…", &[("tool", &name), ("command", &title)])
+    };
+    ui.add(egui::Label::new(egui::RichText::new(text).size(size.text).color(t.text_dim)).truncate());
+    let stop = match app.gp.left_run.as_mut() {
+        Some((running, _, cancelled)) if cancel && !*cancelled => {
+            *cancelled = true;
+            Some(running.clone())
+        }
+        _ => None,
+    };
+    if let Some(running) = stop {
+        app.session.geolibre_run_cancelled(&running);
+    }
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+}
+
 /// Whether work is running that the status bar shows with its progress and Cancel: an export, a
-/// file or a layer being read, a download, a plugin command's summary.
+/// file or a layer being read, a download, a plugin command's summary or GeoLibre run.
 pub(crate) fn background_busy(app: &RustGisApp) -> bool {
     #[cfg(target_arch = "wasm32")]
     if crate::surfaceui::busy(app) {
@@ -864,7 +898,7 @@ pub(crate) fn background_busy(app: &RustGisApp) -> bool {
     if app.export_job.is_some() || crate::readjob::showing(app) || sources_opening(app) || overviews_opening(app).next().is_some() {
         return true;
     }
-    if !app.session.plugin_summaries().is_empty() {
+    if !app.session.plugin_summaries().is_empty() || app.gp.left_run.is_some() {
         return true;
     }
     app.ui.history_jump.is_some() || !app.ui.downloads.is_empty() || reads_under_way(app)
@@ -893,6 +927,7 @@ pub(crate) fn background_status(app: &mut RustGisApp, ui: &mut Ui) {
         overview_status(app, ui, &t);
     }
     summaries_status(app, ui, &t);
+    geolibre_run_status(app, ui, &t);
     if !app.ui.downloads.is_empty() || reads_under_way(app) {
         downloads_status(app, ui, &t);
     }
@@ -1858,6 +1893,7 @@ fn search_action(id: &str) -> Option<SearchAction> {
         "project.importGeolibre" => OpenItem("geolibreProject"),
         "project.importQgis" => OpenItem("qgisProject"),
         "style.save" => SaveItem("styles"),
+        "style.exportQgis" => SaveItem("qgisStyle"),
         "raster.curve" => Pane(RightPane::Symbology),
         "raster.saveCurve" => SaveItem("toneCurve"),
         "ramp.add" => OpenItem("ramps"),
@@ -2658,6 +2694,42 @@ struct ToastClicks {
     fix: bool,
 }
 
+/// Adds a wrapped toast label keyed on its fitted text so a resize that changes line breaks drops
+/// any prior selection instead of shifting its character offsets.
+fn toast_label(
+    ui: &mut Ui,
+    slot: &'static str,
+    text: &str,
+    font: egui::FontId,
+    add: impl FnOnce(&mut Ui, String) -> egui::Response,
+) -> egui::Response {
+    let fitted = crate::i18n::fit_display_cached(ui, text, &font);
+    let id = egui::IdSalt::new((slot, fitted.as_str()));
+    ui.push_id(id, |ui| add(ui, fitted)).inner
+}
+
+/// Builds the wrapped two-row layout job for [`toast_two_row_label`]. In an Arabic-script
+/// interface, right-to-left text (including oversized single words) is capped in logical order
+/// before display conversion so the ellipsis sits at the logical end (visual left) without
+/// triggering egui's overflow truncation, while egui's two-row cap remains active for LTR-start
+/// mixed lines that `rtl::fit_max_rows` leaves unbroken.
+fn toast_two_row_job(ui: &Ui, text: &str, size: f32, color: egui::Color32) -> egui::text::LayoutJob {
+    let font = egui::FontId::proportional(size);
+    let rtl = crate::i18n::current().script() == crate::i18n::Script::Arabic && crate::i18n::has_rtl(text);
+    let fitted = if rtl { crate::i18n::fit_display_max_rows(ui, text, &font, 2) } else { text.to_owned() };
+    let mut job = egui::text::LayoutJob::single_section(fitted, egui::TextFormat::simple(font, color));
+    job.wrap.max_rows = 2;
+    job.wrap.overflow_character = Some('…');
+    job
+}
+
+/// Adds a wrapped toast label capped to two rows with an ellipsis.
+fn toast_two_row_label(ui: &mut Ui, slot: &'static str, text: &str, size: f32, color: egui::Color32) -> egui::Response {
+    let job = toast_two_row_job(ui, text, size, color);
+    let id = egui::IdSalt::new((slot, job.text.as_str()));
+    ui.push_id(id, |ui| ui.add(egui::Label::new(job).wrap())).inner
+}
+
 /// The desktop's and browser's toast: what failed (the command that said it), the cause in plain
 /// words, at most two lines, with the whole notice on hover, then what a failed command left when
 /// that is known, and its fix, when it has one, beside **Show in Messages**.
@@ -2669,21 +2741,17 @@ fn toast_brief(ui: &mut Ui, toast: &Toast, fix: Option<&crate::diagnosticlog::Fi
             if let Some(title) = &toast.title {
                 // A sentence that names the command and its layer: on two lines in a narrow window
                 // rather than cut before the layer.
-                let format = egui::TextFormat::simple(egui::FontId::proportional(12.5), t.text);
-                let mut job = egui::text::LayoutJob::single_section(title.clone(), format);
-                job.wrap.max_rows = 2;
-                job.wrap.overflow_character = Some('…');
-                ui.add(egui::Label::new(job).wrap());
+                toast_two_row_label(ui, "toast_title", title, 12.5, t.text);
             }
             let Some(details) = &toast.details else {
-                ui.add(egui::Label::new(egui::RichText::new(toast.text.as_str()).size(12.0)).wrap().selectable(true));
+                toast_label(ui, "toast_text", &toast.text, egui::FontId::proportional(12.0), |ui, fitted| {
+                    ui.add(egui::Label::new(egui::RichText::new(fitted).size(12.0)).wrap().selectable(true))
+                });
                 return ToastClicks { show: toast.error && show_in_messages(ui, toast), fix: false };
             };
-            let format = egui::TextFormat::simple(egui::FontId::proportional(12.0), t.text);
-            let mut job = egui::text::LayoutJob::single_section(toast.text.clone(), format);
-            job.wrap.max_rows = 2;
-            job.wrap.overflow_character = Some('…');
-            ui.add(egui::Label::new(job).wrap()).on_hover_text(crate::i18n::shaped(details));
+            let tooltip_font = egui::TextStyle::Body.resolve(ui.style());
+            let hover = crate::i18n::fit_display_to(ui, details, ui.spacing().tooltip_width, &tooltip_font);
+            toast_two_row_label(ui, "toast_text", &toast.text, 12.0, t.text).on_hover_text(hover);
             if let Some(outcome) = toast.failed.as_ref().and_then(|failed| crate::diagnosticlog::outcome_line(failed.outcome)) {
                 ui.label(egui::RichText::new(outcome).size(11.5).color(t.text_dim));
             }
@@ -2736,7 +2804,9 @@ fn toast_with_details(ui: &mut Ui, toast: &Toast, t: &Tokens) -> bool {
     }
     ui.horizontal(|ui| {
         toast_mark(ui, toast, t);
-        ui.add(egui::Label::new(egui::RichText::new(toast.text.as_str()).size(12.0)).wrap().selectable(true));
+        toast_label(ui, "toast_text", &toast.text, egui::FontId::proportional(12.0), |ui, fitted| {
+            ui.add(egui::Label::new(egui::RichText::new(fitted).size(12.0)).wrap().selectable(true))
+        });
     });
     let Some(details) = &toast.details else { return false };
     ui.scope(|ui| {
@@ -2745,9 +2815,10 @@ fn toast_with_details(ui: &mut Ui, toast: &Toast, t: &Tokens) -> bool {
             if ui.button(tl!("Copy diagnostics")).clicked() {
                 ui.ctx().copy_text(details.clone());
             }
-            let kept = egui::RichText::new(tl!("Only the three newest expanded messages stay available.")).small().color(t.text_dim);
-            ui.add(egui::Label::new(kept).wrap());
-            ui.add(egui::Label::new(crate::i18n::shaped(details)).wrap().selectable(true));
+            let small = egui::TextStyle::Small.resolve(ui.style());
+            crate::i18n::paragraph(ui, "Only the three newest expanded messages stay available.", small, t.text_dim);
+            let body = egui::TextStyle::Body.resolve(ui.style());
+            toast_label(ui, "toast_details", details, body, |ui, fitted| ui.add(egui::Label::new(fitted).wrap().selectable(true)));
         });
         shown.body_returned.is_some()
     })
@@ -3521,6 +3592,192 @@ mod tests {
     }
 
     #[test]
+    fn rtl_toasts_wrap_in_reading_order_and_english_ui_leaves_persian_names_alone() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        struct ResetLang;
+        impl Drop for ResetLang {
+            fn drop(&mut self) {
+                crate::i18n::set_current(crate::i18n::Lang::EN);
+            }
+        }
+        let _reset = ResetLang;
+
+        // In English UI, a notice starting with a Persian layer name stays untouched (not reversed
+        // or marked), matching `i18n::shaped`.
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mixed = "تهران (1) could not be exported";
+        let mut app = RustGisApp::with_sample();
+        app.session.notify(mixed, true);
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(520.0, 400.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                ui.ctx().set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+                super::notices(app, ui.ctx());
+            },
+            app,
+        );
+        h.run();
+        h.get_by_label(mixed);
+
+        // In Persian UI, a wrapped toast breaks in logical reading order on both desktop and phone
+        // (`toast_brief` and `toast_with_details`), and changing width clears any prior selection.
+        let fa = crate::i18n::Lang::from_code("fa").unwrap();
+        crate::i18n::set_current(fa);
+        let logical = "لایه انتخاب شده هیچ ویژگی ندارد و خروجی خالی است و باید بررسی شود";
+        let mut fa_app = RustGisApp::with_sample();
+        fa_app.session.notify(logical, false);
+        let mut fh = egui_kittest::Harness::builder().with_size(vec2(300.0, 400.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                ui.ctx().set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+                super::notices(app, ui.ctx());
+            },
+            fa_app,
+        );
+        fh.run();
+        let node = fh.get_by_label_contains("لایه انتخاب");
+        let label = node.accesskit_node().value().or_else(|| node.accesskit_node().label()).unwrap_or_default().to_string();
+        let rows: Vec<&str> = label.split('\n').collect();
+        assert!(rows.len() >= 2, "expected wrapped rows, got: {label:?}");
+        assert!(rows[0].starts_with("لایه انتخاب"), "row 1 should start with first words: {rows:?}");
+        assert_eq!(rows.join(" "), logical);
+
+        // Selecting text in the toast works while the width stays put, and resizing to a width
+        // with different wraps drops the stale selection so Copy does not slice shifted offsets.
+        let rect = node.rect();
+        let start = pos2(rect.left() + 4.0, rect.top() + 6.0);
+        let end = pos2(rect.right() - 4.0, rect.top() + 6.0);
+        fh.input_mut().events.push(egui::Event::PointerMoved(start));
+        fh.input_mut().events.push(egui::Event::PointerButton {
+            pos: start,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        fh.step();
+        fh.input_mut().events.push(egui::Event::PointerMoved(end));
+        fh.step();
+        fh.input_mut().events.push(egui::Event::PointerButton {
+            pos: end,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        fh.step();
+        fh.input_mut().events.push(egui::Event::Copy);
+        fh.step();
+        let copied_before: Vec<String> = fh
+            .output()
+            .platform_output
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                egui::OutputCommand::CopyText(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(!copied_before.is_empty(), "expected text selection to copy before resize");
+
+        fh.set_size(vec2(520.0, 400.0));
+        fh.step();
+        fh.input_mut().events.push(egui::Event::Copy);
+        fh.step();
+        let copied_after: Vec<String> = fh
+            .output()
+            .platform_output
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                egui::OutputCommand::CopyText(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(copied_after.is_empty(), "resize that changes wrapping should clear stale selection: {copied_after:?}");
+
+        // Phone toast (`toast_with_details`) wraps in reading order too (`has_messages` reads
+        // `chrome.is_none()`, so installing a shell callback switches to the phone path).
+        fh.state_mut().chrome = Some(|_, _| {});
+        fh.state_mut().map.toasts.clear();
+        fh.state_mut().session.notify(logical, false);
+        fh.set_size(vec2(300.0, 400.0));
+        fh.run();
+        let phone_node = fh.get_by_label_contains("لایه انتخاب");
+        let phone_label =
+            phone_node.accesskit_node().value().or_else(|| phone_node.accesskit_node().label()).unwrap_or_default().to_string();
+        let phone_rows: Vec<&str> = phone_label.split('\n').collect();
+        assert!(phone_rows.len() >= 2, "expected phone wrapped rows, got: {phone_label:?}");
+        assert!(phone_rows[0].starts_with("لایه انتخاب"), "phone row 1 should start with first words: {phone_rows:?}");
+        assert_eq!(phone_rows.join(" "), logical);
+
+        // `toast_two_row_label` keeps the two-row cap in Persian UI for LTR-start mixed lines
+        // while pre-fitted multi-row RTL toasts and oversized single RTL words keep their logical
+        // prefix and logical-end ellipsis (painted at the visual left) without triggering egui's
+        // overflow truncation.
+        #[derive(Default)]
+        struct TwoRowCheck {
+            heights: Vec<f32>,
+            galleys: Vec<(bool, usize, Vec<String>, Option<char>)>,
+        }
+        let rtl_long = "لایه انتخاب شده هیچ ویژگی ندارد و خروجی خالی است و این پیام طولانی باید در دو سطر کوتاه شود";
+        let ltr_mixed_text =
+            "Export failed for layer تهران because the destination directory is read-only and has many extra words to wrap past two rows";
+        let long_word_text = "تهران".repeat(30);
+        let long_word_then_words = format!("{long_word_text} بعدی پایان");
+        let mut h2 = egui_kittest::Harness::builder().with_size(vec2(220.0, 240.0)).build_ui_state(
+            |ui, check: &mut TwoRowCheck| {
+                ui.ctx().set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+                check.heights.clear();
+                check.galleys.clear();
+                let single = super::toast_two_row_label(ui, "single", "کوتاه", 12.0, egui::Color32::WHITE);
+                check.heights.push(single.rect.height());
+                for (slot, sample) in [
+                    ("rtl_long", rtl_long),
+                    ("ltr_mixed", ltr_mixed_text),
+                    ("long_word", long_word_text.as_str()),
+                    ("long_word_then_words", long_word_then_words.as_str()),
+                ] {
+                    let mut job = super::toast_two_row_job(ui, sample, 12.0, egui::Color32::WHITE);
+                    job.wrap.max_width = ui.available_width();
+                    let galley = ui.painter().layout_job(job);
+                    let logical_rows: Vec<String> =
+                        galley.text().replace(rustgis_engine::data::display_marks::MARKS, "").split('\n').map(str::to_owned).collect();
+                    let row2_visual_left = galley
+                        .rows
+                        .get(1)
+                        .and_then(|r| r.row.glyphs.iter().map(|g| g.chr).find(|c| !rustgis_engine::data::display_marks::MARKS.contains(c)));
+                    check.galleys.push((galley.elided, galley.rows.len(), logical_rows, row2_visual_left));
+                    let resp = super::toast_two_row_label(ui, slot, sample, 12.0, egui::Color32::WHITE);
+                    check.heights.push(resp.rect.height());
+                }
+            },
+            TwoRowCheck::default(),
+        );
+        h2.run();
+        let check = h2.state();
+        let row_h = check.heights[0];
+        assert!(row_h > 0.0, "{:?}", check.heights);
+        for (idx, name) in [(1, "rtl_long"), (2, "ltr_mixed"), (3, "long_word"), (4, "long_word_then_words")] {
+            assert!(check.heights[idx] <= row_h * 2.5, "{name} toast exceeded two rows: {:?}", check.heights);
+        }
+        // Pre-fitted RTL cases must not trigger egui elision, and must keep logical prefix + logical-end ellipsis.
+        for (idx, name, expected_prefix) in [(0, "rtl_long", "لایه انتخاب"), (2, "long_word", "تهران"), (3, "long_word_then_words", "تهران")]
+        {
+            let (elided, row_count, logical_rows, row2_visual_left) = &check.galleys[idx];
+            assert!(!elided, "{name} should fit without egui elision: {logical_rows:?}");
+            assert_eq!(*row_count, 2, "{name} should render two rows: {logical_rows:?}");
+            assert_eq!(logical_rows.len(), 2, "{name} should carry two fitted rows: {logical_rows:?}");
+            assert!(logical_rows[0].starts_with(expected_prefix), "{name} row 1 lost logical start: {logical_rows:?}");
+            assert!(
+                logical_rows[1].ends_with('…') && !logical_rows[1].starts_with('…'),
+                "{name} row 2 should end with logical ellipsis: {logical_rows:?}"
+            );
+            assert_eq!(*row2_visual_left, Some('…'), "{name} row 2 ellipsis should paint at visual left: {logical_rows:?}");
+        }
+        // LTR-start mixed line relies on egui's two-row cap and elision.
+        let (ltr_elided, ltr_row_count, ltr_rows, _) = &check.galleys[1];
+        assert!(*ltr_elided, "ltr_mixed should be elided by egui two-row cap: {ltr_rows:?}");
+        assert_eq!(*ltr_row_count, 2, "ltr_mixed should render two rows: {ltr_rows:?}");
+    }
+
+    #[test]
     fn needs_attention_badge_opens_the_bound_layer_without_a_toast() {
         use egui_kittest::kittest::Queryable;
 
@@ -3619,6 +3876,54 @@ mod tests {
         assert_eq!(h.state().session.map().instance_id(), in_view);
         let said = format!("Two maps are named {name}.");
         assert!(h.state().session.notices.iter().any(|n| n.error && n.text.starts_with(&said)), "{:?}", h.state().session.notices);
+    }
+
+    /// A layer Check Geometry flagged: one row with its count in the badge, actions bound to that
+    /// layer, its features a page at a time, Needs rechecking after an edit, gone with its layer.
+    #[test]
+    fn a_geometry_row_counts_lists_and_binds_to_its_layer() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = RustGisApp::with_sample();
+        let instance = crate::diagnosticlog::flag_invalid_parcels(&mut app, 25);
+        // Tall enough to show a whole page of features without scrolling the pane.
+        let id = app.session.map().layers.iter().find(|l| l.instance_id() == instance).unwrap().id;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1280.0, 2000.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run();
+        // No toast: the badge changing is the only signal (decision 24).
+        assert!(!h.state().map.toasts.iter().any(|toast| toast.text.contains("invalid geometry")));
+        h.get_by_label("1 needs attention").click();
+        h.run();
+        assert!(h.query_by_label("Invalid geometry in Parcels.").is_some());
+        assert!(h.query_by_label("25 features have invalid geometry.").is_some());
+        assert!(h.query_by_label("Needs rechecking").is_none());
+        h.get_by_label("Show features (25)").click();
+        h.run();
+        assert!(h.query_by_label("1–20 of 25").is_some());
+        h.get_by_label("Next page").click();
+        h.run();
+        assert!(h.query_by_label("21–25 of 25").is_some());
+        h.get_by_label("Select flagged").click();
+        h.run();
+        assert_eq!(h.state().session.map().layer(id).unwrap().selection.len(), 25);
+        assert_eq!(h.state().session.active_layer, Some(id));
+        // An edit to a flagged shape: the row stays, marked.
+        h.state_mut().run("edit.enable", json!({"on": true})).unwrap();
+        let square = json!({"type": "Polygon", "coordinates": [[[-90.0, 35.0], [-89.995, 35.0], [-89.995, 35.005], [-90.0, 35.0]]]});
+        h.state_mut().run("edit.setGeometry", json!({"layer": id, "row": 0, "geometry": square})).unwrap();
+        h.run();
+        assert!(h.query_by_label("Needs rechecking").is_some());
+        assert!(h.query_by_label("1 needs attention").is_some(), "a row needing a recheck still counts");
+        h.state_mut().run("layer.remove", json!({"layer": id})).unwrap();
+        h.run();
+        assert!(h.query_by_label("Invalid geometry in Parcels.").is_none());
+        assert!(h.query_by_label_contains("need attention").is_none());
     }
 
     /// Command Search runs Export Table through its dialog, once there is a table to export.

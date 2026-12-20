@@ -13,25 +13,107 @@ use serde_json::{Value, json};
 use crate::RustGisApp;
 use crate::theme::Tokens;
 
+/// What an export worker hands back to the interface thread when it finishes.
+struct ExportDone {
+    wrote: Result<Wrote, String>,
+    write: Option<crate::diskwatch::Write>,
+    /// Hash of the mosaic list a STAC download wrote, computed on the export worker thread.
+    list_hash: Option<u64>,
+}
+
 /// An export under way: what it is called, its Cancel and progress, and what it wrote once done.
 pub struct ExportJob {
     started: exports::Started,
     command: &'static str,
     name: &'static str,
     control: Arc<Control>,
-    /// What it wrote (or why it failed), and the watched file it wrote into as looked at on its
-    /// thread just before and after.
-    slot: crate::Slot<(Result<Wrote, String>, Option<crate::diskwatch::Write>)>,
+    /// What it wrote (or why it failed), the watched file it wrote into as looked at on its
+    /// thread just before and after, and any saved mosaic list hash computed on that thread.
+    slot: crate::Slot<ExportDone>,
     /// The watched file it writes, if any: what scans see there meanwhile is RustGIS's own write.
     writes: Option<String>,
     /// Export Table's replayable parameters and active layer, captured before it runs.
     table_step: Option<TableStep>,
+    /// A Download as mosaic request, until the download lands. Kept here rather than in the
+    /// replaceable STAC pane state.
+    mosaic_after: Option<MosaicFor>,
+}
+
+/// The project ([`rustgis_engine::Session::opened`]) and the map (`instance_id`) a Download as
+/// mosaic was asked for in: its layer goes there and nowhere else.
+#[derive(Clone, Copy)]
+pub(crate) struct MosaicFor {
+    opened: u64,
+    map: u64,
+}
+
+impl MosaicFor {
+    pub(crate) fn active(app: &RustGisApp) -> Self {
+        Self { opened: app.session.opened, map: app.session.map().instance_id() }
+    }
+}
+
+/// Maximum bytes a mosaic list fingerprint read consumes, matching
+/// `rustgis_data::raster::mosaic::MAX_LIST_BYTES` (64 MiB).
+const MAX_MOSAIC_LIST_BYTES: u64 = 64 << 20;
+
+/// A downloaded mosaic waiting for its map to be active and for the raster-workflow slot. The
+/// download itself has already landed and no longer occupies the export slot.
+pub(crate) struct PendingMosaic {
+    to: MosaicFor,
+    list: String,
+    /// The list as the download left it, so one replaced while this waits isn't added as its own.
+    wrote: Option<u64>,
+    /// Off-frame check of the list's current bytes, in flight while its map is active and the
+    /// raster slot is free.
+    check: Option<crate::Slot<bool>>,
+    /// The wait for its map has been said, which is done once.
+    said: bool,
+}
+
+/// What a mosaic list holds, as a hash of its bytes; `None` for one that doesn't read or exceeds
+/// `MAX_MOSAIC_LIST_BYTES`. Streams in fixed chunks so memory stays bounded.
+fn list_contents(list: &str) -> Option<u64> {
+    list_contents_within(list, MAX_MOSAIC_LIST_BYTES)
+}
+
+fn list_contents_within(list: &str, max_bytes: u64) -> Option<u64> {
+    use std::hash::{DefaultHasher, Hasher};
+    use std::io::Read;
+    let mut file = std::fs::File::open(list).ok()?;
+    let mut hasher = DefaultHasher::new();
+    let mut chunk = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let read = match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+        total = total.saturating_add(read as u64);
+        if total > max_bytes {
+            return None;
+        }
+        if let Some(part) = chunk.get(..read) {
+            hasher.write(part);
+        }
+    }
+    hasher.write_u64(total);
+    Some(hasher.finish())
+}
+
+impl PendingMosaic {
+    fn new(to: MosaicFor, list: String, wrote: Option<u64>) -> Self {
+        Self { to, list, wrote, check: None, said: false }
+    }
 }
 
 /// The same recording inputs as synchronous dispatch, retained until a successful completion.
 struct TableStep {
     params: Value,
     active: Option<(String, bool)>,
+    recording_gen: u64,
 }
 
 /// Whether Save or Save As is writing the project on its thread.
@@ -59,6 +141,12 @@ pub fn idle(app: &RustGisApp) -> Result<(), String> {
     Ok(())
 }
 
+/// Name of a running background export/share whose completion will append a step to the active
+/// task recording, if any.
+pub fn recorded_running_name(app: &RustGisApp) -> Option<&'static str> {
+    app.export_job.as_ref().filter(|j| j.table_step.as_ref().is_some_and(|s| s.recording_gen == app.ws.recording_gen)).map(|j| j.name)
+}
+
 /// Refuses a save while an export or another save runs (one at a time). A read or table edit
 /// still to land doesn't hold it: a save writes the project as it is now, and what lands after
 /// is a change not saved yet.
@@ -71,6 +159,11 @@ fn save_idle(app: &RustGisApp) -> Result<(), String> {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn save_is_idle(app: &RustGisApp) -> bool {
+    save_idle(app).is_ok()
+}
+
 /// Starts `command` ([`exports::runs_in_background`]) with `p` on a thread of its own. One at a
 /// time: a second is refused while the first runs.
 pub fn start(app: &mut RustGisApp, command: &'static str, p: Value) -> Result<Value, String> {
@@ -79,10 +172,28 @@ pub fn start(app: &mut RustGisApp, command: &'static str, p: Value) -> Result<Va
     } else {
         idle(app)?;
     }
-    // Export Table and Save used the synchronous recording path before they moved to this
-    // worker. Other background exports aren't recorded yet.
-    let table_step = if matches!(command, "share.exportTable" | "project.save" | "project.saveAs") && app.ws.recording.is_some() {
-        Some(TableStep { params: p.clone(), active: app.layer_acted_on(command, &p) })
+    // Export Table, Save, and the sharing commands used the synchronous recording path before
+    // moving to this worker; capture their original parameters and target so Record Task still
+    // records them upon successful completion (never on failure or cancellation).
+    let table_step = if matches!(
+        command,
+        "share.exportTable"
+            | "project.save"
+            | "project.saveAs"
+            | "share.webMap"
+            | "share.webLayer"
+            | "share.locator"
+            | "share.geodataService"
+            | "share.webScene"
+            | "share.linkChart"
+            | "share.saveWebMap"
+            | "share.replaceWebLayer"
+            | "share.saveWebScene"
+            | "share.saveWebLinkChart"
+            | "share.upload"
+    ) && app.ws.recording.is_some()
+    {
+        Some(TableStep { params: p.clone(), active: app.layer_acted_on(command, &p), recording_gen: app.ws.recording_gen })
     } else {
         None
     };
@@ -109,23 +220,69 @@ pub fn start(app: &mut RustGisApp, command: &'static str, p: Value) -> Result<Va
             if let Some(w) = write.as_mut() {
                 w.observe_after();
             }
+            let list_hash =
+                if command == "stac.download" { wrote.as_ref().ok().and_then(Wrote::saved_list).and_then(list_contents) } else { None };
             // Filled even when its lock is poisoned, or the export would show as running forever.
-            *out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((wrote, write));
+            *out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ExportDone { wrote, write, list_hash });
         })
         .map_err(|e| e.to_string())?;
-    app.export_job = Some(ExportJob { started, command, name, control, slot, writes, table_step });
+    app.export_job = Some(ExportJob { started, command, name, control, slot, writes, table_step, mosaic_after: None });
     Ok(json!({"started": name}))
 }
 
-/// Says what an export wrote once it's done (or why it failed): called every frame. `true` while
-/// one is still running.
+/// Marks an admitted STAC download as Download as mosaic, asked for in `to`. An off-frame download
+/// keeps the request on its export job (whose worker hashes the saved list off the window thread);
+/// a synchronous answer (`reads_off_frame == false`, or direct tests) hashes the list here and
+/// queues the add.
+pub(crate) fn add_mosaic_after_download(app: &mut RustGisApp, answer: &Value, to: MosaicFor) {
+    if let Some(job) = &mut app.export_job
+        && job.command == "stac.download"
+    {
+        job.mosaic_after = Some(to);
+    } else if let Some(list) = answer.get("list").and_then(Value::as_str) {
+        let wrote = list_contents(list);
+        app.pending_mosaics.push(PendingMosaic::new(to, list.to_string(), wrote));
+        poll_pending_mosaics(app);
+    } else {
+        missing_mosaic_list_notice(app);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn worker_finished(app: &RustGisApp) -> bool {
+    app.export_job.as_ref().is_some_and(|job| job.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some())
+}
+
+#[cfg(test)]
+pub(crate) fn cancel_running(app: &RustGisApp) {
+    if let Some(job) = &app.export_job {
+        job.control.cancel();
+    }
+}
+
+/// Says what an export wrote once it's done (or why it failed), and starts a downloaded mosaic
+/// once its map is active and the raster slot is free: called every frame. `true` while an export
+/// runs, a mosaic waits for that slot, or the mosaic it just started is running. One waiting for its
+/// map needs no frames: activating the map draws one.
 pub fn land(app: &mut RustGisApp) -> bool {
+    let export_running = land_export(app);
+    let waiting_for_slot = poll_pending_mosaics(app);
+    export_running || waiting_for_slot
+}
+
+fn land_export(app: &mut RustGisApp) -> bool {
     let Some(job) = &mut app.export_job else { return false };
     let done = job.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-    let Some((done, write)) = done else { return true };
-    let (started, command) = (job.started.clone(), job.command);
+    let Some(ExportDone { wrote: done, write, list_hash }) = done else { return true };
+    let (started, command, name) = (job.started.clone(), job.command, job.name);
     let cancelled = job.control.is_cancelled();
     let table_step = job.table_step.take();
+    let mosaic_after = job.mosaic_after.take();
+    // Read before delivery: replacing the project can refuse the answer after the worker has
+    // already written the files and list.
+    let saved_list = (command == "stac.download" && mosaic_after.is_some())
+        .then(|| done.as_ref().ok().and_then(Wrote::saved_list).map(str::to_string))
+        .flatten();
     app.export_job = None;
     // Its notices (a failure among them) are the command's; the answer was for a script, which
     // waits for its own.
@@ -141,7 +298,17 @@ pub fn land(app: &mut RustGisApp) -> bool {
     }
     if let Ok(answer) = &landed {
         if let Some(step) = table_step {
-            app.record_step(command, &step.params, step.active);
+            if app.ws.recording.is_some() && app.ws.recording_gen == step.recording_gen {
+                app.record_step(command, &step.params, step.active);
+            } else {
+                app.session.notify(
+                    crate::i18n::fmt(
+                        "{tool} finished after its task recording ended, so it was not added to the current recording.",
+                        &[("tool", tl_raw!(name))],
+                    ),
+                    false,
+                );
+            }
         }
         if let Some(write) = write {
             crate::diskwatch::wrote(app, write, answer);
@@ -150,11 +317,10 @@ pub fn land(app: &mut RustGisApp) -> bool {
     // A download asked to add its files as a mosaic does so now, from the list it saved: another
     // background step, so the window isn't held for the tiles. A download that failed or was
     // cancelled adds nothing.
-    if command == "stac.download" && std::mem::take(&mut app.ui.stac.mosaic_after) {
-        let list = landed.as_ref().ok().and_then(|answer| answer.get("list")).and_then(serde_json::Value::as_str).map(str::to_string);
-        if let Some(list) = list {
-            app.ui.stac.error = app.run("stac.addMosaic", json!({"path": list})).err();
-        }
+    if command == "stac.download"
+        && let Some(to) = mosaic_after
+    {
+        finish_mosaic_download(app, to, saved_list.as_deref(), list_hash, cancelled || landed.is_err());
     }
     if matches!(command, "project.save" | "project.saveAs") {
         if landed.is_ok() {
@@ -164,6 +330,154 @@ pub fn land(app: &mut RustGisApp) -> bool {
         crate::saveprompt::saved_off_frame(app, landed.is_ok());
     }
     false
+}
+
+/// Says how to add a downloaded mosaic whose layer isn't added: no button takes a list already
+/// saved, so it gives the Script pane's line.
+fn saved_mosaic_notice(app: &mut RustGisApp, list: &str) {
+    let line = format!("stac.addMosaic {}", json!({"path": list}));
+    let text = crate::i18n::fmt(
+        "The downloaded files and mosaic list {path} were saved, but the mosaic was not added. To add it, run this in the Script pane: {line}",
+        &[("path", list), ("line", &line)],
+    );
+    app.session.notify(text, false);
+}
+
+/// Says why a Download as mosaic request has nothing it can add.
+fn missing_mosaic_list_notice(app: &mut RustGisApp) {
+    app.session.notify(tl!("The download did not save a mosaic list, so the mosaic was not added.").to_string(), false);
+}
+
+/// Keeps or says a mosaic request after its download worker has finished. A download that failed
+/// before saving a list has said so itself; one cancelled before saving a list needs no second notice.
+fn finish_mosaic_download(app: &mut RustGisApp, to: MosaicFor, saved_list: Option<&str>, list_hash: Option<u64>, could_not_add: bool) {
+    match saved_list {
+        Some(list) if could_not_add => saved_mosaic_notice(app, list),
+        Some(list) => app.pending_mosaics.push(PendingMosaic::new(to, list.to_string(), list_hash)),
+        None if could_not_add => {}
+        None => missing_mosaic_list_notice(app),
+    }
+}
+
+/// Says that a waiting mosaic was skipped because its list changed or disappeared on disk.
+fn list_changed_notice(app: &mut RustGisApp, list: &str) {
+    let text =
+        crate::i18n::fmt("The mosaic was not added because its list {path} was changed or removed after its download.", &[("path", list)]);
+    app.session.notify(text, false);
+}
+
+/// Verifies a waiting mosaic list's bytes off the interface thread so slow or stalled storage
+/// cannot hold the window.
+fn start_list_check(list: &str, expected: u64) -> Result<crate::Slot<bool>, String> {
+    let path = list.to_string();
+    let slot = crate::Slot::default();
+    let out = slot.clone();
+    std::thread::Builder::new()
+        .name("Check Mosaic List".into())
+        .spawn(move || {
+            let same = list_contents(&path) == Some(expected);
+            *out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(same);
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(slot)
+}
+
+/// Starts the first waiting mosaic whose map is active, once the raster-workflow slot is free and
+/// its saved list is verified unchanged. `true` while one waits for that slot or a check.
+fn poll_pending_mosaics(app: &mut RustGisApp) -> bool {
+    let active = MosaicFor::active(app);
+    let mut ready = None;
+    let mut checking = false;
+    for mut pending in std::mem::take(&mut app.pending_mosaics) {
+        // Another project (opened by the user, an agent or a script) or no such map any more:
+        // nowhere left to add it.
+        let map = (pending.to.opened == active.opened)
+            .then(|| app.session.project.maps.iter().find(|m| m.instance_id() == pending.to.map).map(|m| m.name.clone()))
+            .flatten();
+        let Some(map) = map else {
+            saved_mosaic_notice(app, &pending.list);
+            continue;
+        };
+        if pending.to.map == active.map {
+            if ready.is_none() && !checking && app.workflow.job.is_none() {
+                match (pending.wrote, app.reads_off_frame) {
+                    (Some(expected), true) => {
+                        if let Some(slot) = &pending.check {
+                            let checked = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+                            match checked {
+                                None => {
+                                    checking = true;
+                                }
+                                Some(true) => {
+                                    pending.check = None;
+                                    ready = Some(pending);
+                                    continue;
+                                }
+                                Some(false) => {
+                                    list_changed_notice(app, &pending.list);
+                                    continue;
+                                }
+                            }
+                        } else {
+                            match start_list_check(&pending.list, expected) {
+                                Ok(slot) => {
+                                    pending.check = Some(slot);
+                                    checking = true;
+                                }
+                                Err(error) => {
+                                    app.session.notify(error, true);
+                                    saved_mosaic_notice(app, &pending.list);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    (Some(expected), false) => {
+                        if list_contents(&pending.list) != Some(expected) {
+                            list_changed_notice(app, &pending.list);
+                            continue;
+                        }
+                        ready = Some(pending);
+                        continue;
+                    }
+                    (None, _) => {
+                        ready = Some(pending);
+                        continue;
+                    }
+                }
+            } else {
+                // Another job took the slot or another mosaic went ahead: discard any stale check
+                // so the file is verified again once this request is next.
+                pending.check = None;
+            }
+        } else {
+            pending.check = None;
+            if !std::mem::replace(&mut pending.said, true) {
+                let text = crate::i18n::fmt(
+                    "The mosaic from {path} will be added when the map {map} is active again.",
+                    &[("path", &pending.list), ("map", &map)],
+                );
+                app.session.notify(text, false);
+            }
+        }
+        app.pending_mosaics.push(pending);
+    }
+    if let Some(pending) = ready {
+        // The run it waited for may have just landed, with its answer or error only in the Workflows
+        // pane, which this start clears: the error is said, and the answer stays until the mosaic lands.
+        let answer = app.workflow.result.take();
+        if let Some(error) = app.workflow.error.take() {
+            app.session.notify(error, true);
+        }
+        if app.run("stac.addMosaic", json!({"path": &pending.list})).is_err() {
+            saved_mosaic_notice(app, &pending.list);
+        }
+        if answer.is_some() {
+            app.workflow.result = answer;
+        }
+        return app.workflow.job.is_some() || app.pending_mosaics.iter().any(|p| p.to.map == active.map);
+    }
+    app.pending_mosaics.iter().any(|p| p.to.map == active.map)
 }
 
 /// Cancels the export under way and waits up to `wait` for its thread to stop: the writers stop
@@ -201,6 +515,96 @@ pub fn status(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A mosaic started by the poller keeps frame polling active until `land_job` takes over on
+    /// the next frame.
+    #[test]
+    fn starting_a_pending_mosaic_keeps_repainting() {
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        app.run("raster.rasterize", json!({"layer": "Countries", "field": "name", "cellSize": 5})).unwrap();
+        let to = MosaicFor::active(&app);
+        add_mosaic_after_download(&mut app, &json!({"list": "missing-mosaic.json"}), to);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while crate::analysispane::land_job(&mut app) {
+            assert!(std::time::Instant::now() < end, "the raster job never landed");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the raster worker publishes completion to its polled slot
+        }
+
+        assert!(land(&mut app), "starting the mosaic must keep frame polling active");
+        assert!(app.workflow.job.is_some());
+    }
+
+    /// A written list is named when delivery cannot add it.
+    #[test]
+    fn a_failed_mosaic_delivery_names_the_list_already_on_disk() {
+        let mut app = RustGisApp::with_sample();
+        let to = MosaicFor::active(&app);
+        let dir = tempfile::tempdir().unwrap();
+        let tile = dir.path().join("tile.tif");
+        let list = dir.path().join("mosaic.json");
+        std::fs::write(&tile, b"tile").unwrap();
+        std::fs::write(&list, b"list").unwrap();
+        let list = list.display().to_string();
+
+        finish_mosaic_download(&mut app, to, Some(&list), None, true);
+        assert!(tile.is_file());
+        assert!(
+            app.session.notices.iter().any(|notice| !notice.error && notice.text.contains(&list) && notice.text.contains("stac.addMosaic"))
+        );
+    }
+
+    /// A landed download with no written list says so and never claims a list path; one that
+    /// failed or was cancelled before its list adds no notice of its own.
+    #[test]
+    fn a_finished_mosaic_download_without_a_list_says_so() {
+        let mut app = RustGisApp::with_sample();
+        let to = MosaicFor::active(&app);
+        let mark = app.session.notice_mark();
+        finish_mosaic_download(&mut app, to, None, None, true);
+        assert!(app.session.notices_since(mark).is_empty());
+        finish_mosaic_download(&mut app, to, None, None, false);
+        assert!(app.session.notices.iter().any(|notice| !notice.error && notice.text.contains("did not save a mosaic list")));
+        assert!(app.session.notices.iter().all(|notice| !notice.text.contains("stac.addMosaic")));
+    }
+
+    /// A list replaced while its mosaic waits (by a later download, a script or another program)
+    /// names other tiles: the waiting request says so and adds nothing.
+    #[test]
+    fn a_list_replaced_while_its_mosaic_waits_is_not_added() {
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        let dir = tempfile::tempdir().unwrap();
+        let list = dir.path().join("mosaic.json").display().to_string();
+        std::fs::write(&list, "first").unwrap();
+        let asked_in = app.session.map().name.clone();
+        let to = MosaicFor::active(&app);
+        app.run("map.new", json!({"name": "Other"})).unwrap();
+        add_mosaic_after_download(&mut app, &json!({"list": &list}), to);
+        assert_eq!(app.pending_mosaics.len(), 1);
+
+        std::fs::write(&list, "other").unwrap();
+        app.run("map.activate", json!({"name": asked_in})).unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while land(&mut app) {
+            assert!(std::time::Instant::now() < end, "the off-frame list check never finished");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the list-check worker publishes its result to its polled slot
+        }
+        assert!(app.workflow.job.is_none() && app.pending_mosaics.is_empty());
+        assert!(app.session.notices.iter().any(|n| !n.error && n.text.contains(&list) && n.text.contains("changed or removed")));
+    }
+
+    /// The list fingerprint read is bounded, refusing files past the byte limit without reading
+    /// them whole.
+    #[test]
+    fn list_contents_rejects_files_past_the_byte_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mosaic.json");
+        std::fs::write(&path, vec![b'a'; 16]).unwrap();
+        let path_str = path.display().to_string();
+        assert!(list_contents_within(&path_str, 16).is_some());
+        assert!(list_contents_within(&path_str, 15).is_none());
+    }
 
     /// The desktop command dispatch starts the table export worker, rather than sorting inline.
     /// Its completion lands through the frame's export finalizer and writes the ranked rows.
@@ -294,7 +698,7 @@ mod tests {
                 app.session.run("project.new", &json!({})).unwrap();
             }
             let slot = crate::Slot::default();
-            *slot.lock().unwrap() = Some((wrote, None));
+            *slot.lock().unwrap() = Some(ExportDone { wrote, write: None, list_hash: None });
             app.export_job = Some(ExportJob {
                 started,
                 command: "share.exportTable",
@@ -302,7 +706,8 @@ mod tests {
                 control,
                 slot,
                 writes: None,
-                table_step: Some(TableStep { params, active }),
+                table_step: Some(TableStep { params, active, recording_gen: app.ws.recording_gen }),
+                mosaic_after: None,
             });
             assert!(!land(&mut app));
             assert!(app.export_job.is_none());
@@ -514,8 +919,9 @@ mod tests {
         let started = run.started();
         let control = Control::stoppable();
         control.cancel();
-        let slot: crate::Slot<(Result<Wrote, String>, Option<crate::diskwatch::Write>)> = crate::Slot::default();
-        *slot.lock().unwrap() = Some((Err("cancelled.geojson: permission denied".into()), None));
+        let slot: crate::Slot<ExportDone> = crate::Slot::default();
+        *slot.lock().unwrap() =
+            Some(ExportDone { wrote: Err("cancelled.geojson: permission denied".into()), write: None, list_hash: None });
         app.export_job = Some(ExportJob {
             started,
             command: "share.exportLayer",
@@ -524,6 +930,7 @@ mod tests {
             slot,
             writes: None,
             table_step: None,
+            mosaic_after: None,
         });
         let mark = app.session.notice_mark();
         assert!(!land(&mut app));
@@ -552,6 +959,86 @@ mod tests {
         let r = rustgis_engine::data::raster::geotiff::read(std::io::Cursor::new(std::fs::read(&path).unwrap()), "map").unwrap();
         // 400 × 300 points at 192 DPI.
         assert_eq!((r.width, r.height, r.bands.len()), (800, 600, 3));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A background Export Table started during one recording must not append into a later
+    /// recording started after the first ended, and must notify rather than dropping silently (#2643).
+    #[test]
+    fn background_export_does_not_record_into_a_later_recording() {
+        let mut app = RustGisApp::with_sample();
+        let dir = std::env::temp_dir().join(format!("rustgis-export-recgen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cities.csv");
+        // Add a standalone table, start recording #1 via ui.taskRecord, and start background export.
+        app.run("layer.addDataText", json!({"fileName": "ranks.csv", "text": "name,score\na,1\n"})).unwrap();
+        app.run("ui.taskRecord", Value::Null).unwrap();
+        start(&mut app, "share.exportTable", json!({"table": "ranks", "path": path.display().to_string()})).unwrap();
+        // Stopping recording #1 directly is refused while its export is still running.
+        assert!(app.run("ui.taskRecord", Value::Null).is_err());
+        // Simulate recording #1 ending before the export lands and recording #2 starting.
+        app.ws.recording = None;
+        app.run("ui.taskRecord", Value::Null).unwrap();
+        let mark = app.session.notice_mark();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while land(&mut app) {
+            assert!(std::time::Instant::now() < end, "Export Table never landed");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for background export completion
+        }
+        assert!(app.ws.recording.as_ref().unwrap().is_empty(), "export from recording #1 must not land in recording #2");
+        assert!(
+            app.session.notices_since(mark).iter().any(|n| n.text.contains("Export Table") && n.text.contains("recording")),
+            "dropping a recorded export step across a recording boundary must notify: {:?}",
+            app.session.notices_since(mark)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Record Task refuses to stop while a recorded background share is running, appends the step
+    /// once it succeeds, and records nothing when a background share fails or is cancelled (#5016).
+    #[test]
+    fn background_share_refuses_stop_recording_and_records_only_on_success() {
+        let mut app = RustGisApp::with_sample();
+        let dir = std::env::temp_dir().join(format!("rustgis-export-share-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok_path = dir.join("map_ok.html");
+
+        app.run("ui.taskRecord", Value::Null).unwrap();
+        start(&mut app, "share.webMap", json!({"path": ok_path.display().to_string()})).unwrap();
+        let err = app.run("ui.taskRecord", Value::Null).unwrap_err();
+        assert!(err.contains("still running"), "{err}");
+
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while land(&mut app) {
+            assert!(std::time::Instant::now() < end, "share.webMap never landed");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for background share completion
+        }
+        let recorded = app.ws.recording.as_ref().unwrap();
+        assert_eq!(recorded.len(), 1, "completed share.webMap must be recorded once");
+        assert_eq!(recorded[0].command, "share.webMap");
+
+        // A failing background share (unwritable parent directory) must not append another step.
+        let fail_path = dir.join("no_such_dir").join("map_fail.html");
+        start(&mut app, "share.webMap", json!({"path": fail_path.display().to_string()})).unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while land(&mut app) {
+            assert!(std::time::Instant::now() < end, "failing share.webMap never finished");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for failing share finish
+        }
+        assert_eq!(app.ws.recording.as_ref().unwrap().len(), 1, "failed share must not be recorded");
+
+        // A cancelled background share must not append a step or install its output.
+        let cancel_path = dir.join("map_cancelled.html");
+        start(&mut app, "share.webMap", json!({"path": cancel_path.display().to_string()})).unwrap();
+        app.export_job.as_ref().unwrap().control.cancel();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while land(&mut app) {
+            assert!(std::time::Instant::now() < end, "cancelled share.webMap never finished");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for cancelled share finish
+        }
+        assert_eq!(app.ws.recording.as_ref().unwrap().len(), 1, "cancelled share must not be recorded");
+        assert!(!cancel_path.exists(), "cancelled share must not leave output file");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

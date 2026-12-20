@@ -147,17 +147,17 @@ impl Work {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl ReadWork {
-    /// The key the prepared read is taken by (tests).
-    #[cfg(test)]
-    pub(crate) fn key(&self) -> String {
-        self.key.clone()
-    }
-
     /// Lets an alternate file pick consume the same prepared value without choosing its
     /// reader again when the result lands (a DBF pick routed to its companion Shapefile).
     pub(crate) fn with_key(mut self, key: String) -> Self {
         self.key = key;
         self
+    }
+
+    /// The key the command takes this read by.
+    #[cfg(test)]
+    pub(crate) fn key(&self) -> &str {
+        &self.key
     }
 
     /// Makes a second read on the same thread after this one (Add Data's style beside its file),

@@ -194,6 +194,7 @@ mod desktop {
         made.folders = folder.ancestors().take_while(|a| !a.as_os_str().is_empty() && !a.exists()).map(Path::to_path_buf).collect();
         std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
         let (mut files, mut failed, mut entries) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut codes, mut bare) = (Vec::new(), Vec::new());
         let (mut reused, mut shortened) = (0usize, 0usize);
         for (n, given) in items.iter().enumerate() {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
@@ -212,12 +213,25 @@ mod desktop {
                         shortened += usize::from(cut);
                     }
                 }
-                Err((name, why)) => failed.push(format!("{}: {why}", name.unwrap_or_else(|| format!("item {}", n + 1)))),
+                Err((name, why)) => {
+                    let name = name.unwrap_or_else(|| format!("item {}", n + 1));
+                    let code = rustgis_data::error::ErrorCode::from_message(&why);
+                    // The item's words without its code, for a code every item shares to lead once.
+                    let body = code.and_then(|code| why.strip_prefix(&code.message(""))).unwrap_or(&why);
+                    bare.push(format!("{name}: {body}"));
+                    codes.push(code);
+                    failed.push(format!("{name}: {why}"));
+                }
             }
             rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
         }
         if files.is_empty() {
-            return Err(format!("nothing was downloaded: {}", named(&failed)));
+            // One cause for every item (the server can't be reached) leads, once (#4972).
+            let shared = codes.first().copied().flatten().filter(|code| codes.iter().all(|c| *c == Some(*code)));
+            return Err(match shared {
+                Some(code) => code.message(format!("nothing was downloaded: {}", named(&bare))),
+                None => format!("nothing was downloaded: {}", named(&failed)),
+            });
         }
         let downloaded = files.len() - reused;
         // Written while the run can still take its files away: a list that can't be saved fails it.
@@ -286,6 +300,12 @@ mod desktop {
         text
     }
 
+    /// Combines an item's origin reach with the URL's recorded ceiling without ever widening
+    /// `Reach::Forbidden` or `Reach::Public` (#5022).
+    fn asset_ceiling(origin_reach: Reach, url: &str) -> Reach {
+        origin_reach.narrow(cache::ceiling_for(url))
+    }
+
     /// Saves one item's asset, saying where it is, whether it was there already and whether its
     /// name was cut short; a failure gives the item's id when it was read.
     fn one(
@@ -331,7 +351,7 @@ mod desktop {
             None => signed,
         };
         let url = crate::service_logins::fetch_url(anonymous, &signed);
-        let ceiling = if item.origin_reach == Reach::Public { Reach::Public } else { cache::ceiling_for(&url) };
+        let ceiling = asset_ceiling(item.origin_reach, &url);
         // Written through an owner-only temporary file, renamed into place when whole: a failure or a Cancel leaves none.
         rustgis_data::io::write_atomic_private_with(&path, |out| {
             match cache::download_blocking_into(&url, MAX_FILE, FILE_WAIT, ceiling, out) {
@@ -753,6 +773,14 @@ mod desktop {
             assert!(is_web_href(&bound));
             assert!(!is_web_href("s3://bucket/a.tif"));
             assert!(!is_web_href("rustgis-login:0123456789abcdef:19:https://example.org:s3://bucket/a.tif"));
+        }
+
+        #[test]
+        fn asset_ceiling_never_widens_forbidden_origin_reach() {
+            let local_url = "http://127.0.0.1/asset.tif";
+            assert_eq!(asset_ceiling(Reach::Forbidden, local_url), Reach::Forbidden);
+            assert_eq!(asset_ceiling(Reach::Public, local_url), Reach::Public);
+            assert_eq!(asset_ceiling(Reach::Local, local_url), Reach::Local);
         }
     }
 }
