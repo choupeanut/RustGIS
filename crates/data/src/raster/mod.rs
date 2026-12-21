@@ -2835,7 +2835,7 @@ fn read_path_with_placing_in(path: &Path, subdataset: Option<&str>, crs: Option<
     // (#4633); the layer and coordinate system given are said to be ignored.
     #[cfg(not(target_arch = "wasm32"))]
     if grids && aig::is_grid_path(&path.to_string_lossy()) {
-        let ignored = elevation_ignores(&path.to_string_lossy(), subdataset, crs);
+        let ignored = elevation_ignores_path(&path.to_string_lossy(), subdataset, crs);
         let mut r = read_path_placing_in(path, world, crs, grids)?;
         r.lost.extend(ignored);
         return Ok(r);
@@ -2891,7 +2891,7 @@ fn read_path_with_placing_in(path: &Path, subdataset: Option<&str>, crs: Option<
     if (subdataset.is_some() || crs.is_some()) && gdal::is_gdal_raster_name(&path.to_string_lossy()) {
         return read_converted(path, &gdal::convert(path, subdataset, crs)?);
     }
-    let ignored = elevation_ignores(&path.to_string_lossy(), subdataset, crs);
+    let ignored = elevation_ignores_path(&path.to_string_lossy(), subdataset, crs);
     let mut r = read_path_placing_in(path, world, crs, grids)?;
     r.lost.extend(ignored);
     Ok(r)
@@ -2939,19 +2939,10 @@ const MOSAIC_DESKTOP_ONLY: &str = "a raster mosaic names tile files on this comp
 /// these files went through GDAL. `None` for other files, or when neither is given.
 ///
 /// A GrADS descriptor says the same of them: its first variable is read, as WGS 84.
+/// Name-only (never inspects the local filesystem, so uploads and byte imports stay independent of
+/// folders in the working directory); local path readers use [`elevation_ignores_path`].
 pub fn elevation_ignores(name: &str, subdataset: Option<&str>, crs: Option<&str>) -> Option<String> {
     let given = |v: Option<&str>| v.is_some_and(|v| !v.trim().is_empty());
-    // A grid's folder first: its name may end in a descriptor's or an elevation file's suffix.
-    if (given(subdataset) || given(crs)) && aig::is_grid_path(name) {
-        const GRID: &str =
-            "an Arc/Info grid holds one band, and its coordinates are read as WGS 84 longitude/latitude (its prj.adf isn't read yet)";
-        return match (given(subdataset), given(crs)) {
-            (true, true) => Some(format!("the \"layer\" and \"crs\" given are ignored: {GRID}")),
-            (true, false) => Some(format!("the \"layer\" given is ignored: {GRID}")),
-            (false, true) => Some(format!("the \"crs\" given is ignored: {GRID}")),
-            (false, false) => None,
-        };
-    }
     if grads::is_descriptor_name(name) {
         const FIRST: &str = "a GrADS descriptor is read at its first variable, level and time";
         const PLACE: &str = "a GrADS grid is read as WGS 84 longitude/latitude";
@@ -2974,6 +2965,23 @@ pub fn elevation_ignores(name: &str, subdataset: Option<&str>, crs: Option<&str>
         (false, true) => format!("the \"crs\" given is ignored: SRTM and DTED files {PLACE}"),
         (false, false) => return None,
     })
+}
+
+/// [`elevation_ignores`] for a file or folder on this computer (`path`): an Arc/Info grid folder
+/// (whose name may end in a descriptor's or elevation file's suffix) is checked first.
+pub fn elevation_ignores_path(path: &str, subdataset: Option<&str>, crs: Option<&str>) -> Option<String> {
+    let given = |v: Option<&str>| v.is_some_and(|v| !v.trim().is_empty());
+    if (given(subdataset) || given(crs)) && aig::is_grid_path(path) {
+        const GRID: &str =
+            "an Arc/Info grid holds one band, and its coordinates are read as WGS 84 longitude/latitude (its prj.adf isn't read yet)";
+        return match (given(subdataset), given(crs)) {
+            (true, true) => Some(format!("the \"layer\" and \"crs\" given are ignored: {GRID}")),
+            (true, false) => Some(format!("the \"layer\" given is ignored: {GRID}")),
+            (false, true) => Some(format!("the \"crs\" given is ignored: {GRID}")),
+            (false, false) => None,
+        };
+    }
+    elevation_ignores(path, subdataset, crs)
 }
 
 /// Reads the GeoTIFF GDAL converted `path` to, named and sourced as `path` (and its subdataset).

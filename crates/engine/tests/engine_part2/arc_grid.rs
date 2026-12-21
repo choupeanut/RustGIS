@@ -208,3 +208,37 @@ fn a_stac_mosaic_list_that_is_a_grid_folder_is_refused() {
     let e = s.run("stac.addMosaic", &json!({"path": dir})).unwrap_err();
     assert!(e.contains("not a regular file"), "{e}");
 }
+
+/// A grid folder named like a picture (`x.tif`) refuses `"as": "scan"`, and one named like a GrADS
+/// descriptor (`rain.ctl`) says `"undef": false` is ignored without dropping its no-data value.
+/// A `vat.adf` inside the folder gives a coded `dropped.value-table` notice.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn grid_folder_options_and_value_table_notice() {
+    let root = Scratch::new("options");
+    let mut s = crate::common::new_session(Project::default());
+
+    let tif_grid = root.0.join("x.tif");
+    std::fs::create_dir_all(&tif_grid).unwrap();
+    write_grid(&tif_grid);
+    let e = s.run("layer.addData", &json!({"path": tif_grid, "as": "scan"})).unwrap_err();
+    assert!(e.contains("\"as\": \"scan\""), "{e}");
+    // Without `"as": "scan"`, the same folder opens as a georeferenced grid.
+    let ok = s.run("layer.addData", &json!({"path": tif_grid})).unwrap();
+    let layer = s.map().layer(ok["layer"].as_u64().unwrap() as u32).unwrap();
+    assert!(layer.raster.as_ref().and_then(|r| r.data.as_ref()).is_some_and(|r| r.georeferenced));
+
+    let ctl_grid = root.0.join("rain.ctl");
+    std::fs::create_dir_all(&ctl_grid).unwrap();
+    write_grid(&ctl_grid);
+    std::fs::write(ctl_grid.join("vat.adf"), b"vat").unwrap();
+    let mark = s.notice_mark();
+    let res = s.run("layer.addData", &json!({"path": ctl_grid, "undef": false})).unwrap();
+    let notices = s.notices_since(mark);
+    assert!(notices.iter().any(|n| n.text.contains("\"undef\"")), "{notices:?}");
+    assert!(notices.iter().any(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedValueTable)), "{notices:?}");
+    let layer = s.map().layer(res["layer"].as_u64().unwrap() as u32).unwrap();
+    let r = layer.raster.as_ref().and_then(|r| r.data.as_ref()).unwrap();
+    // No-data cells stay no-data even though `"undef": false` was passed.
+    assert_eq!(r.value(0, 3, 0), None);
+}

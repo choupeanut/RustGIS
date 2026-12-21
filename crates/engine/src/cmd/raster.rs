@@ -1126,8 +1126,10 @@ fn add_path_read(
     undef: bool,
 ) -> CmdResult {
     let ReadRaster { raster: mut r, admission } = read?;
-    // Kept with the layer only when a no-data value was taken: a NaN UNDEF has none to take.
-    let undef_kept = !undef && raster::grads::is_descriptor_name(path) && raster::grads::keep_undef(&mut r);
+    // Kept with the layer only when a no-data value was taken: a NaN UNDEF has none to take,
+    // and an Arc/Info grid folder named `.ctl` is not a GrADS descriptor.
+    let undef_kept =
+        !undef && !raster::aig::is_grid_path(path) && raster::grads::is_descriptor_name(path) && raster::grads::keep_undef(&mut r);
     let keep_crs = keeps_crs(path, scan, &r);
     #[cfg(not(target_arch = "wasm32"))]
     let preview = matches!(&admission, RasterAdmission::Preview(_));

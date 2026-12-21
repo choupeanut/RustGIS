@@ -665,6 +665,14 @@ Display filters that could not be read on a layer's reloaded fields were removed
 
 **What to do:** Add the display filters again (Style › Drawing › Display Filters) once the fields return, or rewrite them for the current fields.
 
+### `dropped.value-table` { #dropped.value-table }
+
+An Arc/Info binary grid's value attribute table (`vat.adf` or a `.vat.dbf` beside the folder) was not read, so only the grid's integer cell values were loaded.
+
+**Where you see it:** reading an Arc/Info binary grid folder that holds a `vat.adf` file or has a `<grid>.vat.dbf` beside it.
+
+**What to do:** Keep the source files; add a .vat.dbf beside the grid folder as a standalone table to inspect its class attributes, or convert the grid to GeoTIFF.
+
 ## Changed
 
 Changed means data is still there but was altered, such as cut short or rounded.

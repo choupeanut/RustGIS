@@ -3445,8 +3445,9 @@ pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
         return Err(format!("{path}: \"layers\" names datasets of an ArcGIS package; add a layer of any other file with \"layer\""));
     }
     let encoding = add_data_checks(s, p, path)?;
-    // A GrADS descriptor's `UNDEF` cells kept as values (#3888); said ignored for any other file.
-    let undef = super::raster::grads_undef_for(s, p, rustgis_data::raster::grads::is_descriptor_name(path))?;
+    // A GrADS descriptor's `UNDEF` cells kept as values (#3888); said ignored for any other file
+    // (including a grid folder named `.ctl`).
+    let undef = super::raster::grads_undef_for(s, p, !grid && rustgis_data::raster::grads::is_descriptor_name(path))?;
     #[cfg(not(target_arch = "wasm32"))]
     if !grid && Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("dbf")) {
         if let Some(read) = super::reads::take::<WholeRead>(s, &dbf_shapefile_key(path)) {
@@ -3472,8 +3473,16 @@ pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
     let path = &*gdb_path(path);
     // `"as": "scan"` opens a TIFF, PNG or JPEG as a picture with no coordinates, a photo too. A
     // JPEG with no GPS position (and no world file) is one already, as an untagged PNG is (#4857).
-    let scan = super::raster::wants_scan(p, path)?
-        || (!grid && rustgis_data::photo::is_photo_name(path) && (prepared_as_scan(s, p, path) || jpeg_without_position(path)));
+    // An Arc/Info grid folder is never a scan, whatever its folder name ends in.
+    let scan = if grid {
+        if super::raster::as_scan(p)? {
+            return Err(format!("{path}: \"as\": \"scan\" opens a TIFF, PNG, JPEG or PDF"));
+        }
+        false
+    } else {
+        super::raster::wants_scan(p, path)?
+            || (rustgis_data::photo::is_photo_name(path) && (prepared_as_scan(s, p, path) || jpeg_without_position(path)))
+    };
     // A photo: a point in the photo layer, for a JPEG with a GPS position (one with none, or none
     // that can be read, is a scan above, the second said). A JPEG with a world file beside it (`.jgw`) is a picture placed by
     // it, a raster (#2075).
@@ -3502,9 +3511,9 @@ pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
     if is_raster_path(path) {
         let name = ps(p, "name").map(str::trim).filter(|n| !n.is_empty());
         let page = if grid { None } else { super::raster::pdf_page(path, p)? };
-        // An SRTM tile or DTED file has no subdataset or coordinate system to choose: said. Nor
-        // has a scan, which has no coordinates.
-        let ignored = rustgis_data::raster::elevation_ignores(path, ps(p, "layer"), ps(p, "crs"))
+        // An SRTM tile, DTED file or Arc/Info grid has no subdataset or coordinate system to
+        // choose: said. Nor has a scan, which has no coordinates.
+        let ignored = rustgis_data::raster::elevation_ignores_path(path, ps(p, "layer"), ps(p, "crs"))
             .or_else(|| super::raster::scan_ignores_crs(p, path, scan));
         // A PDF with layers: a group of them (#3442).
         if !grid && super::raster::wants_pdf_layers(path, p, page.as_deref(), scan)? {
@@ -4497,13 +4506,12 @@ pub(crate) fn add_data_ahead(p: &Value, preview: bool) -> Option<super::reads::R
     {
         return Some(work);
     }
-    let scan =
-        super::raster::wants_scan(p, &path).ok()? || (!rustgis_data::raster::aig::is_grid_path(&path) && jpeg_without_position(&path));
-    if !rustgis_data::raster::aig::is_grid_path(&path)
-        && !scan
-        && rustgis_data::photo::is_photo_name(&path)
-        && !rustgis_data::raster::world::places(Path::new(&path))
-    {
+    let grid_before = rustgis_data::raster::aig::is_grid_path(&path);
+    if grid_before && super::raster::as_scan(p).ok()? {
+        return None;
+    }
+    let scan = !grid_before && (super::raster::wants_scan(p, &path).ok()? || jpeg_without_position(&path));
+    if !grid_before && !scan && rustgis_data::photo::is_photo_name(&path) && !rustgis_data::raster::world::places(Path::new(&path)) {
         return None;
     }
     if is_raster_path(&path) {

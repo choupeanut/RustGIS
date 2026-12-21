@@ -41,6 +41,10 @@ const NODATA_F32: f32 = NODATA as f32;
 const HDR_LEN: usize = 308;
 /// The most cells one block may hold (a block is 256 × 4 in practice).
 const MAX_BLOCK_CELLS: usize = 1 << 20;
+/// The most tile columns a grid may have (three digits in `w001001.adf`..`w999001.adf`).
+const MAX_TILES_X: usize = 999;
+/// The most tile rows a grid may have (`w…001`, `w…000`, then `z…001`..`z…999`).
+const MAX_TILES_Y: usize = 1_001;
 /// The most tile files one grid may have (GDAL's limit too: their names hold three digits).
 const MAX_TILES: usize = 1_000_000;
 /// The largest block a file can give: 65,535 words.
@@ -355,7 +359,7 @@ fn read_limited(
     }
     let (tile_w, tile_h) = (h.blocks_x * h.block_w, h.blocks_y * h.block_h);
     let (tiles_x, tiles_y) = (w.div_ceil(tile_w), ht.div_ceil(tile_h));
-    if tiles_x.checked_mul(tiles_y).is_none_or(|t| t > MAX_TILES) {
+    if tiles_x > MAX_TILES_X || tiles_y > MAX_TILES_Y || tiles_x.checked_mul(tiles_y).is_none_or(|t| t > MAX_TILES) {
         return Err(bad("it has more tile files than a grid can"));
     }
     let mut data = super::filled::<f32>(w, ht, NODATA_F32)?;
@@ -511,7 +515,7 @@ fn find_file(dir: &Path, name: &str) -> Result<Option<PathBuf>> {
 /// folder `path`, which is looked for by its two usual spellings (`hdr.adf`, `HDR.ADF`) and no other: a few stats,
 /// not a look through the folder, since this decides where Add Data sends a path before any reading is done.
 /// A folder that is a Zarr store ([`super::zarr::is_store`]) or a File Geodatabase ([`crate::filegdb::is_geodatabase`]) is not a grid by its folder, though a file in it named `hdr.adf` is.
-/// `None` for anything else, and for a folder that can't be looked into (reading it then says why).
+/// `None` for anything else, and for a folder that can't be looked into (`read_dir` then says why).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn grid_header(path: &Path) -> Option<PathBuf> {
     if path.is_dir() {
@@ -620,7 +624,27 @@ fn read_files(dir: &Path, header: &Path) -> Result<Raster> {
         let file = crate::provenance::open(&data).map_err(|e| io_at(e, &data))?;
         Ok(Some(Tile { index: slurp(&index, MAX_INDEX_BYTES)?, data: Box::new(file) }))
     };
-    read(&name, &hdr, &bounds, &mut tiles)
+    let mut r = read(&name, &hdr, &bounds, &mut tiles)?;
+    let has_vat_adf = find("vat.adf")?.is_some();
+    // Only direct stats for `<grid>.vat.dbf` beside the folder, never scanning its parent directory.
+    let vat_dbf = std::path::absolute(dir).ok().and_then(|abs| {
+        let parent = abs.parent()?;
+        let folder = abs.file_name()?.to_str()?;
+        [format!("{folder}.vat.dbf"), format!("{folder}.VAT.DBF")]
+            .into_iter()
+            .find(|cand| std::fs::metadata(parent.join(cand)).is_ok_and(|m| m.is_file()))
+    });
+    let vat_files: Vec<String> = has_vat_adf.then(|| "vat.adf".to_string()).into_iter().chain(vat_dbf).collect();
+    if !vat_files.is_empty() {
+        r.lost.push(Note::loss(
+            LossCode::DroppedValueTable,
+            format!(
+                "RustGIS doesn't read an Arc/Info grid's value attribute table ({}) yet, so only its integer cell values were loaded",
+                vat_files.join(" and ")
+            ),
+        ));
+    }
+    Ok(r)
 }
 
 #[cfg(test)]
@@ -1031,17 +1055,19 @@ mod tests {
         let grid = guard.0.to_string_lossy().into_owned();
         const GRID: &str =
             "an Arc/Info grid holds one band, and its coordinates are read as WGS 84 longitude/latitude (its prj.adf isn't read yet)";
-        let said = |layer, crs| crate::raster::elevation_ignores(&grid, layer, crs);
+        let said = |layer, crs| crate::raster::elevation_ignores_path(&grid, layer, crs);
         assert_eq!(said(Some("1"), Some("EPSG:4326")), Some(format!("the \"layer\" and \"crs\" given are ignored: {GRID}")));
         assert_eq!(said(Some("1"), None), Some(format!("the \"layer\" given is ignored: {GRID}")));
         assert_eq!(said(None, Some("EPSG:4326")), Some(format!("the \"crs\" given is ignored: {GRID}")));
         assert_eq!(said(Some(" "), Some("")), None);
         assert_eq!(said(None, None), None);
+        // The name-only helper stays independent of local grid folders (for uploads and byte imports).
+        assert_eq!(crate::raster::elevation_ignores(&grid, Some("1"), Some("EPSG:4326")), None);
         // Another path, folder or file, is no grid: it says nothing of them, as before.
         let other = TempDir::new("rustgis-aig-plain");
         for name in [other.0.to_string_lossy().into_owned(), "dem.tif".to_string(), other.0.join("hdr.adf").to_string_lossy().into_owned()]
         {
-            assert_eq!(crate::raster::elevation_ignores(&name, Some("1"), Some("EPSG:4326")), None, "{name}");
+            assert_eq!(crate::raster::elevation_ignores_path(&name, Some("1"), Some("EPSG:4326")), None, "{name}");
         }
     }
 
@@ -1174,8 +1200,11 @@ mod tests {
                 assert_eq!(r.value(0, 0, 0), Some(7.0), "{name} {how} with");
             }
             // A layer given for it is said to be ignored as a grid's, not a GrADS descriptor's or an elevation file's.
-            let said = crate::raster::elevation_ignores(&dir.to_string_lossy(), Some("1"), None);
+            let said = crate::raster::elevation_ignores_path(&dir.to_string_lossy(), Some("1"), None);
             assert!(said.as_deref().is_some_and(|s| s.contains("Arc/Info grid")), "{name}: {said:?}");
+            // The name-only helper stays independent of local grid folders (for byte/upload imports).
+            let name_only = crate::raster::elevation_ignores(&dir.to_string_lossy(), Some("1"), None);
+            assert!(name_only.as_deref().is_none_or(|s| !s.contains("Arc/Info grid")), "{name}: {name_only:?}");
         }
     }
 
@@ -1282,5 +1311,47 @@ mod tests {
         assert_eq!((r.width, r.height, r.value(0, 3, 1)), (4, 2, Some(7.0)));
         let e = grid(180.001).read(100).unwrap_err().to_string();
         assert!(e.contains("aren't longitude/latitude"), "{e}");
+    }
+
+    #[test]
+    fn tile_counts_past_three_digit_names_are_refused() {
+        // 1,000 tile columns (1x1 blocks) would need a 4-digit tile name (`w1000001`).
+        let wide = Files { hdr: header(0.01, (1, 1, 1, 1), true, 1), bounds: bounds([0.0, 0.0, 10.0, 0.01]), tiles: HashMap::new() };
+        let e = wide.read(10_000).unwrap_err().to_string();
+        assert!(e.contains("more tile files"), "{e}");
+        // 1,002 tile rows would need a 4-digit row number (`z0011000`).
+        let tall = Files { hdr: header(0.01, (1, 1, 1, 1), true, 1), bounds: bounds([0.0, 0.0, 0.01, 10.02]), tiles: HashMap::new() };
+        let e = tall.read(10_000).unwrap_err().to_string();
+        assert!(e.contains("more tile files"), "{e}");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_value_attribute_table_gives_a_dropped_value_table_notice() {
+        let guard = TempDir::new("rustgis-aig-vat");
+        let dir = guard.0.join("koppen");
+        write_files(&dir, &constant(5), false);
+        // Clean grid: no DroppedValueTable notice.
+        let clean = read_dir(&dir).unwrap();
+        assert!(clean.lost.iter().all(|n| n.loss != Some(LossCode::DroppedValueTable)), "{:?}", clean.lost);
+        // `vat.adf` inside the folder: one DroppedValueTable notice naming it.
+        std::fs::write(dir.join("vat.adf"), b"vat").unwrap();
+        let with_adf = read_dir(&dir).unwrap();
+        let notes: Vec<_> = with_adf.lost.iter().filter(|n| n.loss == Some(LossCode::DroppedValueTable)).collect();
+        assert_eq!(notes.len(), 1, "{:?}", with_adf.lost);
+        assert!(notes[0].as_str().contains("vat.adf"), "{}", notes[0].as_str());
+        // `<grid>.vat.dbf` beside the folder too: still one notice naming both.
+        let dbf = guard.0.join("koppen.vat.dbf");
+        std::fs::write(&dbf, b"dbf").unwrap();
+        let with_both = read_dir(&dir).unwrap();
+        let notes: Vec<_> = with_both.lost.iter().filter(|n| n.loss == Some(LossCode::DroppedValueTable)).collect();
+        assert_eq!(notes.len(), 1, "{:?}", with_both.lost);
+        assert!(notes[0].as_str().contains("vat.adf") && notes[0].as_str().contains("koppen.vat.dbf"), "{}", notes[0].as_str());
+        // Only `<grid>.vat.dbf` beside the folder: one notice naming it.
+        std::fs::remove_file(dir.join("vat.adf")).unwrap();
+        let with_dbf = read_dir(&dir).unwrap();
+        let notes: Vec<_> = with_dbf.lost.iter().filter(|n| n.loss == Some(LossCode::DroppedValueTable)).collect();
+        assert_eq!(notes.len(), 1, "{:?}", with_dbf.lost);
+        assert!(notes[0].as_str().contains("koppen.vat.dbf") && !notes[0].as_str().contains("vat.adf"), "{}", notes[0].as_str());
     }
 }
