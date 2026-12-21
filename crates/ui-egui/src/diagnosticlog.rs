@@ -104,7 +104,7 @@ fn tab_label(count: usize) -> String {
     crate::i18n::fmt("Needs attention ({count})", &[("count", &count.to_string())])
 }
 
-/// The status-bar badge's words for `count` rows.
+/// The status-bar badge's words for `count` rows, and the phone's.
 pub(crate) fn badge_label(count: usize) -> String {
     if count == 1 {
         tl!("1 needs attention").to_string()
@@ -126,13 +126,68 @@ pub(crate) fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let tab = *tab;
     ui.separator();
     match tab {
-        Tab::NeedsAttention => needs_attention(app, ui, t, count),
+        Tab::NeedsAttention => needs_attention(app, ui, t, count, None),
         Tab::History => history(app, ui, t),
     }
 }
 
-fn needs_attention(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, count: usize) {
+/// The Needs attention list for a shell's own sheet (the phone's), every control at least
+/// `finger` points on a side: the same rows and actions as the pane's, less what opens a pane
+/// the shell doesn't have (Repair Geometry's form is in the Tools pane).
+pub(crate) fn sheet(app: &mut RustGisApp, ui: &mut Ui, finger: f32) {
+    let t = Tokens::get(ui.ctx());
+    let count = app.ui.resolved_attention.observe(&app.session);
+    needs_attention(app, ui, &t, count, Some(finger));
+}
+
+/// A row's button at the pane's size (`small`, as a listed feature's are), or at least `finger`
+/// on a side in a shell for fingers, where nothing is small.
+fn row_button(label: &'static str, small: bool, finger: Option<f32>) -> egui::Button<'static> {
+    match finger {
+        Some(finger) => egui::Button::new(label).min_size(egui::vec2(finger, finger)),
+        None if small => egui::Button::new(label).small(),
+        None => egui::Button::new(label),
+    }
+}
+
+/// What to do, leading into the row's buttons, with Learn more opening `guide` beside it in the
+/// pane. For a finger the words stand alone, and Learn more goes with the row's buttons.
+fn advice(ui: &mut Ui, t: &Tokens, action: &str, guide: &str, finger: Option<f32>, open_url: &mut Option<String>) {
+    let words = RichText::new(crate::i18n::t(action)).color(t.text_dim);
+    if finger.is_some() {
+        ui.label(words);
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(words);
+        // Kept whole: it moves to the next line rather than breaking in two.
+        ui.scope(|ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            if learn_more(ui, guide, None) {
+                *open_url = Some(guide.to_string());
+            }
+        });
+    });
+}
+
+/// Learn more: a link in the pane, a button for a finger.
+fn learn_more(ui: &mut Ui, guide: &str, finger: Option<f32>) -> bool {
+    let response = match finger {
+        Some(_) => ui.add(row_button(tl!("Learn more"), false, finger)),
+        None => ui.link(tl!("Learn more")),
+    };
+    response.on_hover_text(guide).clicked()
+}
+
+/// The rows, with `finger` the size of a finger's target when a shell for fingers draws them.
+fn needs_attention(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, count: usize, finger: Option<f32>) {
     use crate::i18n::fmt;
+    if let Some(finger) = finger {
+        // Collapsing headers (Details, Show features) take a finger's height from this, and
+        // targets stand apart.
+        ui.spacing_mut().interact_size.y = finger;
+        ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+    }
 
     let project = &app.session.project;
     let mut selected = None;
@@ -158,27 +213,21 @@ fn needs_attention(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, count: usize) 
                     }
                     // What to do leads into the buttons: the cause's code says it more specifically
                     // than the kind does. Learn more opens the guide entry for that advice.
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(crate::i18n::t(diagnostic.action)).color(t.text_dim));
-                        // Kept whole: it moves to the next line rather than breaking in two.
-                        ui.scope(|ui| {
-                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                            if ui.link(tl!("Learn more")).on_hover_text(&diagnostic.guide).clicked() {
-                                open_url = Some(diagnostic.guide.clone());
-                            }
-                        });
-                    });
+                    advice(ui, t, diagnostic.action, &diagnostic.guide, finger, &mut open_url);
                     ui.horizontal_wrapped(|ui| {
                         for action in row.actions() {
                             let response = match action {
                                 SourceAction::Locate(_) => ui
-                                    .add_enabled(!cfg!(target_arch = "wasm32"), egui::Button::new(tl!("Repair Data Source…")))
+                                    .add_enabled(!cfg!(target_arch = "wasm32"), row_button(tl!("Repair Data Source…"), false, finger))
                                     .on_disabled_hover_text(tl!("Add the file again with Add Data in the browser.")),
-                                SourceAction::Select(_) => ui.button(tl!("Select layer")),
+                                SourceAction::Select(_) => ui.add(row_button(tl!("Select layer"), false, finger)),
                             };
                             if response.clicked() {
                                 selected = Some((row.map.instance_id(), row.map.name.clone(), action));
                             }
+                        }
+                        if finger.is_some() && learn_more(ui, &diagnostic.guide, finger) {
+                            open_url = Some(diagnostic.guide.clone());
                         }
                     });
                     // Details holds only exact text: the code, the full path and the system's words.
@@ -198,7 +247,7 @@ fn needs_attention(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, count: usize) 
             }
             for row in attention::geometry::rows(project, &app.session.geometry_checks, app.session.opened) {
                 ui.push_id(("geometry", row.map.instance_id(), row.layer.instance_id()), |ui| {
-                    if let Some(clicked) = geometry_row(ui, t, project, &row, &mut app.ui.resolved_attention, &mut open_url) {
+                    if let Some(clicked) = geometry_row(ui, t, project, &row, &mut app.ui.resolved_attention, &mut open_url, finger) {
                         geometry_clicked = Some((row.map.instance_id(), row.map.name.clone(), row.layer.instance_id(), clicked));
                     }
                 });
@@ -293,6 +342,7 @@ fn geometry_row(
     row: &GeometryAttention,
     state: &mut Resolved,
     open_url: &mut Option<String>,
+    finger: Option<f32>,
 ) -> Option<GeometryClick> {
     use crate::i18n::fmt;
     let mut clicked = None;
@@ -367,26 +417,23 @@ fn geometry_row(
     if row.status == Status::NeedsRechecking {
         ui.label(fmt("{layer} changed after the check. Run Check Geometry again to update this.", &[("layer", name)]));
     }
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(crate::i18n::t(row.kind().spec().action)).color(t.text_dim));
-        ui.scope(|ui| {
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-            let guide = row.kind().doc_url();
-            if ui.link(tl!("Learn more")).on_hover_text(&guide).clicked() {
-                *open_url = Some(guide);
-            }
-        });
-    });
+    let guide = row.kind().doc_url();
+    advice(ui, t, row.kind().spec().action, &guide, finger, open_url);
     ui.horizontal_wrapped(|ui| {
         for action in row.actions() {
             let label = match action {
                 GeometryAction::Select { .. } => tl!("Select flagged"),
+                // Its form is in the Tools pane, which a shell for fingers doesn't have.
+                GeometryAction::Repair { .. } if finger.is_some() => continue,
                 GeometryAction::Repair { .. } => tl!("Repair Geometry…"),
                 GeometryAction::CheckAgain { .. } => tl!("Check again"),
             };
-            if ui.button(label).clicked() {
+            if ui.add(row_button(label, false, finger)).clicked() {
                 clicked = Some(GeometryClick::Row(action));
             }
+        }
+        if finger.is_some() && learn_more(ui, &guide, finger) {
+            *open_url = Some(guide.clone());
         }
     });
     let instance = row.layer.instance_id();
@@ -419,7 +466,8 @@ fn geometry_row(
                     + ui.spacing().item_spacing.x
             })
             .sum();
-        let narrow = ui.available_width() - buttons_width < 140.0;
+        // A finger's buttons go under the text.
+        let narrow = finger.is_some() || ui.available_width() - buttons_width < 140.0;
         for (i, feature) in page.features.iter().enumerate() {
             // By its place in the list: feature ids needn't be unique.
             ui.push_id(page.offset + i, |ui| {
@@ -430,7 +478,7 @@ fn geometry_row(
                             FeatureAction::ZoomTo { .. } => tl!("Zoom to"),
                             FeatureAction::Select { .. } => tl!("Select"),
                         };
-                        if ui.add(egui::Button::new(label).small()).clicked() {
+                        if ui.add(row_button(label, true, finger)).clicked() {
                             clicked = Some(GeometryClick::Feature(action));
                         }
                     }
@@ -457,10 +505,10 @@ fn geometry_row(
             ui.horizontal_wrapped(|ui| {
                 let (from, to) = (thousands(offset + 1), thousands(offset + shown));
                 ui.label(fmt("{from}–{to} of {count}", &[("from", &from), ("to", &to), ("count", &count)]));
-                if ui.add_enabled(offset > 0, egui::Button::new(tl!("Previous page")).small()).clicked() {
+                if ui.add_enabled(offset > 0, row_button(tl!("Previous page"), true, finger)).clicked() {
                     state.geometry_offset.insert(instance, offset.saturating_sub(GEOMETRY_PAGE));
                 }
-                if ui.add_enabled(offset + shown < row.count(), egui::Button::new(tl!("Next page")).small()).clicked() {
+                if ui.add_enabled(offset + shown < row.count(), row_button(tl!("Next page"), true, finger)).clicked() {
                     state.geometry_offset.insert(instance, offset + GEOMETRY_PAGE);
                 }
             });
@@ -1030,7 +1078,7 @@ pub(crate) fn plain_cause(message: &str) -> Option<String> {
         _ => (paragraph, None),
     };
     let system = if code.says_system_message() {
-        said.find(": i/o: ").or_else(|| said.starts_with("i/o: ").then_some(0))
+        system_words(code, said)
     } else if network {
         transport_words(said)
     } else {
@@ -1052,6 +1100,25 @@ pub(crate) fn plain_cause(message: &str) -> Option<String> {
         Some(hint) => format!("{cause} {hint}"),
         None => cause,
     })
+}
+
+/// Where the system's own words start in a failure's paragraph: the last `: i/o: ` or
+/// `io_text` plain prefix (so a file path containing those words before the real suffix doesn't
+/// split the path), or index 0 when the paragraph starts with them.
+fn system_words(code: ErrorCode, paragraph: &str) -> Option<usize> {
+    let mut found = paragraph.rfind(": i/o: ").or_else(|| paragraph.starts_with("i/o: ").then_some(0));
+    if paragraph.ends_with(')') {
+        for plain in code.io_plain_prefixes() {
+            let marker = format!(": {plain} (");
+            let at =
+                paragraph.rfind(&marker).or_else(|| paragraph.strip_prefix(plain).is_some_and(|rest| rest.starts_with(" (")).then_some(0));
+            found = match (found, at) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+        }
+    }
+    found
 }
 
 /// Where the network transport's own words start in a failure's paragraph: at the start, or at the
@@ -1254,11 +1321,48 @@ edit.addPoint {"x":7.44,"y":46.95}"#,
             (format!("step 1 (Clip/Erase): {system}"), format!("step 1 (Clip/Erase): {meaning}")),
             // Nor is the end of a name that may hold a colon.
             (format!("/tmp/roads: v2.zip: {system}"), format!("/tmp/roads: v2.zip: {meaning}")),
+            (format!("/tmp/i: i/o: terrain.tif: {system}"), format!("/tmp/i: i/o: terrain.tif: {meaning}")),
             (system.to_string(), meaning.to_string()),
             ("No layer file was given.\n\nline 2: script".to_string(), "No layer file was given.".to_string()),
         ] {
             assert_eq!(plain_cause(&ErrorCode::FileNotFound.message(&detail)), Some(cause), "{detail}");
         }
+        // Coded I/O errors formatted by `io_text` without an `i/o: ` prefix still show their cause.
+        for (kind, expected_file, expected_bare) in [
+            (
+                std::io::ErrorKind::PermissionDenied,
+                "The system refused access to dem.tif.".to_string(),
+                ErrorCode::PermissionDenied.spec().meaning,
+            ),
+            (
+                std::io::ErrorKind::StorageFull,
+                "There is no room left on the disk for dem.tif.".to_string(),
+                ErrorCode::StorageFull.spec().meaning,
+            ),
+            (
+                std::io::ErrorKind::QuotaExceeded,
+                "There is no room left on the disk for dem.tif.".to_string(),
+                ErrorCode::StorageFull.spec().meaning,
+            ),
+            (std::io::ErrorKind::ReadOnlyFilesystem, "dem.tif is in a read-only place.".to_string(), ErrorCode::ReadOnly.spec().meaning),
+            (std::io::ErrorKind::FileTooLarge, "dem.tif is too large.".to_string(), ErrorCode::FileTooLarge.spec().meaning),
+            (
+                std::io::ErrorKind::OutOfMemory,
+                format!("/data/dem.tif: {}", ErrorCode::OutOfMemory.spec().meaning),
+                ErrorCode::OutOfMemory.spec().meaning,
+            ),
+        ] {
+            let err = rustgis_engine::data::DataError::from(std::io::Error::new(kind, "os detail"));
+            let with_path = err.with_context("/data/dem.tif");
+            assert_eq!(plain_cause(&with_path), Some(expected_file), "{with_path}");
+            let bare = err.code().unwrap().message(err.to_string());
+            assert_eq!(plain_cause(&bare), Some(expected_bare.to_string()), "{bare}");
+        }
+        // Bespoke permission-denied text without an `io_text` marker is kept as written.
+        assert_eq!(
+            plain_cause("[error.permission-denied] /data/dem.tif: Outside the project folder."),
+            Some("/data/dem.tif: Outside the project folder.".to_string())
+        );
         // A network code says the transport's words in its own, keeping the address before them.
         let unreachable = ErrorCode::NetworkUnreachable.spec().meaning;
         let timeout = ErrorCode::NetworkTimeout.spec().meaning;

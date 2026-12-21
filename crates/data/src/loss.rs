@@ -212,8 +212,8 @@ loss_codes! {
     DroppedArchivedSidecar => (
         "dropped.archived-sidecar",
         Dropped,
-        "A file beside a GeoTIFF in a zip archive was not kept with the layer: its .aux.xml settings apply to this session only, or its world file or external overviews were not read.",
-        "Unzip the archive and add the GeoTIFF by itself, with its .aux.xml or world file beside it (external .ovr overviews aren't read for any GeoTIFF)."
+        "A file beside a GeoTIFF in a zip archive was not kept with the layer: its .aux.xml or world file applies to this session only, or its world file, .prj or external overviews were not used.",
+        "Unzip the archive and add the GeoTIFF by itself, with a readable world file and .prj or .aux.xml beside it (external .ovr overviews aren't read for any GeoTIFF)."
     ),
     DroppedEpoch => (
         "dropped.epoch",
@@ -338,7 +338,7 @@ loss_codes! {
     DroppedQgisExport => (
         "dropped.qgis-export",
         Dropped,
-        "A layer's look was exported as a QGIS style (.qml) without part of it: settings a style written by RustGIS doesn't hold yet (labels, drop shadows and glows, classes of an empty value, heat maps, point clusters and displacement, extrusion, merged features and inverted polygons, diagrams, sizes, colours and angles from fields or expressions, reference scales, masks, definition queries and time windows, points' hash marks, lines of markers and arrow lines), or that QGIS has no setting for (hexagon and square bins, display filters, draw priority).",
+        "A layer's look was exported as a QGIS style (.qml) without part of it: settings a style written by RustGIS doesn't hold yet (label callouts, other places tried round a point and every label drawn where they crowd, labels moved by hand, which QGIS keeps beside its style, classes of an empty value, diagrams, sizes, colours and angles from fields or expressions, masks, points' hash marks, lines of markers and arrow lines), that a QGIS style doesn't hold (definition queries, which QGIS keeps on the layer as its filter rather than in its style, and time windows), that QGIS has no setting for (hexagon and square bins, display filters, draw priority, an extrusion's base and its walls facing away, labels' viewing distances, two lines or smaller sizes tried where a label doesn't fit, an order by expression, room kept round a label, duplicates left out, crowded labels moved apart, labels curved along or turned square to another layer's lines, names fitted to their lines, and other places tried along a line or inside a polygon), that a QGIS style can't keep undrawn (Merge features or Fill outside polygons, a heat map, clusters or displacement on a layer that isn't of points, clusters or displacement under a heat map, or an extrusion on a layer that isn't of polygons, each kept but not drawn), or that a QGIS renderer can't hold (an extrusion of a layer with classes or proportional symbols, in degrees, or of a height QGIS's 2.5D renderer can't take, written flat, and the point symbols kept under a heat map).",
         "Set what was left out again in QGIS after loading the style, or keep the layer's own look in a RustGIS project, which holds all of it.",
     ),
     DroppedArrowLine => (
@@ -352,6 +352,12 @@ loss_codes! {
         Dropped,
         "A relief preset held settings this version doesn't apply from a preset (a newer RustGIS saved them, or a key a preset doesn't take): the light was applied without them, the preset itself keeping them, or the preset was removed with them.",
         "Apply the preset in the RustGIS that saved it, or set those settings on the layer by hand where this version has them.",
+    ),
+    DroppedReliefColor => (
+        "dropped.relief-color",
+        Dropped,
+        "A Shaded Relief's tones (its shadow, flat-ground and highlight colors) or its color ramp were left out because another way of coloring the relief replaced them: tones replace a color ramp, a color ramp or a light color replaces the tones, as a relief takes one of them, and another Symbology type than Shaded Relief replaces the tones with its own colors.",
+        "Set the one that was left out again, keeping only one of the tones and a color ramp on the layer (Undo brings back what the layer held before the command); for a preset's tones, make the relief grey (`\"grey\": true` on `raster.symbology`) and apply the preset again.",
     ),
     DroppedLegendSetting => (
         "dropped.legend-setting",
@@ -376,6 +382,18 @@ loss_codes! {
         Dropped,
         "A label class's priority, which orders its labels where they compete, was removed: a field it reads was deleted, or a style or symbology with it was put on a layer that doesn't have its fields or where it gives no number; or it is kept but can give labels no number: its fields are gone or hold dates when a project is opened, labels are turned on or the layer's source gives other fields, or a refreshed service gives text in them. Labels it gives no number come after any it gives one.",
         "Set the label class's priority field again, in the Labeling pane or with labels.placement, to a field of the layer.",
+    ),
+    DroppedLockedLabel => (
+        "dropped.locked-label",
+        Dropped,
+        "Labels were locked while a labelled layer drawn from the rows read for the view was still loading or had failed to read, so features whose rows arrived afterwards have no label while the lock holds.",
+        "Turn Lock off and on once the layer has loaded.",
+    ),
+    DroppedLockedTileLabel => (
+        "dropped.locked-tile-label",
+        Dropped,
+        "A tile layer's own labels, such as a vector basemap's place and road names, are hidden while labels are locked on a flat Web Mercator map that isn't tilted: a frame drawn with a lock draws none of them. On the globe and in other projections, tile layers draw no labels of their own, so nothing is hidden there.",
+        "Turn Lock off to see them again, and Pause too if it is on.",
     ),
     DroppedHiddenFill => (
         "dropped.hidden-fill",
@@ -710,8 +728,8 @@ loss_codes! {
     DroppedPlacement => (
         "dropped.placement",
         Dropped,
-        "A PDF page's coordinates were left out, because they are in a form RustGIS does not read (OGC /LGIDict): the page opens without them, or is placed by its ISO 32000 viewports alone.",
-        "Export the map again as a PDF that stores its coordinates in an ISO 32000 viewport."
+        "A PDF page's or world file's coordinates were left out, because the PDF stores them in a form RustGIS does not read (OGC /LGIDict), or the world file or its .prj could not be read or used, or differed from a GeoTIFF's own tags: the raster opens without them, or keeps its other coordinates.",
+        "For a PDF, export the map again with coordinates in an ISO 32000 viewport. For a world file, put a readable world file and matching .prj beside the image and add it again, or check which coordinates are right."
     ),
     DroppedPackageDocument => (
         "dropped.package-document",
@@ -758,8 +776,14 @@ loss_codes! {
     ApproximatedQgisExport => (
         "approximated.qgis-export",
         Approximated,
-        "An exported QGIS style (.qml) holds part of a layer's look otherwise than RustGIS draws it, such as proportional symbols written as one symbol of their base size, classes by an expression written as RustGIS has it, which QGIS may read otherwise, classes by a field whose name QGIS can't read, image markers written as circles, gradient and shapeburst fills written as their first colour, markers smaller than a point written at a point, a class order set by hand that Import QGIS Style sorts again, font markers' characters XML can't hold written as A, a transparency that isn't a number written opaque, or class values, labels, field names, expressions and font names written without the characters XML can't hold.",
+        "An exported QGIS style (.qml) holds part of a layer's look otherwise than RustGIS draws it, such as proportional symbols written as one symbol of their base size, classes by an expression, label classes by a clause, labels' text, sizes, colours and angles by an expression, or a heat map's weight written as RustGIS has it, which QGIS may read otherwise, a heat map's colour ramp sampled where the style has no room for all the places it turns, image markers written as circles, gradient and shapeburst fills written as their first colour, an extrusion raised on the map by QGIS's 2.5D renderer, labels beside a line's middle written centred on it, polygon labels curved along their centre lines written centred, offsets of labels QGIS doesn't offset left out, a halo in a colour that stands out from each label's own colour written in one colour, how much labels keep off the layer's features written as QGIS's obstacle weight, markers smaller than a point written at a point, a class order set by hand that Import QGIS Style sorts again, font markers' characters XML can't hold written as A, a transparency that isn't a number written opaque, or class values, labels, field names, expressions and font names written without the characters XML can't hold.",
         "Check the layer in QGIS after loading the style, and set the part the notice names by hand there.",
+    ),
+    ApproximatedQgisImport => (
+        "approximated.qgis-import",
+        Approximated,
+        "A QGIS style read by Import QGIS Style (or with a QGIS project) draws part of a layer's look otherwise than QGIS draws it: a heat map's radius, its colour ramp where RustGIS's fade from clear can't follow it, its render quality or its legend's colour bar, or the heat map left out on a layer that isn't of points or is drawn as tiles; point clusters' or displacement's colour, opacity, shape, distances, placement or labels, or grouping left out on a layer that isn't of points, is drawn as tiles or is under a heat map; or a 2.5D renderer's features drawn flat, some (a height of 0 or less, or no number) or all (a height or symbol RustGIS's extrusion doesn't take, a layer in degrees or not of polygons, a field the layer hasn't).",
+        "Check the layer against QGIS, and set the part the notice names by hand in the Symbology pane where it has the setting (RustGIS picks a heat map's render quality itself and shows its legend as the layer's point symbol, which can't be set).",
     ),
     ApproximatedServiceStyle => (
         "approximated.service-style",

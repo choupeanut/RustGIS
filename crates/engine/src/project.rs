@@ -112,6 +112,7 @@ pub const CAPABILITIES: &[&str] = &[
     "raster-shared-files",
     "ascii-grid-crs",
     "geotiff-crs",
+    "grads-undef-kept",
     "layout-element-ink",
     "layout-element-wrap",
     "layout-text-block",
@@ -233,6 +234,7 @@ pub const CAPABILITIES: &[&str] = &[
     HEAT_MAP,
     "raster-relief-preset",
     "raster-scaled",
+    "scan-exif",
     POINT_CLUSTERS,
     FEATURES_MERGED,
     POLYGONS_INVERTED,
@@ -248,6 +250,7 @@ pub const CAPABILITIES: &[&str] = &[
     "shaded-relief-z-scaling",
     EMPTY_GROUP_ORDER,
     TABLE_DEFINITION_QUERY,
+    "shaded-relief-tones",
 ];
 /// A standalone table with a definition query (`Table::definition_query`, #4075): an older reader
 /// would open the table without it and save the project again without the query.
@@ -2150,6 +2153,9 @@ impl Project {
                         let converted = opened && crate::cmd::tiles::cog_tile_is_raster(t);
                         if converted || kept_tiles < rustgis_map::tiles::MAX_TILE_LAYERS {
                             done.tile(repairs, &t.name);
+                            // Count only retained tile links here: tiles past MAX_TILE_LAYERS are
+                            // truncated below and reported by `tiles_over_limit`, matching the
+                            // post-truncate missing-file check (#4792).
                             unread_tiles.add(usize::from(unbound), &t.name);
                         }
                         if !converted {
