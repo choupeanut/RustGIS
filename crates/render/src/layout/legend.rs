@@ -1509,7 +1509,8 @@ pub(super) fn legend_rows_missing<'a>(
 /// frame draws: only the layers listed there, with their classes. Without, every class of every
 /// visible layer. `opts` leaves out `<all other values>`, the classes it hides and the layers it
 /// names, either way, and without `names` the name over a layer's classes or its legend picture: a
-/// layer drawn in one symbol keeps its row, whose name labels its swatch. With whether a WMS or
+/// layer drawn in one symbol keeps its row, whose name labels its swatch, and a heat map the name over
+/// its colour bar. With whether a WMS or
 /// WMTS legend picture was still on its way when the lookup that makes its rows was made (the row
 /// is then left out).
 ///
@@ -1609,11 +1610,9 @@ pub(super) fn legend_rows_headed<'a>(
             }
         };
         // A heat map's colour bar stands for the layer: its symbols, classes, sizes and diagram
-        // aren't drawn (#5082).
+        // aren't drawn (#5082). Its name stays without `names`, as the bar doesn't say what it is.
         if let Some(heat) = l.heat_map() {
-            if opts.names {
-                rows.push(LegendRow::Head(counted_name(opts.shown(&l.name), total)));
-            }
+            rows.push(LegendRow::Head(counted_name(opts.shown(&l.name), total)));
             rows.push(LegendRow::Heat(l, heat));
             continue;
         }

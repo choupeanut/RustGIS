@@ -99,3 +99,23 @@ fn a_bar_follows_what_the_map_draws() {
     });
     assert!(rows_of(&drawn(&polygon, false), RED).is_some());
 }
+
+/// The bar doesn't say which layer it is, so its name and its count stay with layer names off, as
+/// a layer drawn in one symbol keeps its name.
+#[test]
+fn a_bar_keeps_its_name_and_count_with_layer_names_off() {
+    let map = heat_points(viridis(None));
+    let env = Env::default();
+    let labels = BTreeMap::from([("points".to_owned(), "Density".to_owned())]);
+    let counts = Some(Counts { env: &env, streamed: &[], framed: false });
+    let options = LegendOptions { labels: &labels, counts, ..opts(false) };
+    let said: Vec<String> = legend_rows(&map, None, &options)
+        .iter()
+        .map(|row| match row {
+            LegendRow::Head(name) => name.to_string(),
+            LegendRow::Heat(..) => "bar".into(),
+            _ => "another row".into(),
+        })
+        .collect();
+    assert_eq!(said, ["Density (1)", "bar"]);
+}

@@ -831,10 +831,15 @@ impl HeatMap {
     }
 
     /// The label a legend's colour bar has at its high end for the fixed maximum it is drawn
-    /// with ([`HeatMap::drawn_max`]); none for the densest place. One too small or too large for a
-    /// class bound's form is written with an exponent, not as "0.00".
+    /// with ([`HeatMap::drawn_max`]); none for the densest place. From 1 up it has a class bound's
+    /// form; below 1 it is written in full, and one too small or too large with an exponent.
     pub fn max_label(&self) -> Option<String> {
-        let label = |m: f64| if (0.01..1e15).contains(&m) { crate::symbology::fmt_num(m) } else { format!("{m:e}") };
+        let label = |m: f64| match m {
+            // Below 1, two places would round it: 0.014 as "0.01".
+            m if (1e-6..1.0).contains(&m) => format!("{m}"),
+            m if (1.0..1e15).contains(&m) => crate::symbology::fmt_num(m),
+            m => format!("{m:e}"),
+        };
         self.drawn_max().map(label)
     }
 
@@ -1089,7 +1094,16 @@ mod heat_label_tests {
     #[test]
     fn a_fixed_maximum_is_labelled_as_it_is_drawn() {
         let label = |max: f64| HeatMap { max: Some(max), ..HeatMap::default() }.max_label();
-        for (max, said) in [(10.0, "10"), (10.5, "10.50"), (0.01, "0.01"), (12345.0, "12K"), (0.001, "1e-3"), (1e30, "1e30")] {
+        for (max, said) in [
+            (10.0, "10"),
+            (10.5, "10.50"),
+            (0.01, "0.01"),
+            (0.014, "0.014"),
+            (12345.0, "12K"),
+            (0.001, "0.001"),
+            (1e-9, "1e-9"),
+            (1e30, "1e30"),
+        ] {
             assert_eq!(label(max).as_deref(), Some(said), "{max}");
         }
         // Not drawn with: the densest place is.

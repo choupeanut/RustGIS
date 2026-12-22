@@ -37,3 +37,39 @@ fn a_heat_mapped_layers_legend_takes_no_class_settings_or_patch() {
     s.run("layer.aggregation", &json!({"layer": "Cities", "shape": "none"})).unwrap();
     s.run("layout.update", &json!({"element": legend, "patches": {"Cities": {"fill": "#ff0000"}}})).unwrap();
 }
+
+/// A patch the legend kept from before the heat map can still be taken away.
+#[test]
+fn a_patch_kept_from_before_a_heat_map_can_be_taken_away() {
+    let (mut s, legend) = laid_out();
+    s.run("layer.aggregation", &json!({"layer": "Cities", "shape": "none"})).unwrap();
+    s.run("layer.symbology", &json!({"layer": "Cities", "type": "unique", "field": "name"})).unwrap();
+    let class = "Abidjan";
+    let red = json!({"fill": "#ff0000"});
+    let kept = |s: &Session| {
+        let element = s.project.layouts[0].elements.iter().find(|e| u64::from(e.id) == legend).unwrap();
+        match &element.kind {
+            rustgis_map::layout::ElementKind::Legend { patches, .. } => patches.of("Cities").cloned(),
+            _ => None,
+        }
+    };
+    // Without a heat map, then with it, `patches`.
+    let mut taken = |given: serde_json::Value| {
+        s.run("layer.aggregation", &json!({"layer": "Cities", "shape": "none"})).unwrap();
+        s.run("layout.update", &json!({"element": legend, "patches": {"Cities": {class: red}}})).unwrap();
+        s.run("layer.aggregation", &json!({"layer": "Cities", "shape": "heatmap"})).unwrap();
+        assert!(kept(&s).is_some());
+        s.run("layout.update", &json!({"element": legend, "patches": {"Cities": given}})).unwrap_or_else(|e| panic!("{given}: {e}"));
+        kept(&s)
+    };
+    assert_eq!(taken(json!({class: null})), None);
+    // A class the legend keeps no patch for has none to take away.
+    assert!(taken(json!({"No such class": null})).is_some());
+    // A patch for the whole layer stays when only a class is given back its symbol.
+    s.run("layer.aggregation", &json!({"layer": "Cities", "shape": "none"})).unwrap();
+    s.run("layout.update", &json!({"element": legend, "patches": {"Cities": red}})).unwrap();
+    s.run("layer.aggregation", &json!({"layer": "Cities", "shape": "heatmap"})).unwrap();
+    let whole = kept(&s);
+    s.run("layout.update", &json!({"element": legend, "patches": {"Cities": {class: null}}})).unwrap();
+    assert!(whole.is_some() && kept(&s) == whole);
+}
