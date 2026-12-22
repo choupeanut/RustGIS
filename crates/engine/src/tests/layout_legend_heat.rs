@@ -63,6 +63,8 @@ fn a_patch_kept_from_before_a_heat_map_can_be_taken_away() {
         kept(&s)
     };
     assert_eq!(taken(json!({class: null})), None);
+    // `{}` is a class's reset too, and what the Format pane sends.
+    assert_eq!(taken(json!({class: {}})), None);
     // A class the legend keeps no patch for has none to take away.
     assert!(taken(json!({"No such class": null})).is_some());
     // A patch for the whole layer stays when only a class is given back its symbol.

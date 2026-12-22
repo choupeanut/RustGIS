@@ -399,7 +399,7 @@ pub fn commands() -> Vec<C> {
                 r##""classLabels"?: {"<layer>": {"<class label>": "<text>"|null}|null} (legend, as in layout.addElement; each entry replaces that class's text, null or "" shows the layer's label again, a layer's null or {} all of its classes', {} every layer's), "##,
                 r##""hiddenClasses"?: {"<layer>": ["<class label>"]|null} (legend, as in layout.addElement; each layer's list replaces the one it had, a layer's null or [] lists all of its classes again, {} every layer's), "##,
                 r##""headings"?: [{"text", "layers"?, "classes"?}] (legend, as in layout.addElement; the list replaces the one it had, [] takes them off), "##,
-                r##""patches"?: {"<layer>": {…}|{"<class label>": {…}|null}|null} (legend, as in layout.addElement; a layer's patch replaces what it had, a class's patch that class's; a layer's or class's null or {} gives back its symbol, {} every layer's; a layer drawn as a heat map takes none, only nulls), "##,
+                r##""patches"?: {"<layer>": {…}|{"<class label>": {…}|null}|null} (legend, as in layout.addElement; a layer's patch replaces what it had, a class's patch that class's; a layer's or class's null or {} gives back its symbol, {} every layer's; a layer drawn as a heat map takes none, only null and {}, which take kept ones away), "##,
                 r##""oneRow"?: bool (legend, as in layout.addElement), "##,
                 r##""columns"?: 1..6 (legend), "##,
                 r##""textSize"?: points, 4 to 100 (legend, scaleBar, table, colorbar, as in layout.addElement, null giving each its default again; refused outside that range, and for other elements unless null), "##,

@@ -2205,7 +2205,8 @@ pub(super) fn legend_column(
                 let end = own / HEAT_ROWS / 2.0;
                 if pass == Pass::Ink {
                     // The patch's room above and below, and its width, where a class's swatch is.
-                    let inset = (2.0 * end - across.height).max(0.0) / 2.0;
+                    // As far in as a patch of the usual height: `patchHeight` doesn't size the bar.
+                    let inset = (2.0 * end - Patch::default().across(size, ppp).height).max(0.0) / 2.0;
                     let left = r.x() + swatch_in + (sw - across.width) / 2.0;
                     let cell = (left, top + inset, across.width, own - 2.0 * inset);
                     heat_bar(pm, cell, &heat.ramp, map.layer_opacity(l), ppp);

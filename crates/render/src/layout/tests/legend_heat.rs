@@ -32,17 +32,22 @@ fn viridis(max: Option<f64>) -> HeatMap {
 /// The legend of `map` in a 100-point box at [`PPP`], drawn on white; recorded for a vector export
 /// and drawn back on white when `record`.
 fn drawn(map: &Map, record: bool) -> Pixmap {
+    drawn_with(map, record, opts(true))
+}
+
+/// [`drawn`] with the legend's options given.
+fn drawn_with(map: &Map, record: bool, options: LegendOptions) -> Pixmap {
     let side = 400;
     let r = Rect::from_xywh(0.0, 0.0, side as f32, side as f32).unwrap();
     let mut pm = Pixmap::new(side, side).unwrap();
     pm.fill(tiny_skia::Color::WHITE);
     if record {
         let mut c = Canvas::recording(side, side).unwrap();
-        legend(&mut c, r, map, ("", 1), None, opts(true), f64::from(PPP));
+        legend(&mut c, r, map, ("", 1), None, options, f64::from(PPP));
         let (_, _, items) = c.into_drawing().unwrap().finish();
         crate::vector::replay(&items, &mut pm, Transform::identity());
     } else {
-        crate::canvas::with_canvas(&mut pm, |c| legend(c, r, map, ("", 1), None, opts(true), f64::from(PPP)));
+        crate::canvas::with_canvas(&mut pm, |c| legend(c, r, map, ("", 1), None, options, f64::from(PPP)));
     }
     pm
 }
@@ -118,4 +123,16 @@ fn a_bar_keeps_its_name_and_count_with_layer_names_off() {
         })
         .collect();
     assert_eq!(said, ["Density (1)", "bar"]);
+}
+
+/// `patchHeight` sizes line, polygon and raster class patches, not the bar; `patchWidth` sizes it.
+#[test]
+fn a_bar_takes_the_patch_width_and_not_the_patch_height() {
+    let map = heat_points(viridis(None));
+    let sized = |patch: Patch| drawn_with(&map, false, LegendOptions { patch, ..opts(true) });
+    let usual = sized(Patch::default());
+    for height in [3.0, 100.0] {
+        assert!(sized(Patch { height, ..Patch::default() }).data() == usual.data(), "patch height {height}");
+    }
+    assert!(sized(Patch { width: 40.0, ..Patch::default() }).data() != usual.data(), "patch width");
 }

@@ -702,8 +702,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     classes, sizes and diagram categories, which the map doesn't draw. The bar is labelled High and
     Low, or with the fixed maximum and 0. The name stays with **Layer names** off. `labels` renames
     the layer and `exclude` leaves it out; it has no classes for `classLabels` or `hiddenClasses`,
-    and takes no patch (`null` still takes away one kept from before). `patchWidth` sizes the bar's
-    width; `patchHeight` doesn't change it.
+    and takes no patch (`null` or `{}` still takes away one kept from before). `patchWidth` sizes the
+    bar's width; `patchHeight` doesn't change it.
   - **Rasters drawn by classes** (Colormap, Unique Values, Classify) are listed under their name
     with the rows the Layers pane shows for them: a swatch of each class's colour and its label,
     the class name in the file when it has one, else the value or the range. The legend lists the
