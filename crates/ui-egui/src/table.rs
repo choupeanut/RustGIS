@@ -3281,16 +3281,36 @@ mod tests {
             app.session.map().layer(layer).unwrap().dataset.fields.iter().map(|f| f.name.clone()).collect()
         };
         let before = h.state().session.undo_depth();
+        let mark = h.state().session.notice_mark();
         h.get_by_label("alpha").click_secondary();
         h.run_steps(2);
         h.get_by_label("Delete Field").click();
         h.run_steps(4);
         assert_eq!(names(h.state(), id), ["beta"]);
         assert_eq!(names(h.state(), other), ["alpha", "beta"]);
+        assert!(h.state().session.notices_since(mark).is_empty(), "nothing used the field, so nothing is said");
         assert_eq!(h.state().session.undo_depth(), before + 1);
         assert_eq!(h.state().session.registry.get("edit.deleteField").map(|c| c.location), Some("Attribute Table"));
         h.state_mut().run("edit.undo", json!({})).unwrap();
         assert_eq!(names(h.state(), id), ["alpha", "beta"]);
+
+        // A definition query that reads the field: it stays, and the refusal is said.
+        h.state_mut().session.map_mut().layer_mut(id).unwrap().definition_query = Some("alpha = 'a'".into());
+        h.run_steps(2);
+        let before = h.state().session.undo_depth();
+        let mark = h.state().session.notice_mark();
+        h.get_by_label("alpha").click_secondary();
+        h.run_steps(2);
+        h.get_by_label("Delete Field").click();
+        h.run_steps(4);
+        assert_eq!(names(h.state(), id), ["alpha", "beta"]);
+        assert_eq!(h.state().session.undo_depth(), before);
+        let said = h.state().session.notices_since(mark);
+        assert!(
+            said.iter().any(|n| n.error && n.text.contains("the definition query (alpha = 'a') uses 'alpha': change or clear it first")),
+            "{:?}",
+            said.iter().map(|n| &n.text).collect::<Vec<_>>()
+        );
     }
 
     /// A layer's Delete Field is greyed, saying why, on a column an earlier one shadows but for
