@@ -2037,3 +2037,84 @@ fn the_error_of_an_unreadable_geodatabase_escapes_the_table_name() {
     let err = read("ctrl", &|name: &str| Ok(files.iter().find(|(n, _)| n == name).map(|(_, b)| b.clone())), None).unwrap_err();
     assert_eq!(err.to_string(), "unsupported file type: ctrl: roads\\u{a}\\u{1b}[31mFAKE: its file a00000002.gdbtable is missing");
 }
+
+/// A network dataset's internal tables are left out only beside a network dataset, by their own
+/// names: a table `GDB_Items` defines, or one in another feature dataset, is kept (#4514).
+#[test]
+fn network_internal_tables_are_hidden_only_beside_a_network() {
+    const NETWORK: &str = "{7771fc7d-a38b-4fd3-8225-639d17e9a131}";
+    let row = |name: &'static str, path: &'static str, kind: &'static str, definition: &'static str| {
+        vec![V::Text(Some(name)), V::Text(Some(path)), V::Text(Some(kind)), V::Text(Some(definition))]
+    };
+    let text = |name| (name, table(0, &[F::Oid, F::Text("note")], &[vec![V::Text(Some("row"))]]));
+    let names = ["Kept", "n_1_props", "N_2_Props", "N_x_Props", "N_1_Other", "ND_1_DirtyAreas", "nd_2_dirtyobjects"];
+    let gdb = |network: bool| {
+        let mut items = vec![
+            // Registered, so the user's own.
+            row("N_2_Props", "\\N_2_Props", "", "<DETableInfo/>"),
+            row("ND_1_DirtyAreas", "\\Other\\ND_1_DirtyAreas", "", "<DEFeatureClassInfo/>"),
+            row("nd_2_dirtyobjects", "\\Roads\\nd_2_dirtyobjects", "", "<DETableInfo/>"),
+        ];
+        if network {
+            items.push(row("Roads_ND", "\\ROADS\\Roads_ND", NETWORK, "<DENetworkDataset/>"));
+        }
+        let fields = [F::Oid, F::Text("Name"), F::Text("Path"), F::Text("Type"), F::Text("Definition")];
+        let mut tables = vec![("GDB_Items", table(0, &fields, &items))];
+        tables.extend(names.into_iter().map(text));
+        let files = geodatabase(tables);
+        read("test", &|name: &str| Ok(files.iter().find(|(n, _)| n == name).map(|(_, b)| b.clone())), None).unwrap()
+    };
+    let read_names = |r: &Read| r.layers.iter().map(|(ds, _)| ds.name.clone()).collect::<Vec<_>>();
+
+    let without = gdb(false);
+    assert_eq!(read_names(&without), names);
+    assert!(without.notes.is_empty(), "{:?}", without.notes);
+
+    let with = gdb(true);
+    assert_eq!(read_names(&with), ["Kept", "N_2_Props", "N_x_Props", "N_1_Other", "ND_1_DirtyAreas"]);
+    assert_eq!(with.feature_datasets, [("ND_1_DirtyAreas".to_string(), "Other".to_string())]);
+    let notes: Vec<_> = with.notes.iter().map(|n| n.text.as_str()).collect();
+    assert_eq!(notes, ["test: 2 internal tables of its network datasets aren't added; open one by its name with \"layer\""]);
+
+    for (path, dataset) in [("", None), ("\\", None), ("\\a", None), ("\\a\\b", Some("a")), ("\\a\\b\\c", None)] {
+        assert_eq!(feature_dataset(path).as_deref(), dataset, "{path:?}");
+    }
+}
+
+/// The feature dataset of a class in a geodatabase GDAL writes (3.6 or later) is read from its
+/// item definitions.
+#[test]
+fn gdal_feature_dataset_is_read() {
+    if !crate::source::gdal::test_runs().unwrap() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let gdb = dir.path().join("fd.gdb");
+    let gdb_s = gdb.display().to_string();
+    let csv = |name: &str, wkt: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, format!("id,WKT\n1,\"{wkt}\"\n")).unwrap();
+        path.display().to_string()
+    };
+    let (a, b) = (csv("a.csv", "POINT (0 0)"), csv("b.csv", "LINESTRING (0 0,1 1)"));
+    let run = |args: &[&str]| {
+        let ok = std::process::Command::new("ogr2ogr").args(args).status().is_ok_and(|s| s.success());
+        assert!(ok, "ogr2ogr {args:?}");
+    };
+    let common = ["-a_srs", "EPSG:4326", "-oo", "GEOM_POSSIBLE_NAMES=WKT"];
+    let mut first = vec!["-f", "OpenFileGDB", &gdb_s, &a, "-nln", "root_points", "-nlt", "POINT"];
+    first.extend(common);
+    run(&first);
+    let mut second = vec!["-f", "OpenFileGDB", "-update", &gdb_s, &b, "-nln", "inside_lines", "-nlt", "LINESTRING"];
+    second.extend(common);
+    second.extend(["-lco", "FEATURE_DATASET=Transport"]);
+    run(&second);
+    let listed = list(&gdb).unwrap();
+    let items: Vec<_> = listed.items.iter().map(|i| (i.name.as_str(), i.kind, i.dataset.as_deref())).collect();
+    assert_eq!(
+        items,
+        [("Transport", "featureDataset", None), ("root_points", "featureClass", None), ("inside_lines", "featureClass", Some("Transport"))]
+    );
+    let read = read_dir(&gdb, None).unwrap();
+    assert_eq!(read.feature_datasets, [("inside_lines".to_string(), "Transport".to_string())]);
+}

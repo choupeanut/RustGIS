@@ -113,18 +113,20 @@ fn layers_of(dataset: &Path, p: &Value) -> Result<Listed, String> {
     }
     let mut s = Session::new(crate::Project::default());
     let listed = super::layer::listed_layers(&mut s, &listing_params(dataset, p))?;
-    Ok(Listed {
-        names: Some(
-            ["layers", "rasters"]
-                .iter()
-                .filter_map(|key| listed.get(*key).and_then(Value::as_array))
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect(),
-        ),
-        whole: std::collections::HashSet::new(),
-    })
+    let mut names: Vec<String> = ["layers", "rasters"]
+        .iter()
+        .filter_map(|key| listed.get(*key).and_then(Value::as_array))
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    // A network dataset's internal tables aren't listed, but still open by name (#4514).
+    if rustgis_data::filegdb::is_geodatabase(dataset)
+        && let Ok(listing) = rustgis_data::filegdb::list(dataset)
+    {
+        names.extend(listing.internal);
+    }
+    Ok(Listed { names: Some(names), whole: std::collections::HashSet::new() })
 }
 
 /// Whether the dataset at `dataset`, added with no `"layer"`, brings several layers read one by
