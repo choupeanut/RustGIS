@@ -27850,6 +27850,7 @@ fn raster_scaled_switches_a_layer_between_stored_values_and_physical_units() {
     assert_eq!(pixels(&opened(&s), "aeti"), stored);
     assert!(s.undo());
     assert_eq!(pixels(&s, "aeti"), physical);
+    assert_eq!(s.map().layer_by_name("aeti").unwrap().raster.as_ref().unwrap().other_units(), Some(false));
     assert!(s.redo());
     assert_eq!(pixels(&s, "aeti"), stored);
 
@@ -27911,6 +27912,13 @@ fn raster_scaled_switches_a_layer_between_stored_values_and_physical_units() {
         s.notices_since(mark)
     );
     assert_eq!((s.undo_depth(), pixels(&s, "zero")), (depth, stored.clone()));
+    // Added by default, every scale refused already: there is none to switch.
+    s.run("layer.addData", &json!({"path": zero.display().to_string(), "name": "refused"})).unwrap();
+    let (depth, mark) = (s.undo_depth(), s.notice_mark());
+    let answer = s.run("raster.scaled", &json!({"layer": "refused"})).unwrap();
+    assert_eq!(answer["changed"], false, "{answer}");
+    assert!(said(&s, mark, "no band has a scale or offset that can be switched"), "{:?}", s.notices_since(mark));
+    assert_eq!(s.undo_depth(), depth);
 
     // A raster kept in the project (an upload), its scale in the file's own tag.
     use base64::Engine;
@@ -27929,6 +27937,63 @@ fn raster_scaled_switches_a_layer_between_stored_values_and_physical_units() {
     assert!(!scaled && values[5] == 5.0 && applied[5] == 0.5, "{} {}", values[5], applied[5]);
     s.run("raster.scaled", &json!({"layer": "upload"})).unwrap();
     assert_eq!(pixels(&s, "upload").1, applied);
+}
+
+/// A zip member whose `.aux.xml` sidecar overrides the file's own scale keeps only the file in the
+/// project: read again it would give other values, so `raster.scaled` leaves it, either way (#3954).
+#[test]
+fn raster_scaled_leaves_a_raster_whose_sidecar_the_project_lost() {
+    use base64::Engine;
+    let tif = rustgis_data::raster::cog::example_with(&rustgis_data::raster::cog::Example {
+        size: 16,
+        tile: 16,
+        no_overviews: true,
+        scaled: true,
+        ..Default::default()
+    });
+    let sidecar = br#"<PAMDataset><PAMRasterBand band="1"><Scale>0.5</Scale></PAMRasterBand></PAMDataset>"#;
+    let zip = rustgis_data::zip::write(&[("over.tif".into(), tif), ("over.tif.aux.xml".into(), sidecar.to_vec())]).unwrap();
+    let data = base64::engine::general_purpose::STANDARD.encode(zip);
+    for (scaled, fifth) in [(true, 2.5), (false, 5.0)] {
+        let mut s = Session::new(Project::default());
+        s.run("layer.addDataBytes", &json!({"fileName": "over.zip", "data": data, "layer": "over.tif", "scaled": scaled})).unwrap();
+        let value = |s: &Session| s.map().layers[0].raster.as_ref().unwrap().data.as_ref().unwrap().bands[0].data[5];
+        assert_eq!(value(&s), fifth);
+        let depth = s.undo_depth();
+        let error = s.run("raster.scaled", &json!({"layer": s.map().layers[0].id})).unwrap_err();
+        assert!(error.contains("another scale or offset"), "{error}");
+        assert_eq!((value(&s), s.undo_depth()), (fifth, depth));
+    }
+}
+
+/// A GeoPackage coverage's scale and offset are always applied when it is read, so `raster.scaled`
+/// says so and leaves it, on disk or uploaded (#3954).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn raster_scaled_leaves_a_geopackage_coverage_as_it_is() {
+    use base64::Engine;
+    let guard = scaled_dir("switch-gpkg");
+    let path = guard.0.join("r_scaled.gpkg");
+    add_scaled_uint16_coverage_table(&rusqlite::Connection::open(&path).unwrap());
+    let data = base64::engine::general_purpose::STANDARD.encode(std::fs::read(&path).unwrap());
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path, "layer": "r_scaled", "name": "disk"})).unwrap();
+    s.run("layer.addDataBytes", &json!({"fileName": "r_scaled.gpkg", "data": data, "layer": "r_scaled", "name": "upload"})).unwrap();
+    for name in ["disk", "upload"] {
+        // Neither the menu nor the Source tab offers it.
+        assert_eq!(s.map().layer_by_name(name).unwrap().raster.as_ref().unwrap().other_units(), None, "{name}");
+        for p in [json!({"layer": name}), json!({"layer": name, "scaled": false})] {
+            let (depth, mark) = (s.undo_depth(), s.notice_mark());
+            let answer = s.run("raster.scaled", &p).unwrap();
+            assert_eq!(answer["changed"], false, "{answer}");
+            let said = s.notices_since(mark);
+            let why = format!("{name}: a GeoPackage coverage's scale and offset are always applied");
+            assert!(said.iter().any(|n| n.text.contains(&why)), "{said:?}");
+            assert_eq!(s.undo_depth(), depth);
+            let read = s.map().layer_by_name(name).unwrap().raster.as_ref().unwrap().data.as_ref().unwrap();
+            assert_eq!(read.value(0, 1, 0), Some(100.5));
+        }
+    }
 }
 
 /// `"scaled"` given for data with no raster bands (a table) is said to be ignored, as a plain

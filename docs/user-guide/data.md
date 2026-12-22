@@ -1879,9 +1879,10 @@ GeoTIFF answer or a WCS coverage) and a raster a geoprocessing tool, a GeoLibre 
 makes are scaled in the same way; `"scaled": false` on `service.add` keeps a service's stored values.
 On a raster layer already added, **Show Stored Values** and **Show Physical Units** (its menu, the
 Source tab of its properties, or the `raster.scaled` command) read it again the other way, and Undo
-switches back. The style's ranges, classes, mask and Z factor are not converted. Switching to stored values is
-refused when the source no longer gives the scale (an upload or zip member whose scale came from
-its sidecar).
+switches back. The style's ranges, classes, mask and Z factor are not converted. Switching is refused
+when the source, read again, doesn't give the same scale and offset: an upload or zip member whose
+scale came from its sidecar, or a scaled window of a cloud-optimised GeoTIFF added with a `"bbox"`,
+which the project keeps already scaled. A GeoPackage coverage's scale and offset are always applied.
 A dated series and a data cube's file, drawn as tile layers, keep their stored values and say so,
 unless `"scaled": true` on Add Data or `layer.addUrl` asks for physical units: the map then draws
 their values scaled, and their stretch and a `range` given with it are in those units. Tile layers

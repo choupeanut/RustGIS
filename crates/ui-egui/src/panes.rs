@@ -2770,11 +2770,7 @@ fn service_login_menu(app: &mut RustGisApp, ui: &mut Ui, connection: &str) {
 /// The button that reads a raster layer again in its other units (`raster.scaled`), shown where
 /// its bands have a scale or offset to switch. `true` when clicked.
 pub(crate) fn units_button(app: &mut RustGisApp, ui: &mut Ui, l: &Layer) -> bool {
-    let Some(data) = l.raster.as_ref().and_then(|r| r.data.as_ref()) else { return false };
-    let scaled = !data.in_physical_units;
-    if scaled && data.pending_scales().is_empty() {
-        return false;
-    }
+    let Some(scaled) = l.raster.as_ref().and_then(|r| r.other_units()) else { return false };
     let tip = tl!("Read the raster again with its bands' scale and offset applied, or with the values as stored.");
     let clicked = ui.button(tl!(if scaled { "Show Physical Units" } else { "Show Stored Values" })).on_hover_text(tip).clicked();
     if clicked {

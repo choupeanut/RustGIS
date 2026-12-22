@@ -1208,6 +1208,30 @@ impl RasterLayer {
         self.reload_in(true)
     }
 
+    /// Whether its pixels are read from a GeoPackage, whose coverage's scale and offset are
+    /// always applied: [`RasterLayer::scaled`] changes nothing there.
+    pub fn reads_geopackage(&self) -> bool {
+        use rustgis_data::{login_address, s3_address};
+        let name = if self.embedded.is_some() {
+            self.file_name.as_deref()
+        } else {
+            // A local file's name may hold the `?` and `#` that end an address's.
+            self.path.as_deref().map(|path| {
+                let inner = login_address::inner(s3_address::inner(path));
+                if inner.contains("://") { inner.split(['?', '#']).next().unwrap_or(inner) } else { inner }
+            })
+        };
+        name.is_some_and(rustgis_data::raster::is_gpkg_name)
+    }
+
+    /// The other units its values can be read again in ([`RasterLayer::read_scaled`], `true`:
+    /// physical), `None` when there is nothing to switch: unread, no scale or offset, or a
+    /// GeoPackage's (#3954).
+    pub fn other_units(&self) -> Option<bool> {
+        let data = self.data.as_ref().filter(|_| !self.reads_geopackage())?;
+        if data.in_physical_units { Some(false) } else { (!data.pending_scales().is_empty()).then_some(true) }
+    }
+
     /// The layer read again from its source with its bands' scales and offsets applied or not
     /// ([`RasterLayer::scaled`], #3954), this one left as it was. Waited for natively, a download
     /// too; in the browser one read by its address lands as the map draws.

@@ -1623,6 +1623,15 @@ impl Raster {
         &self.scales
     }
 
+    /// What [`Raster::to_physical`] would apply now, by band, without applying it: none for a
+    /// band it would leave as stored.
+    pub fn applicable_scales(&self) -> Vec<Option<pam::Scaling>> {
+        let palette = matches!(self.color, ColorHint::Palette(_));
+        let alpha = self.color.alpha(self.bands.len()).is_some();
+        let taken = |band: &Band, s: &pam::Scaling| unscaled_because(palette, !band.classes.is_empty(), alpha, s).is_none();
+        self.bands.iter().zip(&self.scales).map(|(band, given)| given.as_ref().map(|(s, _)| *s).filter(|s| taken(band, s))).collect()
+    }
+
     /// Applies the scales and offsets [`Raster::apply_pam`] found, in place: each valid value `v`
     /// of such a band becomes `v × scale + offset`, so the values are in the units the file says
     /// they mean, and the raster is `Float32`. No-data is compared before scaling, as GDAL defines

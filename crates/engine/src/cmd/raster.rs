@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use super::{b, f, kept, ps, uint};
 use crate::notice_text::NoticeText;
 use crate::{CmdResult, CommandSpec as C, OnACopy, Session};
+use rustgis_data::raster::pam::Scaling;
 
 /// Largest file opened from its contents in the browser, in bytes.
 pub const MAX_BROWSER_UPLOAD_BYTES: usize = 256 << 20;
@@ -346,8 +347,15 @@ fn units_plan(s: &Session, p: &Value) -> Result<Units, String> {
         None => !shown,
         Some(v) => super::bool_value(v).ok_or("scaled is true or false")?,
     };
-    let why = if !shown && data.pending_scales().is_empty() {
-        "{name}: no band has a scale or offset to switch, so nothing changed"
+    let refused = || data.lost.iter().any(|n| n.loss == Some(rustgis_data::loss::LossCode::DroppedScale));
+    let why = if shown && !to && layer.reads_geopackage() {
+        "{name}: a GeoPackage coverage's scale and offset are always applied, so nothing changed"
+    } else if !shown && data.pending_scales().is_empty() {
+        if refused() {
+            "{name}: no band has a scale or offset that can be switched, so nothing changed"
+        } else {
+            "{name}: no band has a scale or offset to switch, so nothing changed"
+        }
     } else if to != shown {
         return Ok(Units::Read(UnitsRead { id, instance: l.instance_id(), prior: data, layer: Box::new(layer.clone()), to }));
     } else if to {
@@ -370,6 +378,12 @@ fn prepare_units(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Re
 
 #[cfg(target_arch = "wasm32")]
 use super::reads::no_read as prepare_units;
+
+/// Whether two lists of scales, by band, change the values alike.
+fn same_scales(a: &[Option<Scaling>], b: &[Option<Scaling>]) -> bool {
+    let at = |list: &[Option<Scaling>], band: usize| list.get(band).copied().flatten().filter(Scaling::changes);
+    (0..a.len().max(b.len())).all(|band| at(a, band) == at(b, band))
+}
 
 /// No Undo step for a run that changed nothing. Not while a raster waits to give the project its
 /// system: the step then holds that.
@@ -418,8 +432,19 @@ fn scaled_units(s: &mut Session, p: &Value) -> CmdResult {
             keep_no_step(s);
             return Ok(json!({"layer": id, "scaled": !to, "changed": false}));
         }
+        // The project keeps a file without what stood beside it: read again, an upload or a zip
+        // member misses the sidecar that overrode the file's own scale, and gives other values.
+        let (before, after) = if to {
+            (data.applicable_scales(), pixels.applied_scales.clone())
+        } else {
+            (data.applied_scales.clone(), pixels.applicable_scales())
+        };
+        if new.embedded.is_some() && !same_scales(&before, &after) {
+            return Err(format!("{name}: read again, its source gives another scale or offset than before, so the layer was not changed"));
+        }
         new.validate_replacement(&pixels, &name)?;
     }
+    let landed = new.data.is_some();
     let names_values = style.names_values();
     new.style = style;
     read_notices(s, &name, &mut new, None);
@@ -429,7 +454,13 @@ fn scaled_units(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(old) = old {
         s.settle_replaced_raster(old, "read again in other units before it landed");
     }
-    let showing = if to { "{name}: showing physical units" } else { "{name}: showing stored values" };
+    // In the browser a read by address is still under way.
+    let showing = match (landed, to) {
+        (true, true) => "{name}: showing physical units",
+        (true, false) => "{name}: showing stored values",
+        (false, true) => "{name}: reading it again in physical units",
+        (false, false) => "{name}: reading it again as stored values",
+    };
     s.notify_text(NoticeText::format(showing, [("name", name.clone().into())]), false);
     if names_values {
         let kept =
