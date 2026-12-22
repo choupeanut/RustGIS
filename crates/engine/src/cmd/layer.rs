@@ -3035,7 +3035,7 @@ pub(crate) fn add_geodatabase_with(
                     o.remove("name");
                 }
             }
-            Err(e) => failed.push(e),
+            Err(e) => failed.push(ErrorCode::with_context(&e, path)),
         }
     }
     let gdal = rustgis_data::source::gdal::available();
@@ -16131,6 +16131,9 @@ mod geodatabase_tests {
         s.set_packages_folder(Some(dir.0.join("Packages")));
         s.run("layer.addData", &json!({"path": package.display().to_string(), "layer": "p30/fd.gdb/N_1_Desc"})).unwrap();
         assert_eq!(s.project.tables.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["N_1_Desc"]);
+        // Added whole (no "layer" or "layers"), the package's geodatabase is grouped.
+        s.run("layer.addData", &json!({"path": package.display().to_string()})).unwrap();
+        assert_eq!(s.map().groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["Transport"]);
     }
 
     /// A feature dataset's group past the map's limit, and a dataset name too long for a group,

@@ -219,10 +219,11 @@ fn table(layer_flags: u32, fields: &[F], rows: &[Vec<V>]) -> (Vec<u8>, Vec<u8>) 
     t[24..32].copy_from_slice(&size.to_le_bytes());
     t[32..40].copy_from_slice(&40i64.to_le_bytes());
     let mut x = Vec::new();
-    for v in [3i32, 1, rows.len() as i32, 4] {
+    let blocks = offsets.len().div_ceil(1024).max(1);
+    for v in [3i32, blocks as i32, rows.len() as i32, 4] {
         x.extend(v.to_le_bytes());
     }
-    for i in 0..1024 {
+    for i in 0..blocks * 1024 {
         x.extend(offsets.get(i).copied().unwrap_or(0).to_le_bytes());
     }
     x.extend([0u8; 16]);
@@ -2117,4 +2118,37 @@ fn gdal_feature_dataset_is_read() {
     );
     let read = read_dir(&gdb, None).unwrap();
     assert_eq!(read.feature_datasets, [("inside_lines".to_string(), "Transport".to_string())]);
+}
+
+/// Looking for network tables stays linear however many rows the catalog and `GDB_Items` repeat,
+/// as a damaged or crafted row index can (#4514).
+#[test]
+fn network_tables_are_found_quickly_however_many_rows_name_them() {
+    let row = |name: &'static str, path: &'static str, kind: &'static str| {
+        vec![V::Text(Some(name)), V::Text(Some(path)), V::Text(Some(kind)), V::Text(Some("<DETableInfo/>"))]
+    };
+    let fields = [F::Oid, F::Text("Name"), F::Text("Path"), F::Text("Type"), F::Text("Definition")];
+    let items: Vec<Vec<V>> = (0..20_000)
+        .map(|_| row("ND_1_DirtyAreas", "\\Other\\ND_1_DirtyAreas", ""))
+        .chain([row("Net", "\\Roads\\Net", NETWORK_DATASET)])
+        .collect();
+    let (items_t, items_x) = table(0, &fields, &items);
+    let names = ["GDB_SystemCatalog", "GDB_Items"]
+        .into_iter()
+        .chain(std::iter::repeat_n("ND_1_DirtyAreas", 10_000))
+        .chain(std::iter::repeat_n("N_1_Desc", 10_000));
+    let catalog: Vec<Vec<V>> = names.map(|n| vec![V::Text(Some(n)), V::Int(Some(0))]).collect();
+    let (t, x) = table(0, &[F::Oid, F::Text("Name"), F::Int("FileFormat")], &catalog);
+    let dir = tempfile::tempdir().unwrap();
+    let write = |file: &str, bytes: &[u8]| std::fs::write(dir.path().join(file), bytes).unwrap();
+    write("a00000001.gdbtable", &t);
+    write("a00000001.gdbtablx", &x);
+    write("a00000002.gdbtable", &items_t);
+    write("a00000002.gdbtablx", &items_x);
+    let start = std::time::Instant::now();
+    let listed = list(dir.path()).unwrap();
+    assert!(start.elapsed() < std::time::Duration::from_secs(5), "{:?}", start.elapsed());
+    // N_1_Desc is the network's; ND_1_DirtyAreas, in another dataset, isn't.
+    assert_eq!(listed.internal.len(), 10_000);
+    assert_eq!(listed.entries.len(), MAX_TABLES);
 }

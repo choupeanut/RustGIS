@@ -111,22 +111,28 @@ fn layers_of(dataset: &Path, p: &Value) -> Result<Listed, String> {
         let names = whole.features.into_iter().chain(whole.rasters.into_iter().map(|(name, _)| name)).chain(whole.skipped).collect();
         return Ok(Listed { names: Some(names), whole: brought });
     }
-    let mut s = Session::new(crate::Project::default());
-    let listed = super::layer::listed_layers(&mut s, &listing_params(dataset, p))?;
-    let mut names: Vec<String> = ["layers", "rasters"]
-        .iter()
-        .filter_map(|key| listed.get(*key).and_then(Value::as_array))
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_string)
-        .collect();
-    // A network dataset's internal tables aren't listed, but still open by name (#4514).
+    // A geodatabase's tables, and a network dataset's internal ones, which aren't listed but
+    // still open by name (#4514). One that can't be listed so is left to the listing below.
     if rustgis_data::filegdb::is_geodatabase(dataset)
         && let Ok(listing) = rustgis_data::filegdb::list(dataset)
     {
-        names.extend(listing.internal);
+        let names = listing.entries.into_iter().map(|e| e.name).chain(listing.internal).collect();
+        return Ok(Listed { names: Some(names), whole: std::collections::HashSet::new() });
     }
-    Ok(Listed { names: Some(names), whole: std::collections::HashSet::new() })
+    let mut s = Session::new(crate::Project::default());
+    let listed = super::layer::listed_layers(&mut s, &listing_params(dataset, p))?;
+    Ok(Listed {
+        names: Some(
+            ["layers", "rasters"]
+                .iter()
+                .filter_map(|key| listed.get(*key).and_then(Value::as_array))
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect(),
+        ),
+        whole: std::collections::HashSet::new(),
+    })
 }
 
 /// Whether the dataset at `dataset`, added with no `"layer"`, brings several layers read one by

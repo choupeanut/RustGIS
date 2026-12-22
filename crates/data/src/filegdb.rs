@@ -136,11 +136,12 @@ pub fn list(dir: &Path) -> Result<Listing> {
     let listed = read_catalog(dir)?;
     // Definitions that can't be read leave the listing as the catalog has it: reading says why.
     let items = load_items(&listed, &|file: &str| read_file(dir, file)).items;
+    let lookup = Lookup::new(&items);
     let mut tables = own_tables(listed);
-    let internal = take_internal(&mut tables, &items);
+    let internal = take_internal(&mut tables, &lookup);
     let past_limit = cut_to_limit(name, &mut tables, "listed");
     let entries: Vec<LayerEntry> = tables.into_iter().map(|t| LayerEntry { name: t.name, raster: t.raster }).collect();
-    let items = catalog_items(&entries, &items);
+    let items = catalog_items(&entries, &items, &lookup);
     Ok(Listing { entries, past_limit, items, internal })
 }
 
@@ -376,27 +377,64 @@ fn numbered(name: &str, prefix: &str, suffixes: &[&str]) -> bool {
     })
 }
 
-/// Whether `table` is one a network dataset keeps for itself, which ArcGIS doesn't show: its
-/// `N_<id>_…` tables, which `GDB_Items` doesn't name, and the dirty areas and objects in its
-/// feature dataset. Only these names: another table `GDB_Items` doesn't name may be the user's.
-fn network_internal(table: &str, items: &[Item]) -> bool {
-    let named = || items.iter().filter(|i| i.name.eq_ignore_ascii_case(table));
-    if numbered(table, "N_", &["Desc", "Topology", "EdgeWeight", "JunctionWeight", "TurnWeight", "Props"]) {
-        return items.iter().any(|i| i.network) && named().next().is_none();
+/// What the item definitions say by name, gathered once: the rows of the catalog and of `GDB_Items`
+/// are the file's and may repeat by the million, so no table looks through the items.
+struct Lookup<'a> {
+    /// The definition of each class or table, by its name in lower case.
+    tables: std::collections::HashMap<String, &'a Item>,
+    /// Every name `GDB_Items` gives, in lower case.
+    named: std::collections::HashSet<String>,
+    /// Those of them in a feature dataset that holds a network dataset.
+    beside_network: std::collections::HashSet<String>,
+    /// Whether some item is a network dataset.
+    network: bool,
+}
+
+impl<'a> Lookup<'a> {
+    fn new(items: &'a [Item]) -> Self {
+        let networks: std::collections::HashSet<String> =
+            items.iter().filter(|i| i.network).filter_map(|i| i.dataset.as_deref()).map(str::to_lowercase).collect();
+        let mut tables = std::collections::HashMap::new();
+        let mut named = std::collections::HashSet::new();
+        let mut beside_network = std::collections::HashSet::new();
+        // A domain of a table's name isn't its definition, and a relationship class is only when
+        // no class or table has the name.
+        for roots in [&["DEFeatureClassInfo", "DETableInfo", "DERasterDataset"][..], &["DERelationshipClassInfo"]] {
+            for item in items.iter().filter(|i| roots.contains(&i.root.as_str())) {
+                tables.entry(item.name.to_ascii_lowercase()).or_insert(item);
+            }
+        }
+        for item in items {
+            let name = item.name.to_ascii_lowercase();
+            if item.dataset.as_deref().is_some_and(|d| networks.contains(&d.to_lowercase())) {
+                beside_network.insert(name.clone());
+            }
+            named.insert(name);
+        }
+        Lookup { tables, named, beside_network, network: items.iter().any(|i| i.network) }
     }
-    if !numbered(table, "ND_", &["DirtyAreas", "DirtyObjects"]) {
-        return false;
+
+    /// The definition of the class or table named `table`.
+    fn table(&self, table: &str) -> Option<&'a Item> {
+        self.tables.get(&table.to_ascii_lowercase()).copied()
     }
-    let networks: std::collections::HashSet<String> =
-        items.iter().filter(|i| i.network).filter_map(|i| i.dataset.as_deref()).map(str::to_lowercase).collect();
-    named().filter_map(|i| i.dataset.as_deref()).any(|dataset| networks.contains(&dataset.to_lowercase()))
+
+    /// Whether `table` is one a network dataset keeps for itself, which ArcGIS doesn't show: its
+    /// `N_<id>_…` tables, which `GDB_Items` doesn't name, and the dirty areas and objects in its
+    /// feature dataset. Only these names: another table `GDB_Items` doesn't name may be the user's.
+    fn internal(&self, table: &str) -> bool {
+        if numbered(table, "N_", &["Desc", "Topology", "EdgeWeight", "JunctionWeight", "TurnWeight", "Props"]) {
+            return self.network && !self.named.contains(&table.to_ascii_lowercase());
+        }
+        numbered(table, "ND_", &["DirtyAreas", "DirtyObjects"]) && self.beside_network.contains(&table.to_ascii_lowercase())
+    }
 }
 
 /// Takes the network datasets' internal tables out of `tables`: their names.
-fn take_internal(tables: &mut Vec<OwnTable>, items: &[Item]) -> Vec<String> {
+fn take_internal(tables: &mut Vec<OwnTable>, lookup: &Lookup) -> Vec<String> {
     let mut internal = Vec::new();
     tables.retain(|t| {
-        let out = !t.raster && network_internal(&t.name, items);
+        let out = !t.raster && lookup.internal(&t.name);
         if out {
             internal.push(t.name.clone());
         }
@@ -405,17 +443,11 @@ fn take_internal(tables: &mut Vec<OwnTable>, items: &[Item]) -> Vec<String> {
     internal
 }
 
-/// The definition of the class or table named `table`: a domain of its name isn't one.
-fn table_item<'a>(table: &str, items: &'a [Item]) -> Option<&'a Item> {
-    let of = |roots: &[&str]| items.iter().find(|i| i.name.eq_ignore_ascii_case(table) && roots.contains(&i.root.as_str()));
-    of(&["DEFeatureClassInfo", "DETableInfo", "DERasterDataset"]).or_else(|| of(&["DERelationshipClassInfo"]))
-}
-
 /// What [`list`] says of each item: the feature datasets of what is listed, `entries` as their
 /// definitions have them, then the network datasets and topologies (at most [`MAX_TABLES`]).
-fn catalog_items(entries: &[LayerEntry], items: &[Item]) -> Vec<CatalogItem> {
+fn catalog_items(entries: &[LayerEntry], items: &[Item], lookup: &Lookup) -> Vec<CatalogItem> {
     let classes = entries.iter().filter_map(|e| {
-        let item = table_item(&e.name, items)?;
+        let item = lookup.table(&e.name)?;
         let kind = match item.root.as_str() {
             _ if e.raster => "rasterDataset",
             "DEFeatureClassInfo" => "featureClass",
@@ -496,12 +528,13 @@ pub fn read(name: &str, open: &dyn Fn(&str) -> Result<Option<Vec<u8>>>, layer: O
     // that can't be read are said once a table is read without them: its system then comes from
     // its own WKT, and its area and length fields are found by their names.
     let ItemsRead { items, unread: items_unread, refused: items_refused } = load_items(&listed, open);
+    let lookup = Lookup::new(&items);
     // A table named in `layer` is looked for in the whole catalog: the limit is on what is read.
     let mut tables = own_tables(listed);
     // A network dataset's internal tables are read only when named.
     match layer {
         Some(l) => tables.retain(|t| named(t, l)),
-        None => match take_internal(&mut tables, &items).len() {
+        None => match take_internal(&mut tables, &lookup).len() {
             0 => {}
             1 => out.notes.push(crate::loss::Note::plain(format!(
                 "{name}: 1 internal table of its network datasets isn't added; open it by its name with \"layer\""
@@ -522,7 +555,7 @@ pub fn read(name: &str, open: &dyn Fn(&str) -> Result<Option<Vec<u8>>>, layer: O
             continue;
         }
         // Said of a table left for GDAL too, so it goes in its dataset's group.
-        if let Some(dataset) = table_item(&table_name, &items).and_then(|i| i.dataset.clone()) {
+        if let Some(dataset) = lookup.table(&table_name).and_then(|i| i.dataset.clone()) {
             out.feature_datasets.push((table_name.clone(), dataset));
         }
         if compressed {
@@ -562,7 +595,7 @@ pub fn read(name: &str, open: &dyn Fn(&str) -> Result<Option<Vec<u8>>>, layer: O
         });
         match read_table_sharing(&table_name, &t, &x, wkid, measures.as_deref()) {
             Ok(Some((ds, mut report, sharing))) => {
-                if layer.is_some() && network_internal(&table_name, &items) {
+                if layer.is_some() && lookup.internal(&table_name) {
                     report.messages.push(crate::loss::Note::plain(format!(
                         "{name}: {} is an internal table of a network dataset",
                         crate::loss::shown(&table_name)
