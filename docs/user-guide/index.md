@@ -341,10 +341,10 @@ rustgis-cli run --sample --cmd extension.list \
 
 Menus with checkboxes stay open while you change options: stack or show web basemaps, combine
 Visual and Camera Effects, or customize Ribbon tabs and Quick Access buttons. **View ›
-Graticule ▾**, **Publish › Page Size** and **Settings › Worldview** hold several settings, so
-picking one leaves them open too; **Use System**, or a system taken from its list, still closes
-the Graticule menu. Click outside a menu, or press ++esc++, to dismiss it. The time slider's
-Layers menu likewise stays open while binding layers.
+Graticule ▾**, **Publish › Page Size** and **Settings › Language › Worldview** hold several
+settings, so picking one leaves them open too; **Use System**, or a system taken from its list,
+still closes the Graticule menu. Click outside a menu, or press ++esc++, to dismiss it. The time
+slider's Layers menu likewise stays open while binding layers.
 
 ## Projects
 

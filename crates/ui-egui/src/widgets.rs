@@ -737,7 +737,8 @@ pub fn big_form_menu(ui: &mut Ui, app: &mut RustGisApp, icon: &str, label: &str,
 const HOLDS_SETTINGS: &str = "rustgis_menu_holds_settings";
 
 /// `menu`, marked as holding several settings, so that [`picked`] leaves it open. For a menu
-/// that clicks inside keep open ([`big_form_menu`], [`big_split_form_menu`]).
+/// that clicks inside keep open ([`big_form_menu`], [`big_split_form_menu`]). The mark doesn't
+/// reach a submenu, which starts a `UiStack` of its own, so [`picked`] in one still closes.
 pub(crate) fn holds_settings(menu: impl FnOnce(&mut Ui, &mut RustGisApp)) -> impl FnOnce(&mut Ui, &mut RustGisApp) {
     move |ui: &mut Ui, app: &mut RustGisApp| {
         let info = egui::UiStackInfo::default().with_tag(HOLDS_SETTINGS);

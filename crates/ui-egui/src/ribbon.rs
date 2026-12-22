@@ -7512,12 +7512,18 @@ mod tests {
             app.run("layout.new", json!({"name": "Figures"})).unwrap();
             app
         };
+        let detailed = || {
+            let mut app = RustGisApp::with_sample();
+            // Not the default, so that picking Simplified changes it.
+            app.ui.worldview_detail = "original".into();
+            app
+        };
         type Case<'a> = (fn(&mut RustGisApp, &mut Ui), fn() -> RustGisApp, &'a str, Vec<&'a str>);
         let cases: [Case; 3] = [
             (view_tab, RustGisApp::with_sample, "Graticule options", vec!["Measured Grid", "UTM Zones"]),
             (layout_groups, paged, "Page Size", vec![&a3, "Portrait", "Landscape"]),
             // Built-in choices only: any other worldview starts a download.
-            (settings_tab, RustGisApp::with_sample, "Worldview", vec!["Simplified", "Default"]),
+            (settings_tab, detailed, "Worldview", vec!["Simplified", "Default"]),
         ];
         let mut wrong = Vec::new();
         for (tab, app, menu, picks) in cases {
