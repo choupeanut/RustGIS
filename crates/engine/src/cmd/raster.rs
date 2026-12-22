@@ -1265,11 +1265,17 @@ pub(crate) fn scan_ignores_crs(p: &Value, name: &str, scan: bool) -> Option<Stri
     }
 }
 
-/// The `"crs"` parameter's text, trimmed; `None` when absent, null or blank.
+/// The `"crs"` parameter's text, trimmed; `None` when absent, null or blank. WKT counts against the
+/// systems typed in commands ([`super::count_typed_wkt`]).
 fn crs_text(p: &Value) -> Result<Option<&str>, String> {
     match p.get("crs") {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(text)) => Ok(Some(text.trim()).filter(|c| !c.is_empty())),
+        Some(Value::String(text)) => {
+            let text = text.trim();
+            let text = (!text.is_empty()).then_some(text);
+            text.map(super::count_typed_wkt).transpose()?;
+            Ok(text)
+        }
         Some(_) => Err("crs must be coordinate-system text (such as EPSG:32630) or null".into()),
     }
 }
@@ -2147,10 +2153,12 @@ pub(crate) fn read_key(path: &str, page: Option<&str>, scan: bool, scaled: bool,
 pub(crate) type GdalRead = Result<(rustgis_data::raster::gdal::Converted, Raster), String>;
 
 /// The raster GDAL converts from `path` (`layer` its subdataset, `crs` a coordinate system the
-/// file doesn't say), with the conversion.
+/// file doesn't say), with the conversion. WKT given is counted here: read back from the converted
+/// file, it is that file's.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_gdal(path: &str, layer: Option<&str>, crs: Option<&str>, scaled: bool) -> GdalRead {
     use rustgis_data::raster::gdal;
+    crs.map(super::count_typed_wkt).transpose()?;
     let c = gdal::convert(Path::new(path), layer, crs).map_err(|e| e.with_context(path))?;
     let mut r = raster::read_converted(Path::new(path), &c).map_err(|e| e.with_context(path))?;
     rustgis_map::raster::physical_units(&mut r, scaled);
@@ -2204,6 +2212,7 @@ pub(crate) fn add_gdal_path(s: &mut Session, p: &Value, path: &str) -> CmdResult
 #[cfg(not(target_arch = "wasm32"))]
 fn add_jpeg2000_bytes(s: &mut Session, p: &Value, name: &str, bytes: Vec<u8>, zoom: Option<bool>) -> CmdResult {
     let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty());
+    crs.map(super::count_typed_wkt).transpose()?;
     let c = raster::gdal::convert_jpeg2000(bytes, crs, MAX_UPLOAD_BYTES as u64).map_err(|e| format!("{name}: {e}"))?;
     let stem = Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or("raster");
     let file_name = format!("{stem}.tif");
@@ -2317,9 +2326,10 @@ fn bytes_key(name: &str, p: &Value) -> String {
     if rustgis_data::lidar::is_lidar_name(name) {
         return format!("bytes:{}", json!([name, super::layer::lidar_crs_text(p)]));
     }
-    // A GeoParquet's geometry column "layer" names.
-    if let Some(layer) = super::layer::parquet_layer(p, name) {
-        return format!("bytes:{}", json!([name, layer]));
+    // A GeoParquet's system `"crs"` gives and the geometry column `"layer"` names are both part of
+    // its read.
+    if super::layer::is_parquet_name(name) {
+        return format!("bytes:{}", json!([name, super::layer::lidar_crs_text(p), super::layer::parquet_layer(p, name)]));
     }
     format!("bytes:{name}")
 }
@@ -2384,7 +2394,7 @@ fn open_cloud(
     stream: Option<bool>,
 ) -> rustgis_data::Result<super::layer::OpenedRead> {
     use rustgis_data::source;
-    let src = source::open_shared_with_lidar_crs(name, bytes, None, crs)?;
+    let src = source::open_shared_with_crs(name, bytes, None, crs)?;
     let whole = (stream == Some(false)).then(|| source::materialize(src.as_ref()));
     Ok((src, whole))
 }
@@ -2854,6 +2864,7 @@ fn symbology_applied(s: &mut Session, p: &Value) -> CmdResult {
     // Hand-set class labels and colours dropped as the classes, the ramp or the renderer change.
     let mut dropped = 0usize;
     let mut ramp_replaced = false;
+    let mut light_replaced = false;
     let mut tones_removed = false;
     with(s, p, |rl, r| {
         let cur_band = rl.style.renderer.bands().first().copied().unwrap_or(0);
@@ -3033,6 +3044,13 @@ fn symbology_applied(s: &mut Session, p: &Value) -> CmdResult {
                 {
                     ramp_replaced = true;
                 }
+                // Tones given with cleared light colors take the layer's colored light: said.
+                if tones.is_some()
+                    && cur_tones.is_none()
+                    && ((cur_sun.is_some() && sun.is_none()) || (cur_shade.is_some() && shade.is_none()))
+                {
+                    light_replaced = true;
+                }
                 // A ramp or a light color given with `"tones": null` takes the layer's tones: said.
                 // (`"grey": true` discards a ramp given beside it, so it takes nothing.)
                 let ramp_applies = ramp.is_some() && !b(p, "grey").unwrap_or(false);
@@ -3128,11 +3146,20 @@ fn symbology_applied(s: &mut Session, p: &Value) -> CmdResult {
     })?;
     let layer = s.map().layer(id).map(|l| l.name.clone()).unwrap_or_default();
     say_dropped_class_style(s, &layer, dropped);
-    if ramp_replaced {
-        s.notify_loss(
+    match (ramp_replaced, light_replaced) {
+        (true, true) => s.notify_loss(
+            rustgis_data::loss::LossCode::DroppedReliefColor,
+            format!("{layer}: its Shaded Relief's color ramp and colored light were replaced by tones").into(),
+        ),
+        (true, false) => s.notify_loss(
             rustgis_data::loss::LossCode::DroppedReliefColor,
             format!("{layer}: its Shaded Relief's color ramp was replaced by tones").into(),
-        );
+        ),
+        (false, true) => s.notify_loss(
+            rustgis_data::loss::LossCode::DroppedReliefColor,
+            format!("{layer}: its Shaded Relief's colored light was replaced by tones").into(),
+        ),
+        (false, false) => {}
     }
     if tones_removed {
         s.notify_loss(
@@ -5089,6 +5116,19 @@ pub(crate) fn say_scaled(s: &mut Session, what: &str, counts: raster::ScaleCount
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A GeoParquet's bytes read ahead for one geometry column (`"layer"`) or system (`"crs"`) are
+    /// never taken for another: the key holds both.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_geoparquet_bytes_read_ahead_is_kept_apart_by_layer_and_crs() {
+        let key = |p: Value| bytes_key("b.parquet", &p);
+        let main = key(json!({"crs": "EPSG:3857"}));
+        assert_ne!(main, key(json!({"crs": "EPSG:3857", "layer": "centroid"})));
+        assert_ne!(key(json!({"layer": "geometry"})), key(json!({"layer": "centroid"})));
+        assert_ne!(main, key(json!({"crs": "EPSG:4326"})));
+        assert_eq!(key(json!({"crs": "EPSG:3857", "layer": " "})), main);
+    }
 
     /// #4229: `raster.info`'s file format comes from the address's path alone, so a signed web
     /// address's token never reaches its output; a local file keeps its extension.
