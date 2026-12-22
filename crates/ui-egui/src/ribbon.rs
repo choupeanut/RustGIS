@@ -2263,10 +2263,10 @@ fn graticule_menu(ui: &mut Ui, app: &mut RustGisApp) {
     // Drawn in the menu: a colour button's picker is a popup of its own, and opening it closed the
     // menu (#4529). Named by its label, for a screen reader. The saved color's RGB is kept at no
     // opacity, so raising only the opacity keeps the color.
-    let (resp, picked) = alpha_picker(ui, app, current);
+    let (resp, chosen) = alpha_picker(ui, app, current);
     resp.on_hover_text(tl!("The grid's color and opacity")).labelled_by(name.id);
-    if let Some(picked) = picked
-        && let Err(e) = app.run("map.graticule", json!({"color": picked.hex8()}))
+    if let Some(chosen) = chosen
+        && let Err(e) = app.run("map.graticule", json!({"color": chosen.hex8()}))
     {
         app.session.notify(e, true);
     }
@@ -7750,8 +7750,9 @@ mod tests {
                     "Portrait" => page.is_some_and(|(w, h)| h > w),
                     "Landscape" => page.is_some_and(|(w, h)| w > h),
                     "Simplified" => ui.worldview_detail == "simplified",
-                    "Default" => ui.worldview != crate::i18n::AUTO,
-                    _ => page.is_some_and(|(w, h)| (w.min(h) - 297.0).abs() < 0.5 && (w.max(h) - 420.0).abs() < 0.5),
+                    "Default" => ui.worldview == rustgis_engine::sample::Worldview::default().code(),
+                    _ if pick == a3 => page.is_some_and(|(w, h)| (w.min(h) - 297.0).abs() < 0.5 && (w.max(h) - 420.0).abs() < 0.5),
+                    _ => false,
                 };
                 if !applied {
                     wrong.push(format!("{menu}: \"{pick}\" wasn't applied"));
