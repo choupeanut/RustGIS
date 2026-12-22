@@ -102,6 +102,12 @@ pub fn commands() -> Vec<C> {
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .when(need_raster)
         .params(r#"{"layer"?, "type": "nearest"|"bilinear"}"#),
+        C::new("raster.scaled", "Show Stored Values or Physical Units", "Style › Rendering", scaled_units)
+            .when(need_raster)
+            .roles(&[])
+            .effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files).with(crate::policy::Effect::Network))
+            .read_ahead("Read Raster Values", true, prepare_units)
+            .params(r#"{"layer"?, "scaled"?: bool (true: physical units, each band's scale and offset applied; false: the values as stored; left out: the other of the two)} — reads the raster again from its source"#),
         C::new("raster.bands", "Band Combination", "Style › Rendering", bands).roles(&[]).effects(crate::policy::Effects::NONE)
             .when(need_raster)
             .params(r#"{"layer"?, "red"?: a whole band number from 1, "green"?: a whole band number from 1, "blue"?: a whole band number from 1, "preset"?: "natural"|"colorInfrared"}"#),
@@ -306,6 +312,131 @@ fn get(s: &Session, p: &Value) -> Result<(u32, Arc<Raster>), String> {
         }
     })?;
     Ok((id, data))
+}
+
+/// A raster layer to be read again in its other units (`raster.scaled`), as it was found.
+struct UnitsRead {
+    id: u32,
+    instance: u64,
+    prior: Arc<Raster>,
+    layer: Box<RasterLayer>,
+    to: bool,
+}
+
+impl UnitsRead {
+    fn read(self) -> Result<(Self, RasterLayer), String> {
+        let new = self.layer.read_scaled(self.to)?;
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        Ok((self, new))
+    }
+}
+
+/// What `raster.scaled` has to do: read the layer again, or nothing, and why.
+enum Units {
+    Read(UnitsRead),
+    Left { id: u32, scaled: bool, why: NoticeText },
+}
+
+fn units_plan(s: &Session, p: &Value) -> Result<Units, String> {
+    let (id, data) = get(s, p)?;
+    let l = s.map().layer(id).ok_or("no such layer")?;
+    let layer = l.raster.as_ref().ok_or("no such layer")?;
+    let shown = data.in_physical_units;
+    let to = match p.get("scaled").filter(|v| !v.is_null()) {
+        None => !shown,
+        Some(v) => super::bool_value(v).ok_or("scaled is true or false")?,
+    };
+    let why = if !shown && data.pending_scales().is_empty() {
+        "{name}: no band has a scale or offset to switch, so nothing changed"
+    } else if to != shown {
+        return Ok(Units::Read(UnitsRead { id, instance: l.instance_id(), prior: data, layer: Box::new(layer.clone()), to }));
+    } else if to {
+        "{name}: already shows physical units, so nothing changed"
+    } else {
+        "{name}: already shows stored values, so nothing changed"
+    };
+    Ok(Units::Left { id, scaled: shown, why: NoticeText::format(why, [("name", l.name.clone().into())]) })
+}
+
+/// Reads ahead only what `raster.scaled` will install: a refusal or nothing to do is its to say.
+#[cfg(not(target_arch = "wasm32"))]
+fn prepare_units(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
+    let work = match units_plan(s, p) {
+        Ok(Units::Read(plan)) => Some(super::reads::ahead("Read Raster Values", "raster.scaled".into(), move || plan.read())),
+        _ => None,
+    };
+    Ok(work.into())
+}
+
+#[cfg(target_arch = "wasm32")]
+use super::reads::no_read as prepare_units;
+
+/// No Undo step for a run that changed nothing. Not while a raster waits to give the project its
+/// system: the step then holds that.
+fn keep_no_step(s: &mut Session) {
+    if s.project.first_layer.pending.is_empty() {
+        s.request_only = true;
+    }
+}
+
+/// Reads a raster layer again with its bands' scales and offsets applied, or as stored (#3954),
+/// its style kept. The read is as large as adding the layer, made ahead on the desktop.
+fn scaled_units(s: &mut Session, p: &Value) -> CmdResult {
+    // Taken whatever the target now is: a stale read must not become a second read here.
+    let prepared = super::reads::take::<Result<(UnitsRead, RasterLayer), String>>(s, "raster.scaled");
+    let plan = match units_plan(s, p)? {
+        Units::Read(plan) => plan,
+        Units::Left { id, scaled, why } => {
+            s.notify_text(why, false);
+            keep_no_step(s);
+            return Ok(json!({"layer": id, "scaled": scaled, "changed": false}));
+        }
+    };
+    let (id, instance, data, to) = (plan.id, plan.instance, plan.prior.clone(), plan.to);
+    let (read, mut new) = match prepared {
+        Some(done) => done?,
+        None => plan.read()?,
+    };
+    let l = s.map().layer(id).ok_or("no such layer")?;
+    let name = l.name.clone();
+    if read.id != id || read.instance != instance || !Arc::ptr_eq(&read.prior, &data) || read.to != to {
+        return Err(format!("{name}: the layer changed while it was read; run the command again"));
+    }
+    let style = l.raster.as_ref().ok_or("no such layer")?.style.clone();
+    // In the browser a layer read by its address has no pixels yet: nothing to check.
+    if let Some(pixels) = new.data.clone() {
+        let switched = if to { pixels.in_physical_units } else { !pixels.pending_scales().is_empty() };
+        if !switched {
+            let refused: Vec<_> =
+                pixels.lost.iter().filter(|n| to && n.loss == Some(rustgis_data::loss::LossCode::DroppedScale)).cloned().collect();
+            if refused.is_empty() {
+                return Err(format!("{name}: read again, its source gives no scale or offset, so the layer was not changed"));
+            }
+            for note in refused {
+                s.say(note.prefixed(&name));
+            }
+            keep_no_step(s);
+            return Ok(json!({"layer": id, "scaled": !to, "changed": false}));
+        }
+        new.validate_replacement(&pixels, &name)?;
+    }
+    let names_values = style.names_values();
+    new.style = style;
+    read_notices(s, &name, &mut new, None);
+    let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
+    let old = l.raster.replace(new);
+    l.touch_geometry();
+    if let Some(old) = old {
+        s.settle_replaced_raster(old, "read again in other units before it landed");
+    }
+    let showing = if to { "{name}: showing physical units" } else { "{name}: showing stored values" };
+    s.notify_text(NoticeText::format(showing, [("name", name.clone().into())]), false);
+    if names_values {
+        let kept =
+            "{name}: its style's ranges, classes, mask and Z factor were kept as set: set them again if they were for the other units";
+        s.notify_text(NoticeText::format(kept, [("name", name.into())]), false);
+    }
+    Ok(json!({"layer": id, "scaled": to, "changed": true}))
 }
 
 /// A `min`/`max` parameter: one number for every band, or three (red, green, blue) on an RGB

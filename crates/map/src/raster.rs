@@ -1208,6 +1208,21 @@ impl RasterLayer {
         self.reload_in(true)
     }
 
+    /// The layer read again from its source with its bands' scales and offsets applied or not
+    /// ([`RasterLayer::scaled`], #3954), this one left as it was. Waited for natively, a download
+    /// too; in the browser one read by its address lands as the map draws.
+    pub fn read_scaled(&self, scaled: bool) -> Result<RasterLayer, String> {
+        let mut layer = self.clone().with_scaled(scaled);
+        layer.reset_replacement_read();
+        self.open_guard.with(|| {
+            layer.reload()?;
+            #[cfg(not(target_arch = "wasm32"))]
+            layer.wait_for_read(Instant::now() + rustgis_data::raster::IN_PLACE_WAIT)?;
+            Ok::<(), String>(())
+        })?;
+        Ok(layer)
+    }
+
     /// [`RasterLayer::reload`] without waiting for a layer read in place: its overview lands as
     /// the map draws ([`RasterLayer::poll_reload`]), natively as in the browser, so a command on
     /// the desktop's own thread isn't held by a slow host. The error is a read that can't start.
@@ -4218,7 +4233,7 @@ impl RasterStyle {
     /// Whether the style holds values of the raster's own (fixed bounds, classes, a mask), or
     /// lights them as heights: what draws otherwise when the values are the other way round. A
     /// stretch worked out from the pixels draws the same ([`Normalizer::drawn`]).
-    fn names_values(&self) -> bool {
+    pub fn names_values(&self) -> bool {
         !matches!(self.renderer, RasterRenderer::Stretch { .. } | RasterRenderer::Rgb { .. })
             || matches!(self.stretch, Stretch::Custom { .. })
             || self.mask != RasterMask::default()

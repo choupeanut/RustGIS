@@ -2767,6 +2767,22 @@ fn service_login_menu(app: &mut RustGisApp, ui: &mut Ui, connection: &str) {
     }
 }
 
+/// The button that reads a raster layer again in its other units (`raster.scaled`), shown where
+/// its bands have a scale or offset to switch. `true` when clicked.
+pub(crate) fn units_button(app: &mut RustGisApp, ui: &mut Ui, l: &Layer) -> bool {
+    let Some(data) = l.raster.as_ref().and_then(|r| r.data.as_ref()) else { return false };
+    let scaled = !data.in_physical_units;
+    if scaled && data.pending_scales().is_empty() {
+        return false;
+    }
+    let tip = tl!("Read the raster again with its bands' scale and offset applied, or with the values as stored.");
+    let clicked = ui.button(tl!(if scaled { "Show Physical Units" } else { "Show Stored Values" })).on_hover_text(tip).clicked();
+    if clicked {
+        let _ = app.run("raster.scaled", json!({"layer": l.id, "scaled": scaled}));
+    }
+    clicked
+}
+
 /// A layer's right-click menu (its row in any Layers view). Move Up and Move Down only with
 /// `reorder` (the drawing order view, unfiltered).
 fn layer_menu(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, reorder: bool) {
@@ -2841,6 +2857,9 @@ fn layer_menu(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, reorder: bool) {
         if let Err(e) = app.run("ui.georeference", json!({"layer": l.id})) {
             app.session.notify(e, true);
         }
+        ui.close();
+    }
+    if units_button(app, ui, l) {
         ui.close();
     }
     if !l.is_raster() && ui.button(tl!(if l.labels.enabled { "Turn Labels Off" } else { "Label" })).clicked() {

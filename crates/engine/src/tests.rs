@@ -27811,6 +27811,126 @@ fn a_raster_added_by_path_is_in_physical_units() {
     assert!(s.map().layer_by_name("stored").is_none());
 }
 
+/// `raster.scaled` reads a raster layer again with its band's scale applied or as stored (#3954):
+/// both ways, with Undo, Redo and a project saved and opened again; a style that names values is
+/// kept and said so; with nothing to switch, or a source that lost its scale, the layer is left.
+#[test]
+fn raster_scaled_switches_a_layer_between_stored_values_and_physical_units() {
+    use rustgis_data::loss::LossCode;
+    let guard = scaled_dir("switch-units");
+    let dir = guard.0.clone();
+    let path = scaled_tiff(&dir, "aeti", [28.0, -9999.0, 46.0, 3.0]);
+    let physical = (true, vec![2.8, -9999.0, 4.6, 0.3]);
+    let stored = (false, vec![28.0, -9999.0, 46.0, 3.0]);
+    let layer = |s: &Session, name: &str| s.map().layer_by_name(name).unwrap().raster.clone().unwrap();
+    let pixels = |s: &Session, name: &str| {
+        let r = layer(s, name);
+        let d = r.data.clone().unwrap();
+        (r.scaled, d.bands[0].data.clone())
+    };
+    let said = |s: &Session, mark, text: &str| s.notices_since(mark).iter().any(|n| n.text.contains(text));
+    let opened = |s: &Session| {
+        let mut again = Session::new(Project::default());
+        again.run("project.openText", &json!({"text": serde_json::to_string(&s.project).unwrap()})).unwrap();
+        again
+    };
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+
+    let mark = s.notice_mark();
+    let answer = s.run("raster.scaled", &json!({"layer": "aeti", "scaled": false})).unwrap();
+    assert_eq!((answer["scaled"].clone(), answer["changed"].clone()), (json!(false), json!(true)), "{answer}");
+    assert_eq!(pixels(&s, "aeti"), stored);
+    assert!(said(&s, mark, "aeti: showing stored values"), "{:?}", s.notices_since(mark));
+    assert!(s.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::DroppedScale)), "{:?}", s.notices_since(mark));
+    // The default stretch names no values: nothing is said of the style.
+    assert!(!said(&s, mark, "were kept as set"), "{:?}", s.notices_since(mark));
+    let text = serde_json::to_string(&s.project).unwrap();
+    assert!(!text.contains("\"scaled\":true") && !text.contains("raster-scaled"), "{text}");
+    assert_eq!(pixels(&opened(&s), "aeti"), stored);
+    assert!(s.undo());
+    assert_eq!(pixels(&s, "aeti"), physical);
+    assert!(s.redo());
+    assert_eq!(pixels(&s, "aeti"), stored);
+
+    // Left out: the other of the two.
+    let mark = s.notice_mark();
+    s.run("raster.scaled", &json!({"layer": "aeti"})).unwrap();
+    assert_eq!(pixels(&s, "aeti"), physical);
+    assert!(said(&s, mark, "aeti: showing physical units"), "{:?}", s.notices_since(mark));
+    let text = serde_json::to_string(&s.project).unwrap();
+    assert!(text.contains("\"scaled\":true") && text.contains("raster-scaled"), "{text}");
+    assert_eq!(pixels(&opened(&s), "aeti"), physical);
+
+    // Already so: no Undo step.
+    let (depth, mark) = (s.undo_depth(), s.notice_mark());
+    let answer = s.run("raster.scaled", &json!({"layer": "aeti", "scaled": true})).unwrap();
+    assert_eq!(answer["changed"], false, "{answer}");
+    assert!(said(&s, mark, "already shows physical units"), "{:?}", s.notices_since(mark));
+    assert_eq!(s.undo_depth(), depth);
+    assert!(s.run("raster.scaled", &json!({"layer": "aeti", "scaled": "maybe"})).unwrap_err().contains("true or false"));
+
+    // A range typed in one unit is kept, and said.
+    s.run("raster.stretch", &json!({"layer": "aeti", "type": "custom", "min": 0, "max": 3})).unwrap();
+    let style = layer(&s, "aeti").style;
+    let mark = s.notice_mark();
+    s.run("raster.scaled", &json!({"layer": "aeti", "scaled": false})).unwrap();
+    assert!(layer(&s, "aeti").style == style);
+    assert!(said(&s, mark, "were kept as set"), "{:?}", s.notices_since(mark));
+
+    // A source that no longer gives the scale: switching would be one way, so the layer is left.
+    s.run("raster.scaled", &json!({"layer": "aeti", "scaled": true})).unwrap();
+    std::fs::remove_file(dir.join("aeti.tif.aux.xml")).unwrap();
+    let error = s.run("raster.scaled", &json!({"layer": "aeti", "scaled": false})).unwrap_err();
+    assert!(error.contains("no scale or offset"), "{error}");
+    assert_eq!(pixels(&s, "aeti"), physical);
+
+    // A file without a scale.
+    let plain = scaled_tiff(&dir, "plain", [28.0, -9999.0, 46.0, 3.0]);
+    std::fs::remove_file(dir.join("plain.tif.aux.xml")).unwrap();
+    s.run("layer.addData", &json!({"path": plain.display().to_string()})).unwrap();
+    for p in [json!({"layer": "plain"}), json!({"layer": "plain", "scaled": false})] {
+        let (depth, mark) = (s.undo_depth(), s.notice_mark());
+        let answer = s.run("raster.scaled", &p).unwrap();
+        assert_eq!(answer["changed"], false, "{answer}");
+        assert!(said(&s, mark, "no band has a scale or offset to switch"), "{:?}", s.notices_since(mark));
+        assert_eq!(s.undo_depth(), depth);
+    }
+
+    // A scale that can't be applied: said, and the values stay stored.
+    let zero = scaled_tiff(&dir, "zero", [28.0, -9999.0, 46.0, 3.0]);
+    std::fs::write(dir.join("zero.tif.aux.xml"), r#"<PAMDataset><PAMRasterBand band="1"><Scale>0</Scale></PAMRasterBand></PAMDataset>"#)
+        .unwrap();
+    s.run("layer.addData", &json!({"path": zero.display().to_string(), "scaled": false})).unwrap();
+    let (depth, mark) = (s.undo_depth(), s.notice_mark());
+    let answer = s.run("raster.scaled", &json!({"layer": "zero"})).unwrap();
+    assert_eq!(answer["changed"], false, "{answer}");
+    assert!(
+        s.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::DroppedScale) && n.text.contains("its scale is 0")),
+        "{:?}",
+        s.notices_since(mark)
+    );
+    assert_eq!((s.undo_depth(), pixels(&s, "zero")), (depth, stored.clone()));
+
+    // A raster kept in the project (an upload), its scale in the file's own tag.
+    use base64::Engine;
+    let bytes = rustgis_data::raster::cog::example_with(&rustgis_data::raster::cog::Example {
+        size: 16,
+        tile: 16,
+        no_overviews: true,
+        scaled: true,
+        ..Default::default()
+    });
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    s.run("layer.addDataBytes", &json!({"fileName": "upload.tif", "data": data})).unwrap();
+    let applied = pixels(&s, "upload").1;
+    s.run("raster.scaled", &json!({"layer": "upload"})).unwrap();
+    let (scaled, values) = pixels(&s, "upload");
+    assert!(!scaled && values[5] == 5.0 && applied[5] == 0.5, "{} {}", values[5], applied[5]);
+    s.run("raster.scaled", &json!({"layer": "upload"})).unwrap();
+    assert_eq!(pixels(&s, "upload").1, applied);
+}
+
 /// `"scaled"` given for data with no raster bands (a table) is said to be ignored, as a plain
 /// notice the interface translates; for a layer file, that it keeps the settings it was saved
 /// with; not given, or given for a raster, nothing is said of it (#3882).

@@ -233,6 +233,7 @@ impl Session {
                 | "data.similar"
                 | "raster.imageGrid"
                 | "raster.spectral"
+                | "raster.scaled"
                 | "edit.previewShapeConversion"
                 | "layer.sizeBy"
                 | "analysis.route"
