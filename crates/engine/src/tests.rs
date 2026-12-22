@@ -27995,6 +27995,34 @@ fn raster_scaled_installs_no_read_still_under_way() {
     assert!(error.starts_with("aeti: ") && error.contains("the layer was not changed"), "{error}");
 }
 
+/// In the web app a raster read from its address as the map draws is refused before anything is
+/// fetched (#3954).
+#[test]
+fn raster_scaled_refuses_a_web_read_by_address_before_it_starts() {
+    let guard = scaled_dir("switch-web");
+    let path = scaled_tiff(&guard.0, "aeti", [28.0, -9999.0, 46.0, 3.0]);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+    let file = s.map().layers[0].raster.clone().unwrap();
+    let p = json!({"layer": "aeti"});
+    // Neither address can be requested, should the refusal ever be lost.
+    let signed_in = format!("{}aeti", rustgis_data::login_address::PREFIX);
+    for (address, in_place) in [(signed_in.as_str(), false), ("https://example.invalid/aeti.tif", true)] {
+        let mut layer = file.clone();
+        layer.path = Some(address.into());
+        layer.in_place = in_place;
+        assert!(layer.reads_later_in_browser(), "{address}");
+        s.map_mut().layers[0].raster = Some(layer);
+        let depth = s.undo_depth();
+        let error = crate::cmd::raster::scaled_units_on(&mut s, &p, true).unwrap_err();
+        assert!(error.contains("aeti: the web app reads this raster from its address"), "{error}");
+        assert_eq!(s.undo_depth(), depth);
+    }
+    assert!(!file.reads_later_in_browser());
+    s.map_mut().layers[0].raster = Some(file);
+    assert_eq!(crate::cmd::raster::scaled_units_on(&mut s, &p, true).unwrap()["changed"], true);
+}
+
 /// A file written again with fewer bands than the layer's style draws is refused, not installed
 /// under a style naming a band it lacks (#3954).
 #[cfg(not(target_arch = "wasm32"))]

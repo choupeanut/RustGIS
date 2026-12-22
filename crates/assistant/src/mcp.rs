@@ -232,6 +232,12 @@ impl ArchiveBatch {
                 }) {
                     return None;
                 }
+                // A switch of a raster's units waits only when it reads the raster again.
+                if args.get("command").and_then(Value::as_str).map(str::trim) == Some("raster.scaled")
+                    && !rustgis_engine::cmd::raster::reads_units(s, &params)
+                {
+                    return None;
+                }
                 // Only an ArcGIS package is listed on a read thread (#4650), as the Assistant lists it.
                 if args.get("command").and_then(Value::as_str).map(str::trim) == Some("info.fileLayers")
                     && !rustgis_engine::cmd::layer::lists_package_ahead(&params)
@@ -864,6 +870,43 @@ mod identify_tests {
         let reply: Value = serde_json::from_str(&reply).unwrap();
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         assert!(!shown(&s));
+    }
+
+    /// A `raster.scaled` refused before it reads is answered at once, saying of the failure what
+    /// one run as it is called says (#3954).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn mcp_a_raster_switch_refused_before_it_reads_keeps_its_structured_failure() {
+        let server = {
+            let mut server = Server::new(true);
+            server.full_access = true;
+            server
+        };
+        for params in [json!({"layer": "nowhere"}), json!({"layer": "Cities"}), json!({"layer": "Cities", "scaled": "maybe"})] {
+            let message = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                "name":"run_command","arguments":{"command":"raster.scaled","params":params}
+            }})
+            .to_string();
+            let answered = |background: bool| {
+                let mut s = Session::new(rustgis_engine::Project::default());
+                s.run("project.sample", &json!({})).unwrap();
+                let reply = if background {
+                    let scope = server.scope(&s);
+                    let ArchiveStep::Done(reply, _) = server.clone().start_archive_batch(&mut s, &message, scope, vec![], "units") else {
+                        panic!("there is nothing to wait for")
+                    };
+                    reply
+                } else {
+                    server.handle(&mut s, &message)
+                };
+                let reply: Value = serde_json::from_str(&reply.unwrap()).unwrap();
+                assert_eq!(reply["result"]["isError"], true, "{reply}");
+                reply["result"]["structuredContent"].clone()
+            };
+            let called = answered(false);
+            assert!(called["outcome"].is_string(), "{called}");
+            assert_eq!(answered(true), called, "{params}");
+        }
     }
 
     /// A table edit is not read as a surface read, whether its parameters come as an object or as

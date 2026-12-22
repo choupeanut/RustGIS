@@ -1226,11 +1226,11 @@ impl RasterLayer {
 
     /// The other units its values can be read again in ([`RasterLayer::read_scaled`], `true`:
     /// physical), `None` when there is nothing to switch: unread, no scale or offset that can be
-    /// applied, or a GeoPackage's (#3954). `None` too in the browser for a file read in place,
-    /// whose new read couldn't be checked before it replaced this one.
+    /// applied, or a GeoPackage's (#3954). `None` too in the browser for a file read from its
+    /// address as the map draws, whose new read couldn't be checked before it replaced this one.
     pub fn other_units(&self) -> Option<bool> {
         let data = self.data.as_ref().filter(|_| !self.reads_geopackage())?;
-        if cfg!(target_arch = "wasm32") && self.reads_in_place() {
+        if cfg!(target_arch = "wasm32") && self.reads_later_in_browser() {
             return None;
         }
         if data.in_physical_units { Some(false) } else { data.applicable_scales().iter().any(Option::is_some).then_some(true) }
@@ -1249,6 +1249,22 @@ impl RasterLayer {
             Ok::<(), String>(())
         })?;
         Ok(layer)
+    }
+
+    /// Whether [`RasterLayer::reload`] downloads the file through a sign-in or from S3.
+    fn downloads_through_wrapper(&self) -> bool {
+        self.embedded.is_none()
+            && self.path.as_deref().is_some_and(|p| {
+                rustgis_data::login_address::is_wrapper(p)
+                    || rustgis_data::s3_address::is_wrapper(p)
+                    || p.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("s3://"))
+            })
+    }
+
+    /// Whether the browser's [`RasterLayer::reload`] is still reading as it returns: a file read in
+    /// place, or one downloaded through a sign-in or from S3.
+    pub fn reads_later_in_browser(&self) -> bool {
+        self.time_zarr.is_none() && (self.reads_in_place() || self.downloads_through_wrapper())
     }
 
     /// [`RasterLayer::reload`] without waiting for a layer read in place: its overview lands as
@@ -1323,12 +1339,8 @@ impl RasterLayer {
                 Ok(()) => return Ok(()),
             }
         }
-        if self.embedded.is_none()
-            && let Some(path) = self.path.as_deref().filter(|p| {
-                rustgis_data::login_address::is_wrapper(p)
-                    || rustgis_data::s3_address::is_wrapper(p)
-                    || p.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("s3://"))
-            })
+        if self.downloads_through_wrapper()
+            && let Some(path) = self.path.as_deref()
         {
             let name = rustgis_data::login_address::inner(rustgis_data::s3_address::inner(path))
                 .split(['?', '#'])

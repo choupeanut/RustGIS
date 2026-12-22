@@ -1399,12 +1399,14 @@ impl Agent {
                         | "topology.validate"
                         | "edit.previewShapeConversion"
                         | "raster.imageGrid"
-                        | "raster.scaled"
                         | "layer.sizeBy"
                         | "map.reloadTiles"
                         | "map.repairTiles"
                 )
             );
+        // A switch of a raster's units waits only when it reads the raster again.
+        let units_read =
+            cfg!(not(target_arch = "wasm32")) && command == Some("raster.scaled") && rustgis_engine::cmd::raster::reads_units(s, params);
         let area_read = cfg!(not(target_arch = "wasm32"))
             && command.is_some_and(|c| rustgis_engine::cmd::design::measures_ambiguous_areas(s, c, params));
         // An ArcGIS package is unpacked and its datasets listed on a read thread (#4650); other
@@ -1413,7 +1415,9 @@ impl Agent {
         // A GeoLibre tool's `gp.run` in the web app is left to the browser's runner, which answers
         // on a later turn: the call waits for it as for a read (#3890).
         let geolibre = command.is_some_and(|c| rustgis_engine::cmd::plugins::geolibre_runs::runs_in_app(s, c, params));
-        if allow && (geolibre || (call.name == "run_command" && (raster_read || background_read || area_read || package_read))) {
+        if allow
+            && (geolibre || (call.name == "run_command" && (raster_read || background_read || units_read || area_read || package_read)))
+        {
             self.turn_touched_files = self.turn_touched_files || tools::may_touch_files(s, &call);
             let mut completion = tools::CommandCompletion::capture(s);
             let engine = tools::policy_call(&call).and_then(|c| c.ok_or_else(|| "missing point read call".to_string()));

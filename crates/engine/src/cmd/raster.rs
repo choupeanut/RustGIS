@@ -341,7 +341,7 @@ enum Units {
     Left { id: u32, scaled: bool, why: NoticeText },
 }
 
-fn units_plan(s: &Session, p: &Value) -> Result<Units, String> {
+fn units_plan(s: &Session, p: &Value, web: bool) -> Result<Units, String> {
     let (id, data) = get(s, p)?;
     let l = s.map().layer(id).ok_or("no such layer")?;
     let layer = l.raster.as_ref().ok_or("no such layer")?;
@@ -360,6 +360,13 @@ fn units_plan(s: &Session, p: &Value) -> Result<Units, String> {
             "{name}: no band has a scale or offset to switch, so nothing changed"
         }
     } else if to != shown {
+        // In the web app such a read lands after the command: refused before it fetches anything.
+        if web && layer.reads_later_in_browser() {
+            return Err(format!(
+                "{}: the web app reads this raster from its address as the map draws, so its new values couldn't be checked before they replaced the ones shown; the layer was not changed: add it again with \"scaled\" set",
+                l.name
+            ));
+        }
         return Ok(Units::Read(UnitsRead { id, instance: l.instance_id(), prior: data, layer: Box::new(layer.clone()), to }));
     } else if to {
         "{name}: already shows physical units, so nothing changed"
@@ -369,13 +376,19 @@ fn units_plan(s: &Session, p: &Value) -> Result<Units, String> {
     Ok(Units::Left { id, scaled: shown, why: NoticeText::format(why, [("name", l.name.clone().into())]) })
 }
 
+/// Whether `raster.scaled` with `p` reads its layer's source. Only then does an Assistant or MCP
+/// call wait for a read: a refusal or nothing to do is answered at once, saying what it left.
+pub fn reads_units(s: &Session, p: &Value) -> bool {
+    matches!(units_plan(s, p, cfg!(target_arch = "wasm32")), Ok(Units::Read(_)))
+}
+
 /// Reads ahead only what `raster.scaled` will install: a refusal or nothing to do is its to say,
 /// kept as such so that a run queued meanwhile doesn't read as it lands, on the window's thread.
 #[cfg(not(target_arch = "wasm32"))]
 fn prepare_units(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
     use super::reads::{Preparation, Ready, ahead};
     let key = "raster.scaled".to_string();
-    Ok(match units_plan(s, p) {
+    Ok(match units_plan(s, p, false) {
         Ok(Units::Read(plan)) => Some(ahead("Read Raster Values", key, move || Some(plan.read()))).into(),
         _ => Preparation { ready: Some(Ready { key, value: Box::new(ReadAheadUnits::None) }), ..Preparation::default() },
     })
@@ -411,9 +424,14 @@ pub(crate) fn units_pixels(name: &str, new: &RasterLayer) -> Result<Arc<Raster>,
 /// Reads a raster layer again with its bands' scales and offsets applied, or as stored (#3954),
 /// its style kept. The read is as large as adding the layer, made ahead on the desktop.
 fn scaled_units(s: &mut Session, p: &Value) -> CmdResult {
+    scaled_units_on(s, p, cfg!(target_arch = "wasm32"))
+}
+
+/// [`scaled_units`], in the web app when `web`.
+pub(crate) fn scaled_units_on(s: &mut Session, p: &Value, web: bool) -> CmdResult {
     // Taken whatever the target now is: a stale read must not become a second read here.
     let prepared = super::reads::take::<ReadAheadUnits>(s, "raster.scaled");
-    let plan = match units_plan(s, p)? {
+    let plan = match units_plan(s, p, web)? {
         Units::Read(plan) => plan,
         Units::Left { id, scaled, why } => {
             s.notify_text(why, false);
