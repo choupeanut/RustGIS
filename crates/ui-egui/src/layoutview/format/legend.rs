@@ -585,6 +585,8 @@ pub(super) fn legend_layers(
                 let symbols = frame_map
                     .and_then(|name| app.session.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(name)))
                     .and_then(|m| m.layers.iter().find(|l| l.name.eq_ignore_ascii_case(n)))
+                    // A heat map's colour bar takes no patch.
+                    .filter(|l| l.heat_map().is_none())
                     .map(PatchSymbols::of);
                 let mut entry = |ui: &mut Ui, class: Option<&str>, hint: &str, name: String| {
                     let field = Field::Label { layer: layer.clone(), class: class.map(Arc::from) };

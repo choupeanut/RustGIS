@@ -1231,6 +1231,9 @@ pub(in crate::cmd::layout) fn legend_patches(
                 if map.layer_by_name(name).is_none() {
                     return Err(format!("'{name}' shows its service's legend picture, which takes no patch"));
                 }
+                if map.layers.iter().filter(|l| l.name.eq_ignore_ascii_case(name)).all(|l| l.heat_map().is_some()) {
+                    return Err(format!("'{name}' is drawn as a heat map: its colour bar takes no patch"));
+                }
                 // Classes, unless only `null`s for a patch's own keys, which give the layer's
                 // patch nothing (a class named as a key takes an object).
                 let keys = o.keys().all(|k| LegendPatch::KEYS.contains(&k.as_str()));
