@@ -53,7 +53,7 @@ fn shows(h: &Harness<'static, RustGisApp>, text: &str) -> bool {
 }
 
 fn counts(h: &Harness<'static, RustGisApp>) -> bool {
-    h.query_by_label_contains("rows shown").is_some()
+    h.query_by_label_contains("shown").is_some()
 }
 
 #[test]
@@ -121,6 +121,18 @@ fn a_table_with_no_rows_to_begin_with_says_neither() {
     h.get_by_label("Selected only").click();
     h.run_steps(3);
     assert!(!counts(&h) && !shows(&h, NONE));
+}
+
+#[test]
+fn one_row_is_counted_in_the_singular() {
+    let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+    let id = app.session.map_mut().add_dataset(parcels(&["Only lot"]));
+    app.session.table_layer = Some(id);
+    let mut h = table(app, 1400.0);
+    filtered(&mut h, "lot");
+    assert!(shows(&h, "1 of 1 row shown"));
+    filtered(&mut h, "zzz");
+    assert!(shows(&h, "0 of 1 row shown") && shows(&h, NONE));
 }
 
 #[test]
@@ -212,5 +224,12 @@ fn a_filter_that_leaves_nothing_doesnt_shrink_the_panel() {
     for text in ["Lot 19", "zzz", ""] {
         filtered(&mut h, text);
         assert_eq!(filter_box(&h), before, "{text:?}");
+    }
+    // Selected only, with nothing selected, then off again.
+    for left in [true, false] {
+        h.get_by_label("Selected only").click();
+        h.run_steps(3);
+        assert_eq!(shows(&h, NONE), left);
+        assert_eq!(filter_box(&h), before, "Selected only {left}");
     }
 }

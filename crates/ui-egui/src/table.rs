@@ -338,7 +338,12 @@ fn shown_count(
     }
     let shown = RowOrder::displayed(&mut state.row_order, ds, state.sort, &state.filter, state.selected_only.then_some(selection))
         .map_or(total, <[usize]>::len);
-    let note = crate::i18n::fmt("{n} of {total} rows shown", &[("n", &shown.to_string()), ("total", &total.to_string())]);
+    let (n, all) = (shown.to_string(), total.to_string());
+    let args = [("n", n.as_str()), ("total", all.as_str())];
+    let note = match total {
+        1 => crate::i18n::fmt("{n} of 1 row shown", &args),
+        _ => crate::i18n::fmt("{n} of {total} rows shown", &args),
+    };
     let count = ui.label(egui::RichText::new(note).size(11.5).color(t.text_dim));
     if reveal {
         // Both where they fit; the box alone where they don't.
@@ -517,6 +522,7 @@ impl TableState {
         self.views.insert(ViewKey::Layer(layer_instance), ColumnView::default());
     }
 
+    /// Fills the Filter rows box, for a test outside the table's module.
     pub(crate) fn seed_filter_for_tests(&mut self, text: &str) {
         self.filter = text.into();
     }
