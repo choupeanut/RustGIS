@@ -199,6 +199,7 @@ impl ArchiveBatch {
                                 | "topology.validate"
                                 | "edit.previewShapeConversion"
                                 | "raster.imageGrid"
+                                | "raster.scaled"
                                 | "layer.sizeBy"
                                 | "analysis.route"
                                 | "labels.convert"
@@ -827,6 +828,42 @@ mod identify_tests {
             assert!(text.contains("19.25") && text.contains("42.5") && text.contains("91.75"), "{text}");
             assert!(!text.contains("pending"));
         }
+    }
+
+    /// `raster.scaled` reads the whole raster again (#3954): an MCP call waits for that read, made
+    /// off the window's thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn mcp_switching_raster_units_waits_for_its_read() {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aeti.tif");
+        let gt = GeoTransform { origin_x: 10., origin_y: 46., pixel_width: 1., pixel_height: -1. };
+        let raster = Raster::new("aeti", 1, 1, vec![vec![28.]], gt, Crs::LonLat, None, ColorHint::Gray, "Int16").unwrap();
+        std::fs::write(&path, geotiff::write(&raster, 0).unwrap()).unwrap();
+        let sidecar = r#"<PAMDataset><PAMRasterBand band="1"><Scale>0.1</Scale></PAMRasterBand></PAMDataset>"#;
+        std::fs::write(dir.path().join("aeti.tif.aux.xml"), sidecar).unwrap();
+        let mut s = Session::new(rustgis_engine::Project::default());
+        s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+        let shown = |s: &Session| s.map().layers[0].raster.as_ref().unwrap().data.as_ref().unwrap().in_physical_units;
+        let mut server = Server::new(true);
+        server.full_access = true;
+        let scope = server.scope(&s);
+        let message = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "name":"run_command","arguments":{"command":"raster.scaled","params":{"layer":"aeti"}}
+        }})
+        .to_string();
+        let ArchiveStep::Read(mut batch) = server.start_archive_batch(&mut s, &message, scope, vec![], "units") else {
+            panic!("the raster read must wait")
+        };
+        assert!(shown(&s));
+        let read = batch.take_read().unwrap().run(&rustgis_engine::analysis::control::Control::new()).unwrap();
+        batch.begin_landing(&mut s);
+        let result = rustgis_engine::cmd::reads::read_land(&mut s, read);
+        let ArchiveStep::Done(Some(reply), _) = batch.finish(&mut s, result) else { panic!("missing reply") };
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        assert!(!shown(&s));
     }
 
     /// A table edit is not read as a surface read, whether its parameters come as an object or as

@@ -1225,16 +1225,20 @@ impl RasterLayer {
     }
 
     /// The other units its values can be read again in ([`RasterLayer::read_scaled`], `true`:
-    /// physical), `None` when there is nothing to switch: unread, no scale or offset, or a
-    /// GeoPackage's (#3954).
+    /// physical), `None` when there is nothing to switch: unread, no scale or offset that can be
+    /// applied, or a GeoPackage's (#3954). `None` too in the browser for a file read in place,
+    /// whose new read couldn't be checked before it replaced this one.
     pub fn other_units(&self) -> Option<bool> {
         let data = self.data.as_ref().filter(|_| !self.reads_geopackage())?;
-        if data.in_physical_units { Some(false) } else { (!data.pending_scales().is_empty()).then_some(true) }
+        if cfg!(target_arch = "wasm32") && self.reads_in_place() {
+            return None;
+        }
+        if data.in_physical_units { Some(false) } else { data.applicable_scales().iter().any(Option::is_some).then_some(true) }
     }
 
     /// The layer read again from its source with its bands' scales and offsets applied or not
     /// ([`RasterLayer::scaled`], #3954), this one left as it was. Waited for natively, a download
-    /// too; in the browser one read by its address lands as the map draws.
+    /// too; in the browser one read by its address has no pixels yet, and lands as the map draws.
     pub fn read_scaled(&self, scaled: bool) -> Result<RasterLayer, String> {
         let mut layer = self.clone().with_scaled(scaled);
         layer.reset_replacement_read();

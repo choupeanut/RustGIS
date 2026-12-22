@@ -332,6 +332,9 @@ impl UnitsRead {
     }
 }
 
+/// The read made ahead for `raster.scaled`: `None` when there was nothing to read as it was asked.
+type ReadAheadUnits = Option<Result<(UnitsRead, RasterLayer), String>>;
+
 /// What `raster.scaled` has to do: read the layer again, or nothing, and why.
 enum Units {
     Read(UnitsRead),
@@ -350,8 +353,8 @@ fn units_plan(s: &Session, p: &Value) -> Result<Units, String> {
     let refused = || data.lost.iter().any(|n| n.loss == Some(rustgis_data::loss::LossCode::DroppedScale));
     let why = if shown && !to && layer.reads_geopackage() {
         "{name}: a GeoPackage coverage's scale and offset are always applied, so nothing changed"
-    } else if !shown && data.pending_scales().is_empty() {
-        if refused() {
+    } else if !shown && !data.applicable_scales().iter().any(Option::is_some) {
+        if refused() || data.pending_scales().iter().any(Option::is_some) {
             "{name}: no band has a scale or offset that can be switched, so nothing changed"
         } else {
             "{name}: no band has a scale or offset to switch, so nothing changed"
@@ -366,14 +369,16 @@ fn units_plan(s: &Session, p: &Value) -> Result<Units, String> {
     Ok(Units::Left { id, scaled: shown, why: NoticeText::format(why, [("name", l.name.clone().into())]) })
 }
 
-/// Reads ahead only what `raster.scaled` will install: a refusal or nothing to do is its to say.
+/// Reads ahead only what `raster.scaled` will install: a refusal or nothing to do is its to say,
+/// kept as such so that a run queued meanwhile doesn't read as it lands, on the window's thread.
 #[cfg(not(target_arch = "wasm32"))]
 fn prepare_units(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
-    let work = match units_plan(s, p) {
-        Ok(Units::Read(plan)) => Some(super::reads::ahead("Read Raster Values", "raster.scaled".into(), move || plan.read())),
-        _ => None,
-    };
-    Ok(work.into())
+    use super::reads::{Preparation, Ready, ahead};
+    let key = "raster.scaled".to_string();
+    Ok(match units_plan(s, p) {
+        Ok(Units::Read(plan)) => Some(ahead("Read Raster Values", key, move || Some(plan.read()))).into(),
+        _ => Preparation { ready: Some(Ready { key, value: Box::new(ReadAheadUnits::None) }), ..Preparation::default() },
+    })
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -393,11 +398,21 @@ fn keep_no_step(s: &mut Session) {
     }
 }
 
+/// The pixels of the layer read again. In the browser a read by address lands after the command,
+/// too late to check, and the raster shown would be gone if it failed: not installed.
+pub(crate) fn units_pixels(name: &str, new: &RasterLayer) -> Result<Arc<Raster>, String> {
+    new.data.clone().ok_or_else(|| {
+        format!(
+            "{name}: the web app can't check this raster's address before replacing it, so the layer was not changed: add it again with \"scaled\" set"
+        )
+    })
+}
+
 /// Reads a raster layer again with its bands' scales and offsets applied, or as stored (#3954),
 /// its style kept. The read is as large as adding the layer, made ahead on the desktop.
 fn scaled_units(s: &mut Session, p: &Value) -> CmdResult {
     // Taken whatever the target now is: a stale read must not become a second read here.
-    let prepared = super::reads::take::<Result<(UnitsRead, RasterLayer), String>>(s, "raster.scaled");
+    let prepared = super::reads::take::<ReadAheadUnits>(s, "raster.scaled");
     let plan = match units_plan(s, p)? {
         Units::Read(plan) => plan,
         Units::Left { id, scaled, why } => {
@@ -408,7 +423,14 @@ fn scaled_units(s: &mut Session, p: &Value) -> CmdResult {
     };
     let (id, instance, data, to) = (plan.id, plan.instance, plan.prior.clone(), plan.to);
     let (read, mut new) = match prepared {
-        Some(done) => done?,
+        Some(Some(done)) => done?,
+        // Nothing was to be read when this was asked (queued behind another switch): the read
+        // is not made here, on the window's thread.
+        Some(None) => {
+            let name = &s.map().layer(id).ok_or("no such layer")?.name;
+            return Err(format!("{name}: the layer changed since this was asked; run the command again"));
+        }
+        // Not read ahead: a script or the command line.
         None => plan.read()?,
     };
     let l = s.map().layer(id).ok_or("no such layer")?;
@@ -417,34 +439,37 @@ fn scaled_units(s: &mut Session, p: &Value) -> CmdResult {
         return Err(format!("{name}: the layer changed while it was read; run the command again"));
     }
     let style = l.raster.as_ref().ok_or("no such layer")?.style.clone();
-    // In the browser a layer read by its address has no pixels yet: nothing to check.
-    if let Some(pixels) = new.data.clone() {
-        let switched = if to { pixels.in_physical_units } else { !pixels.pending_scales().is_empty() };
-        if !switched {
-            let refused: Vec<_> =
-                pixels.lost.iter().filter(|n| to && n.loss == Some(rustgis_data::loss::LossCode::DroppedScale)).cloned().collect();
-            if refused.is_empty() {
-                return Err(format!("{name}: read again, its source gives no scale or offset, so the layer was not changed"));
-            }
-            for note in refused {
-                s.say(note.prefixed(&name));
-            }
-            keep_no_step(s);
-            return Ok(json!({"layer": id, "scaled": !to, "changed": false}));
+    let pixels = units_pixels(&name, &new)?;
+    // Switched to stored values, there must be a scale to come back by.
+    let switched = if to { pixels.in_physical_units } else { pixels.applicable_scales().iter().any(Option::is_some) };
+    if !switched {
+        let refused: Vec<_> =
+            pixels.lost.iter().filter(|n| to && n.loss == Some(rustgis_data::loss::LossCode::DroppedScale)).cloned().collect();
+        if refused.is_empty() {
+            return Err(format!("{name}: read again, its source gives no scale or offset, so the layer was not changed"));
         }
-        // The project keeps a file without what stood beside it: read again, an upload or a zip
-        // member misses the sidecar that overrode the file's own scale, and gives other values.
-        let (before, after) = if to {
-            (data.applicable_scales(), pixels.applied_scales.clone())
-        } else {
-            (data.applied_scales.clone(), pixels.applicable_scales())
-        };
-        if new.embedded.is_some() && !same_scales(&before, &after) {
-            return Err(format!("{name}: read again, its source gives another scale or offset than before, so the layer was not changed"));
+        for note in refused {
+            s.say(note.prefixed(&name));
         }
-        new.validate_replacement(&pixels, &name)?;
+        keep_no_step(s);
+        return Ok(json!({"layer": id, "scaled": !to, "changed": false}));
     }
-    let landed = new.data.is_some();
+    // The project keeps a file without what stood beside it: read again, an upload or a zip
+    // member misses the sidecar that overrode the file's own scale, and gives other values.
+    let (before, after) = if to {
+        (data.applicable_scales(), pixels.applied_scales.clone())
+    } else {
+        (data.applied_scales.clone(), pixels.applicable_scales())
+    };
+    if new.embedded.is_some() && !same_scales(&before, &after) {
+        return Err(format!("{name}: read again, its source gives another scale or offset than before, so the layer was not changed"));
+    }
+    // The style kept is the one checked: the read repaired its own copy's to fit.
+    s.map().layer(id).and_then(|l| l.raster.as_ref()).ok_or("no such layer")?.validate_replacement(&pixels, &name)?;
+    let drawing = s.map().projection == rustgis_map::Projection::Engineering;
+    if let Some(why) = super::navigate::raster_kind_refused(drawing, &name, &new) {
+        return Err(why);
+    }
     let names_values = style.names_values();
     new.style = style;
     read_notices(s, &name, &mut new, None);
@@ -454,13 +479,7 @@ fn scaled_units(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(old) = old {
         s.settle_replaced_raster(old, "read again in other units before it landed");
     }
-    // In the browser a read by address is still under way.
-    let showing = match (landed, to) {
-        (true, true) => "{name}: showing physical units",
-        (true, false) => "{name}: showing stored values",
-        (false, true) => "{name}: reading it again in physical units",
-        (false, false) => "{name}: reading it again as stored values",
-    };
+    let showing = if to { "{name}: showing physical units" } else { "{name}: showing stored values" };
     s.notify_text(NoticeText::format(showing, [("name", name.clone().into())]), false);
     if names_values {
         let kept =
