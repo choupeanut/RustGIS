@@ -501,8 +501,8 @@ raster.enhance layer? brightness? contrast? gamma?
 raster.function layer function units? method? band? expression? resampling? ranges? value? keep? nir? red? azimuth? altitude? zFactor? target? name? ran?
 raster.functionChain layer steps name? ran?
 raster.gcpFit points transform? compare? leaveOneOut?
-raster.gcpRead text format?
-raster.gcpWrite points crs format transform? target?
+raster.gcpRead text format? offset? limit?
+raster.gcpWrite points crs format transform? target? offset? limit?
 raster.georeference layer points? extent? transform? pointsCrs? crs? resampling? cellSize? name? path?
 raster.imageGrid layer?
 raster.index layer index red? green? blue? nir? swir? name? ran?
@@ -571,7 +571,7 @@ service.refresh group? layer? text? documents? responses? connection? anonymous?
 share.analyzeGeoLens layer? connection item? asNew?
 share.dataStore name? path? remove?
 share.export3d layer? path heightField? height? zScale?
-share.exportLayer layer? path crs? mode? tableName?
+share.exportLayer layer? path crs? mode? tableName? geoparquet? covering? spatialOrder?
 share.exportMap path width? height? dpi? fit? cog?
 share.exportRaster layer? path band? cog? dataType? noData? tiles? bbox? zoom?
 share.exportTable table path mode? tableName? sort? limit?

@@ -576,6 +576,9 @@ pub const SHORTCUT_FILE_MAX_BYTES: usize = keymap::MAX_PREF_BYTES + keymap::MAX_
 /// Tools pane's file parameter, not onto the map.
 pub const TOOL_FILE_PICK: &str = "\u{1}toolfile:";
 
+// The options of a GeoParquet export (`share.exportLayer`) that Export Features passes on.
+use rustgis_engine::cmd::share::PARQUET_KEYS;
+
 /// The preference the default raster style (`raster.setDefaultStyle`) is kept under.
 const RASTER_DEFAULTS_PREF: &str = "raster_default_style";
 /// The preference holding the favourite arrangement of publication layouts (`layout.arrangement`).
@@ -3070,9 +3073,11 @@ impl RustGisApp {
                 }
             }
         }
-        // The GPU map backend: RUSTGIS_GPU forces it on, else the saved preference.
-        self.map.gpu_enabled = std::env::var_os("RUSTGIS_GPU").is_some()
-            || self.services.load_pref.as_ref().and_then(|load| load("ui.map.gpu")).as_deref() == Some("1");
+        // The GPU map backend: RUSTGIS_GPU forces it on, else the saved preference. Saved off, the
+        // user turned the GPU off; never saved, the map is on the CPU but the GPU isn't turned off.
+        let gpu = self.services.load_pref.as_ref().and_then(|load| load("ui.map.gpu"));
+        self.map.gpu_enabled = std::env::var_os("RUSTGIS_GPU").is_some() || gpu.as_deref() == Some("1");
+        self.map.gpu_turned_off = !self.map.gpu_enabled && gpu.as_deref() == Some("0");
         if let Some(m) = self.services.load_pref.as_ref().and_then(|load| load("ribbon_minimized")) {
             self.ui.ribbon_minimized = m == "true";
         }
@@ -5039,7 +5044,7 @@ impl RustGisApp {
     /// status-bar badge shows), for a shell's own badge ([`RustGisApp::chrome`]). Called each
     /// frame, as that badge is, so the list's Resolved group sees what was fixed.
     pub fn needs_attention_count(&mut self) -> usize {
-        self.ui.resolved_attention.observe(&self.session)
+        diagnosticlog::observe(self)
     }
 
     /// The badge's words for `count` rows that need attention.
@@ -5051,6 +5056,30 @@ impl RustGisApp {
     /// least `finger` points on a side, and no action that opens a pane the shell doesn't draw.
     pub fn needs_attention_sheet(&mut self, ui: &mut egui::Ui, finger: f32) {
         diagnosticlog::sheet(self, ui, finger);
+    }
+
+    /// Opens the reason form of the Exclude on the geometry row of the active map's layer named
+    /// `layer`, as its Exclude… does: for the phone's layout check.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn open_exclude_form(&mut self, layer: &str) {
+        // A project just opened clears the forms of the one before it as it is first seen.
+        self.ui.resolved_attention.observe(&self.session);
+        if let Some(layer) = self.session.map().layer_by_name(layer) {
+            self.ui.resolved_attention.excluding =
+                Some(diagnosticlog::Excluding::new(layer.instance_id(), diagnosticlog::ExcludeTarget::Row));
+        }
+    }
+
+    /// Whether an Exclude is asking for its reason: for the phone's layout check.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn exclude_form_open(&self) -> bool {
+        self.ui.resolved_attention.excluding.is_some()
+    }
+
+    /// Takes what the system's text field sent back for the reason of an Exclude in
+    /// [`Self::needs_attention_sheet`], and gives back the rest.
+    pub fn take_typed_reason(&mut self, typed: Vec<rustgis_engine::platform::Typed>) -> Vec<rustgis_engine::platform::Typed> {
+        diagnosticlog::take_typed(self, typed)
     }
 
     /// Whether this shell opens files by path (the desktop app; the web app picks them in the
@@ -7084,6 +7113,7 @@ impl RustGisApp {
             }
             "ui.map.gpu" => {
                 self.map.gpu_enabled = p.get("on").and_then(Value::as_bool).unwrap_or(!self.map.gpu_enabled);
+                self.map.gpu_turned_off = !self.map.gpu_enabled;
                 // `"remember": false` turns it on or off for this visit only (a `?gpu` link).
                 if p.get("remember").and_then(Value::as_bool) != Some(false) {
                     self.save_pref("ui.map.gpu", if self.map.gpu_enabled { "1" } else { "0" });
@@ -8471,9 +8501,19 @@ impl RustGisApp {
                 // A Shapefile is downloaded as a zip containing all its component files.
                 let ext = p.get("format").and_then(Value::as_str).unwrap_or("geojson").to_ascii_lowercase();
                 rustgis_engine::cmd::share::gpkg_table(p, &ext)?;
+                rustgis_engine::cmd::share::parquet_layout(p, &ext)?;
+                if table {
+                    rustgis_engine::cmd::share::refuse_parquet_keys_for_table(p)?;
+                }
                 let name = self.export_file_name(id, if ext == "shp" { "zip" } else { &ext }, table, annotation_export)?;
                 let (command, target) = if table { ("share.exportTable", "table") } else { ("share.exportLayer", "layer") };
-                return self.run_offering(command, &name, json!({target: id}), None);
+                let mut args = json!({target: id});
+                for key in PARQUET_KEYS {
+                    if let Some(v) = p.get(key).filter(|v| !v.is_null()) {
+                        args[key] = v.clone();
+                    }
+                }
+                return self.run_offering(command, &name, args, None);
             }
             "ui.exportRaster" if self.services.download.is_some() => {
                 // The web app: encode once and download. A tile layer is fetched on a thread of
@@ -8601,6 +8641,10 @@ impl RustGisApp {
                 // Into a GeoPackage that exists: picked to open, as it is kept, not replaced.
                 // Checked as the command checks them, before a file is asked for; then passed on.
                 let gpkg = rustgis_engine::cmd::share::gpkg_table(p, &ext)?;
+                rustgis_engine::cmd::share::parquet_layout(p, &ext)?;
+                if table {
+                    rustgis_engine::cmd::share::refuse_parquet_keys_for_table(p)?;
+                }
                 let id = if table { self.export_table_target(p)? } else { self.export_target(p)? };
                 let name = self.export_file_name(id, &ext, table, annotation_export)?;
                 let opened = self.session.opened;
@@ -8627,7 +8671,13 @@ impl RustGisApp {
                     self.dialogs.export_request = Some(request);
                     (self.dialogs.opened, name, request)
                 });
-                let base = json!({"mode": p.get("mode").cloned(), "tableName": p.get("tableName").cloned()});
+                let base = json!({
+                    "mode": p.get("mode").cloned(),
+                    "tableName": p.get("tableName").cloned(),
+                    "geoparquet": p.get("geoparquet").cloned(),
+                    "covering": p.get("covering").cloned(),
+                    "spatialOrder": p.get("spatialOrder").cloned(),
+                });
                 if gpkg.mode != rustgis_engine::data::io::GpkgMode::NewFile {
                     let base = base.clone();
                     let owner = owner.clone();
@@ -8644,7 +8694,7 @@ impl RustGisApp {
                         }
                         let mut args = json!({"path": path});
                         args[target_key] = json!(id);
-                        for key in ["mode", "tableName"] {
+                        for key in ["mode", "tableName"].into_iter().chain(PARQUET_KEYS) {
                             if let Some(v) = base.get(key).filter(|v| !v.is_null()) {
                                 args[key] = v.clone();
                             }
@@ -8670,7 +8720,7 @@ impl RustGisApp {
                     let path = if typed { path } else { format!("{path}.{ext_for_path}") };
                     let mut args = json!({"path": path});
                     args[target_key] = json!(id);
-                    for key in ["mode", "tableName"] {
+                    for key in ["mode", "tableName"].into_iter().chain(PARQUET_KEYS) {
                         if let Some(v) = base.get(key).filter(|v| !v.is_null()) {
                             args[key] = v.clone();
                         }
@@ -9125,8 +9175,12 @@ impl RustGisApp {
                     // A Parquet table: read by range once the probe lands, with only the columns
                     // asked for (#3539).
                     let (table, tables) = (std::sync::Arc::downgrade(&slot), self.ui.probed_tables.clone());
-                    rustgis_engine::data::source::open_url(
+                    // A GeoParquet in the system given it, so one it declares that RustGIS refuses
+                    // doesn't stop it; a system that can't be read is left to the command to refuse.
+                    let crs = rustgis_engine::cmd::layer::given_parquet_crs(p, url).ok().flatten();
+                    rustgis_engine::data::source::open_url_in(
                         &address,
+                        crs,
                         Box::new(move |r| match r {
                             Ok(_) => tell(Ok(true)),
                             Err(e) if own_words(&e.to_string()).contains(parquet::TABLE_BY_ADDRESS) => {
@@ -9654,9 +9708,27 @@ impl RustGisApp {
         area: Option<rustgis_engine::geom::Extent>,
     ) -> Result<Value, String> {
         use rustgis_engine::data::source::remote;
-        let fields = rustgis_engine::cmd::layer::chosen_fields(&params)?;
-        // A GeoParquet's nested columns, read as fields of the features in a box.
-        let columns = rustgis_engine::cmd::layer::chosen_columns(&params)?.unwrap_or_default();
+        let session = &mut self.session;
+        let parsed = (|| {
+            let fields = rustgis_engine::cmd::layer::chosen_fields(&params)?;
+            // A GeoParquet's nested columns, read as fields of the features in a box.
+            let columns = rustgis_engine::cmd::layer::chosen_columns(&params)?.unwrap_or_default();
+            // A GeoParquet's coordinates read in the system given, whatever the file declares; a
+            // Parquet table has none, and ignores it (said when it lands).
+            let crs = match area {
+                Some(_) => rustgis_engine::cmd::layer::said_parquet_crs(session, &params, &url)?,
+                None => None,
+            };
+            Ok::<_, String>((fields, columns, crs))
+        })();
+        // Refused before it starts, the download claimed for it is ended, not left pending.
+        let (fields, columns, crs) = match parsed {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                self.session.download_failed(id);
+                return Err(e);
+            }
+        };
         // No "Reading" notice here: its probe gave one already.
         let slot: Slot<TableReadResult> = Slot::default();
         let land = slot.clone();
@@ -9686,6 +9758,7 @@ impl RustGisApp {
                         extent,
                         filter,
                         columns,
+                        crs,
                         Box::new(move |r| {
                             if anonymous {
                                 remote::forget_file(&fetched);
@@ -9767,6 +9840,9 @@ impl RustGisApp {
                     continue;
                 }
                 Ok(Some((dataset, report))) => {
+                    if !area {
+                        rustgis_engine::cmd::layer::parquet_table_crs_ignored(&mut self.session, &params, &url);
+                    }
                     let prev = self.ui.landing_download_recording.replace(owner);
                     self.add_landed_read(serviceui::Landed { id, url, params, origin }, dataset, report);
                     self.ui.landing_download_recording = prev;
@@ -11057,6 +11133,14 @@ impl RustGisApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
         dialogs::follow_point(self);
+        // With the File menu's backstage open no view is drawn: once the card has run out of
+        // memory, the map's GPU resources go now, not when the map is next shown. Every view
+        // looks itself (`mapview::show`, after the status bar): looked at here first, a click on
+        // the status bar's GPU switch in that frame would undo the switch to the CPU. The phone,
+        // which has no such switch, looks here too.
+        if self.ui.backstage || self.chrome.is_some() {
+            mapview::leave_gpu_if_out_of_memory(self);
+        }
         if self.ui.backstage {
             holdwatch::step(self, || tl_raw!("File menu"), |app| backstage::show(app, ui));
         } else if let Some(chrome) = self.chrome {
@@ -15526,6 +15610,10 @@ mod download_service_tests {
             assert!(app.run("ui.exportTable", json!({"table": table, "format": format})).is_err(), "{table}.{format}");
             assert!(taken.lock().unwrap().is_empty(), "{table}.{format}");
         }
+        // A table is written as plain Parquet: the GeoParquet options are refused, not dropped.
+        let e = app.run("ui.exportTable", json!({"table": "Totals", "format": "parquet", "geoparquet": "2.0"})).unwrap_err();
+        assert!(e.contains("a table is written as plain Parquet"), "{e}");
+        assert!(taken.lock().unwrap().is_empty());
         // Contents other than those the dialog was opened on, and no table at all.
         let e = app.run("ui.exportTable", json!({"table": "Totals", "format": "csv", "instance": 0})).unwrap_err();
         assert!(e.contains("is gone"), "{e}");
