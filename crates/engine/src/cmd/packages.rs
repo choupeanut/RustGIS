@@ -689,9 +689,10 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> CmdResult {
             }
             _ => super::layer::add_data_file(s, &params),
         };
+        let began = s.project.active_map;
         match super::reads::placing(s, ready, add) {
             Ok(result) => {
-                landed.extend(super::layer::landed_layers(s, s.project.active_map, &result));
+                landed.extend(super::layer::landed_layers(s, began, &result));
                 let mut entry = json!({"item": item, "result": result});
                 if let Some(layer) = ps(&params, "layer").filter(|l| !l.trim().is_empty()) {
                     entry["layer"] = json!(layer);

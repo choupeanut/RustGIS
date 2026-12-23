@@ -2888,10 +2888,12 @@ fn catalog_item(item: &rustgis_data::filegdb::CatalogItem) -> Value {
 type DatasetLayers = (String, usize, Vec<u32>);
 
 /// The layers `result` added, each with its map: those of its `"layers"` (or its `"layer"`) are on
-/// map `here`, and each of its `"onOtherMaps"` on the map it names (a local engineering drawing's
-/// layers and the others land apart, #1971). Layer ids are each map's.
+/// the map in view, and each of its `"onOtherMaps"` on the map it names (a local engineering
+/// drawing's layers and the others land apart, #1971). Layer ids are each map's. `began` is the map
+/// that was in view when the add started.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn landed_layers(s: &Session, here: usize, result: &Value) -> Vec<(usize, u32)> {
+pub(crate) fn landed_layers(s: &Session, began: usize, result: &Value) -> Vec<(usize, u32)> {
+    let here = s.project.active_map;
     let id = |v: &Value| v.as_u64().and_then(|id| u32::try_from(id).ok());
     let in_view: Vec<&Value> = match result.get("layers").and_then(Value::as_array) {
         Some(ids) => ids.iter().collect(),
@@ -2899,7 +2901,11 @@ pub(crate) fn landed_layers(s: &Session, here: usize, result: &Value) -> Vec<(us
     };
     let elsewhere = result.get("onOtherMaps").and_then(Value::as_array).into_iter().flatten().filter_map(|other| {
         let map = other.get("map")?.as_str()?;
-        Some((s.project.maps.iter().position(|m| m.name == map)?, id(other.get("layer")?)?))
+        // An add puts layers only on the map it began on and on maps it makes, whose names no
+        // other map has. A file can hold two maps of one name, so the first of it isn't taken.
+        let named = |m: &rustgis_map::Map| m.name == map;
+        let at = if s.project.maps.get(began).is_some_and(named) { began } else { s.project.maps.iter().position(named)? };
+        Some((at, id(other.get("layer")?)?))
     });
     in_view.into_iter().filter_map(id).map(|id| (here, id)).chain(elsewhere).collect()
 }
@@ -3063,9 +3069,10 @@ pub(crate) fn add_geodatabase_with(
     // A name given goes to the first layer added, so to the first part that adds one.
     let mut params = p.clone();
     for (home, reads) in parts {
+        let began = s.project.active_map;
         match add_reads(s, &params, path, reads, Vec::new(), None) {
             Ok(r) => {
-                let landed = landed_layers(s, s.project.active_map, &r);
+                let landed = landed_layers(s, began, &r);
                 note_dataset_layers(&mut grouped, home, &landed);
                 added.extend(landed);
                 results.push(r);
@@ -3095,9 +3102,10 @@ pub(crate) fn add_geodatabase_with(
         }
         // The name as notices show it: a table's name is the file's, and may hold control characters.
         let shown = rustgis_data::loss::shown(&table);
+        let began = s.project.active_map;
         match gdal.then(|| add_gdal(s, &q, path)) {
             Some(Ok(r)) => {
-                let landed = landed_layers(s, s.project.active_map, &r);
+                let landed = landed_layers(s, began, &r);
                 note_dataset_layers(&mut grouped, dataset_of(&table), &landed);
                 added.extend(landed);
                 results.push(r);
@@ -3152,6 +3160,7 @@ pub(crate) fn add_geodatabase_with(
                     o.insert("layer".into(), json!(raster_name));
                     o.remove("name");
                 }
+                let began = s.project.active_map;
                 let res = match ready.remove(raster_name) {
                     Some(Ok((c, r))) => super::raster::add_gdal_read(s, &q, path, physical, c, r),
                     Some(Err(e)) => Err(e),
@@ -3159,7 +3168,7 @@ pub(crate) fn add_geodatabase_with(
                 };
                 match res {
                     Ok(r) => {
-                        added.extend(landed_layers(s, s.project.active_map, &r));
+                        added.extend(landed_layers(s, began, &r));
                         results.push(r);
                     }
                     Err(e) => {
@@ -16262,6 +16271,47 @@ mod geodatabase_tests {
             assert_eq!(landed_names(&s, &out), ["pipes", "roads", "wells", "yard"], "{out}");
             assert_eq!(out["layer"], out["layers"][0], "{out}");
         }
+    }
+
+    /// A project file can hold two maps of one name: a feature dataset's group still goes on the
+    /// map its layers landed on, not on the first of that name (#4514).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn filegdb_groups_go_on_the_map_landed_on_among_maps_of_one_name() {
+        use crate::Session;
+        use serde_json::json;
+        const ITEMS: &[[&str; 4]] = &[
+            ["Mixed", "\\Mixed", "", "<DEFeatureDataset/>"],
+            ["roads", "\\Mixed\\roads", "", "<DEFeatureClassInfo/>"],
+            ["yard", "\\Mixed\\yard", "", "<DEFeatureClassInfo/>"],
+        ];
+        let dir = Dir(std::env::temp_dir().join(format!("rustgis-gdb-twins-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let gdb = dir.0.join("twins.gdb");
+        write_test_gdb(
+            &gdb,
+            &[
+                ("GDB_Items", TestGdbTable::Items(ITEMS)),
+                ("roads", TestGdbTable::Point(8.5, 47.4)),
+                ("yard", TestGdbTable::LocalPoint(10.0, 20.0)),
+            ],
+        )
+        .unwrap();
+        let mut s = Session::new(crate::Project::default());
+        let twin = rustgis_map::Map::new(s.map().name.clone());
+        s.project.maps.push(twin);
+        s.project.active_map = 1;
+        let out = s.run("layer.addData", &json!({"path": gdb.display().to_string()})).unwrap();
+        let grouped: Vec<(usize, Vec<&str>)> = s
+            .project
+            .maps
+            .iter()
+            .enumerate()
+            .flat_map(|(i, m)| {
+                m.groups.iter().map(move |g| (i, g.children.iter().filter_map(|id| m.layer(*id).map(|l| l.name.as_str())).collect()))
+            })
+            .collect();
+        assert_eq!(grouped, [(1, vec!["roads"]), (2, vec!["yard"])], "{out}");
     }
 
     /// A feature dataset's group past the map's limit, and a dataset name too long for a group,
