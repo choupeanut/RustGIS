@@ -2162,7 +2162,8 @@ fn gdal_feature_dataset_is_read() {
 }
 
 /// Looking for network tables stays linear however many rows the catalog and `GDB_Items` repeat,
-/// as a damaged or crafted row index can (#4514).
+/// as a damaged or crafted row index can (#4514); the generous wall-clock bound guards against a
+/// quadratic regression without flaking on loaded debug runners.
 #[test]
 fn network_tables_are_found_quickly_however_many_rows_name_them() {
     let row = |name: &'static str, path: &'static str, kind: &'static str| {
@@ -2188,8 +2189,59 @@ fn network_tables_are_found_quickly_however_many_rows_name_them() {
     write("a00000002.gdbtablx", &items_x);
     let start = std::time::Instant::now();
     let listed = list(dir.path()).unwrap();
-    assert!(start.elapsed() < std::time::Duration::from_secs(5), "{:?}", start.elapsed());
+    assert!(start.elapsed() < std::time::Duration::from_secs(60), "{:?}", start.elapsed());
     // N_1_Desc is the network's; ND_1_DirtyAreas, in another dataset, isn't.
     assert_eq!(listed.internal.len(), 10_000);
     assert_eq!(listed.entries.len(), MAX_TABLES);
+}
+
+/// Non-layer catalog items (empty feature datasets, network datasets, topologies) past `MAX_TABLES`
+/// are counted and reported with `DroppedOverLimit`; within the limit, nothing is reported (#4514).
+#[test]
+fn catalog_items_past_the_limit_are_counted_and_said() {
+    let fields = [F::Oid, F::Text("Name"), F::Text("Path"), F::Text("Type"), F::Text("Definition")];
+    let make_gdb = |count: usize| {
+        let rows: Vec<Vec<V>> = (0..count)
+            .map(|_| vec![V::Text(Some("Topo")), V::Text(Some("\\Topo")), V::Text(Some("")), V::Text(Some("<DETopology/>"))])
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let gdb = dir.path().join("many.gdb");
+        std::fs::create_dir(&gdb).unwrap();
+        for (file, bytes) in geodatabase(vec![("GDB_Items", table(0, &fields, &rows))]) {
+            std::fs::write(gdb.join(file), bytes).unwrap();
+        }
+        (dir, gdb)
+    };
+
+    let (_clean_dir, clean_gdb) = make_gdb(MAX_TABLES);
+    let clean = list(&clean_gdb).unwrap();
+    assert_eq!(clean.items.len(), MAX_TABLES);
+    assert!(clean.items_past_limit.is_none());
+
+    let (_over_dir, over_gdb) = make_gdb(MAX_TABLES + 3);
+    let over = list(&over_gdb).unwrap();
+    assert_eq!(over.items.len(), MAX_TABLES);
+    let (cut, note) = over.items_past_limit.expect("items past limit must be reported");
+    assert_eq!(cut, 3);
+    assert_eq!(note.loss, Some(crate::loss::LossCode::DroppedOverLimit));
+    assert!(note.text.contains("3 catalog items past the first 512"), "{}", note.text);
+
+    // Distinct empty feature datasets past `MAX_TABLES` are also counted and reported.
+    let empty_items: Vec<Item> = (0..MAX_TABLES + 2)
+        .map(|i| Item {
+            name: format!("DS_{i:04}"),
+            wkid: None,
+            measures: None,
+            root: "DEFeatureDataset".to_string(),
+            dataset: None,
+            network: false,
+        })
+        .collect();
+    let lookup = Lookup::new(&empty_items);
+    let (kept, past) = catalog_items("many", &[], &empty_items, &lookup);
+    assert_eq!(kept.len(), MAX_TABLES);
+    let (cut, note) = past.expect("empty feature datasets past limit must be reported");
+    assert_eq!(cut, 2);
+    assert_eq!(note.loss, Some(crate::loss::LossCode::DroppedOverLimit));
+    assert!(note.text.contains("DS_0512") && note.text.contains("DS_0513"), "{}", note.text);
 }

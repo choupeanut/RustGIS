@@ -114,6 +114,9 @@ pub struct Listing {
     /// What the item definitions say of the geodatabase's contents: its feature datasets, the
     /// entries listed that they define, then its network datasets and topologies.
     pub items: Vec<CatalogItem>,
+    /// Non-layer items (empty feature datasets, network datasets, topologies) past [`MAX_TABLES`]
+    /// left out of `items`, with the note that says them.
+    pub items_past_limit: Option<(usize, crate::loss::Note)>,
     /// The internal tables of its network datasets, which aren't in `entries`.
     pub internal: Vec<String>,
 }
@@ -128,9 +131,10 @@ pub struct CatalogItem {
     pub dataset: Option<String>,
 }
 
-/// The feature classes, tables and raster datasets of a geodatabase folder, from its catalog alone
-/// (leaving out `GDB_…` bookkeeping and raster datasets' internal `fras_…` storage tables), up to
-/// the first 512: those past it are counted, with the note that says them, for the caller to say.
+/// The feature classes, tables and raster datasets of a geodatabase folder, from its catalog and
+/// its item definitions (leaving out `GDB_…` bookkeeping, raster datasets' internal `fras_…` storage
+/// tables and a network dataset's internal tables), up to the first 512: those past it are
+/// counted, with the note that says them, for the caller to say.
 pub fn list(dir: &Path) -> Result<Listing> {
     let name = dir.file_stem().and_then(|s| s.to_str()).unwrap_or("geodatabase");
     let listed = read_catalog(dir)?;
@@ -141,8 +145,8 @@ pub fn list(dir: &Path) -> Result<Listing> {
     let internal = take_internal(&mut tables, &lookup);
     let past_limit = cut_to_limit(name, &mut tables, "listed");
     let entries: Vec<LayerEntry> = tables.into_iter().map(|t| LayerEntry { name: t.name, raster: t.raster }).collect();
-    let items = catalog_items(&entries, &items, &lookup);
-    Ok(Listing { entries, past_limit, items, internal })
+    let (items, items_past_limit) = catalog_items(name, &entries, &items, &lookup);
+    Ok(Listing { entries, past_limit, items, items_past_limit, internal })
 }
 
 /// What [`read`] says of the table `layer` names when it is one a network dataset keeps for
@@ -432,8 +436,10 @@ impl<'a> Lookup<'a> {
     }
 
     /// Whether `table` is one a network dataset keeps for itself, which ArcGIS doesn't show: its
-    /// `N_<id>_…` tables, which `GDB_Items` doesn't name, and the dirty areas and objects in its
-    /// feature dataset. Only these names: another table `GDB_Items` doesn't name may be the user's.
+    /// `N_<id>_…` tables, which `GDB_Items` doesn't name, and the dirty areas and objects
+    /// registered in `GDB_Items` under its feature dataset (as ArcGIS Pro writes them, #4514;
+    /// this assumes they are registered there). Only these names: another table `GDB_Items`
+    /// doesn't name may be the user's.
     fn internal(&self, table: &str) -> bool {
         if numbered(table, "N_", &["Desc", "Topology", "EdgeWeight", "JunctionWeight", "TurnWeight", "Props"]) {
             return self.network && !self.named.contains(&table.to_ascii_lowercase());
@@ -457,17 +463,26 @@ fn take_internal(tables: &mut Vec<OwnTable>, lookup: &Lookup) -> Vec<String> {
 
 /// What [`list`] says of each item: the feature datasets of what is listed, then those with
 /// nothing listed in them (at most [`MAX_TABLES`]), then `entries` as their definitions have them
-/// and the network datasets and topologies (at most [`MAX_TABLES`]).
-fn catalog_items(entries: &[LayerEntry], items: &[Item], lookup: &Lookup) -> Vec<CatalogItem> {
-    let classes = entries.iter().filter_map(|e| {
-        let item = lookup.table(&e.name)?;
-        let kind = match item.root.as_str() {
-            _ if e.raster => "rasterDataset",
-            "DEFeatureClassInfo" => "featureClass",
-            _ => "table",
-        };
-        Some(CatalogItem { name: e.name.clone(), kind, dataset: item.dataset.clone() })
-    });
+/// and the network datasets and topologies (at most [`MAX_TABLES`]). Any non-layer items past the
+/// limit are counted and returned with a [`crate::loss::LossCode::DroppedOverLimit`] note.
+fn catalog_items(
+    name: &str,
+    entries: &[LayerEntry],
+    items: &[Item],
+    lookup: &Lookup,
+) -> (Vec<CatalogItem>, Option<(usize, crate::loss::Note)>) {
+    let mut listed: Vec<CatalogItem> = entries
+        .iter()
+        .filter_map(|e| {
+            let item = lookup.table(&e.name)?;
+            let kind = match item.root.as_str() {
+                _ if e.raster => "rasterDataset",
+                "DEFeatureClassInfo" => "featureClass",
+                _ => "table",
+            };
+            Some(CatalogItem { name: e.name.clone(), kind, dataset: item.dataset.clone() })
+        })
+        .collect();
     let others = items.iter().filter_map(|i| {
         let kind = if i.network {
             "networkDataset"
@@ -478,7 +493,20 @@ fn catalog_items(entries: &[LayerEntry], items: &[Item], lookup: &Lookup) -> Vec
         };
         Some(CatalogItem { name: i.name.clone(), kind, dataset: i.dataset.clone() })
     });
-    let listed: Vec<CatalogItem> = classes.chain(others.take(MAX_TABLES)).collect();
+    let mut cut_count = 0usize;
+    let mut cut_names: Vec<String> = Vec::new();
+    let mut kept_others = 0usize;
+    for item in others {
+        if kept_others < MAX_TABLES {
+            listed.push(item);
+            kept_others += 1;
+        } else {
+            if cut_names.len() < NAMED_PAST_LIMIT {
+                cut_names.push(crate::loss::shown(&item.name));
+            }
+            cut_count += 1;
+        }
+    }
     let mut seen = std::collections::HashSet::new();
     let mut out: Vec<CatalogItem> = listed
         .iter()
@@ -486,10 +514,39 @@ fn catalog_items(entries: &[LayerEntry], items: &[Item], lookup: &Lookup) -> Vec
         .filter(|d| seen.insert(d.to_lowercase()))
         .map(|d| CatalogItem { name: d.clone(), kind: "featureDataset", dataset: None })
         .collect();
-    let empty = items.iter().filter(|i| i.root == "DEFeatureDataset" && seen.insert(i.name.to_lowercase()));
-    out.extend(empty.take(MAX_TABLES).map(|i| CatalogItem { name: i.name.clone(), kind: "featureDataset", dataset: None }));
+    let mut kept_empty = 0usize;
+    for item in items.iter().filter(|i| i.root == "DEFeatureDataset") {
+        if !seen.insert(item.name.to_lowercase()) {
+            continue;
+        }
+        if kept_empty < MAX_TABLES {
+            out.push(CatalogItem { name: item.name.clone(), kind: "featureDataset", dataset: None });
+            kept_empty += 1;
+        } else {
+            if cut_names.len() < NAMED_PAST_LIMIT {
+                cut_names.push(crate::loss::shown(&item.name));
+            }
+            cut_count += 1;
+        }
+    }
     out.extend(listed);
-    out
+    let past_limit = (cut_count > 0).then(|| {
+        if cut_count > cut_names.len() {
+            cut_names.push(format!("{} more", cut_count - cut_names.len()));
+        }
+        let names = match cut_names.split_last() {
+            Some((last, [])) => last.clone(),
+            Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+            None => String::new(),
+        };
+        let what = if cut_count == 1 {
+            format!("1 catalog item past the first {MAX_TABLES} isn't listed")
+        } else {
+            format!("{cut_count} catalog items past the first {MAX_TABLES} aren't listed")
+        };
+        (cut_count, crate::loss::Note::loss(crate::loss::LossCode::DroppedOverLimit, format!("{name}: {what}: {names}")))
+    });
+    (out, past_limit)
 }
 
 /// Whether `table` is the one `layer` names (ignoring case); a raster dataset also by one of its

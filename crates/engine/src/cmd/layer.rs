@@ -3019,6 +3019,11 @@ pub(crate) fn add_geodatabase_with(
             // A network's internal table named by "layer" is said as such, however it was read.
             if let Some(note) = layer.and_then(|l| rustgis_data::filegdb::internal_table_note(Path::new(path), l)) {
                 s.say(note);
+            } else if layer.is_none()
+                && rustgis_data::filegdb::list(Path::new(path))
+                    .is_ok_and(|listing| listing.items.iter().any(|i| i.dataset.is_some()) || !listing.internal.is_empty())
+            {
+                s.notify(format!("{path}: read through GDAL without feature-dataset grouping or network-table filtering"), false);
             }
             return Ok(out);
         }
@@ -4912,8 +4917,11 @@ pub(crate) fn add_data_ahead(p: &Value, preview: bool) -> Option<super::reads::R
             }
             None => {
                 if let Ok(listing) = rustgis_data::filegdb::list(Path::new(&path)) {
+                    // Use the sole-raster key only when landing will also take the sole-raster
+                    // shortcut (`read.notes.is_empty()`): omitted internal tables or past-limit
+                    // notices route landing through the batch `gdb_rasters_key` path instead.
                     match listing.entries.as_slice() {
-                        [only] if only.raster => {
+                        [only] if only.raster && listing.internal.is_empty() && listing.past_limit.is_none() => {
                             let raster_name = only.name.clone();
                             let key = super::raster::gdal_key(&path, physical);
                             return Some(ahead(NAME, key, move || {
@@ -5634,6 +5642,10 @@ pub(crate) fn listed_layers(s: &mut Session, p: &Value) -> CmdResult {
                 // The datasets past the limit aren't listed: counted, and said with their first names.
                 if let Some((left_out, note)) = listing.past_limit {
                     out["leftOut"] = json!(left_out);
+                    s.say(note);
+                }
+                if let Some((left_out, note)) = listing.items_past_limit {
+                    out["itemsLeftOut"] = json!(left_out);
                     s.say(note);
                 }
                 return Ok(out);
@@ -16920,6 +16932,33 @@ mod geodatabase_tests {
         let vec_ahead =
             super::super::reads::read_ahead(&mut s_vec, "layer.addData", &json!({"path": vector_only.display().to_string()})).unwrap();
         assert!(!vec_ahead.reads(), "vector-only .gdb should not prepare raster work");
+
+        // A sole visible raster beside an omitted network internal table produces a note during
+        // landing, so preparation must use `GdbRastersRead` (batch key) rather than the sole-raster
+        // key so landing consumes the prepared result instead of re-reading on the UI thread.
+        const NET_ITEMS: &[[&str; 4]] =
+            &[["Streets_ND", "\\Transport\\Streets_ND", "{7771FC7D-A38B-4FD3-8225-639D17E9A131}", "<DENetworkDataset/>"]];
+        let raster_with_internal = dir.0.join("raster_net.gdb");
+        write_test_gdb(
+            &raster_with_internal,
+            &[
+                ("GDB_Items", TestGdbTable::Items(NET_ITEMS)),
+                ("int8", TestGdbTable::RasterField),
+                ("fras_ras_int8", TestGdbTable::Blob("storage_def")),
+                ("N_1_Desc", TestGdbTable::Text("note", "row")),
+            ],
+        )
+        .unwrap();
+        let mut s_net = Session::new(crate::Project::default());
+        let net_ahead =
+            super::super::reads::read_ahead(&mut s_net, "layer.addData", &json!({"path": raster_with_internal.display().to_string()}))
+                .unwrap();
+        assert!(net_ahead.reads(), "sole raster with internal network table should prepare off-frame work");
+        let net_done = net_ahead.run(&Control::new()).unwrap();
+        assert!(
+            super::super::reads::prepared::<super::GdbRastersRead>(&net_done).is_some(),
+            "sole raster with internal network table must prepare GdbRastersRead to match landing"
+        );
     }
 
     /// With GDAL 3.7+ installed (`raster::gdal::test_runs()`), a mixed `.gdb`'s feature class is
