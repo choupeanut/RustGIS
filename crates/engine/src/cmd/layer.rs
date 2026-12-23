@@ -2891,7 +2891,7 @@ type DatasetLayers = (String, usize, Vec<u32>);
 /// map `here`, and each of its `"onOtherMaps"` on the map it names (a local engineering drawing's
 /// layers and the others land apart, #1971). Layer ids are each map's.
 #[cfg(not(target_arch = "wasm32"))]
-fn landed_layers(s: &Session, here: usize, result: &Value) -> Vec<(usize, u32)> {
+pub(crate) fn landed_layers(s: &Session, here: usize, result: &Value) -> Vec<(usize, u32)> {
     let id = |v: &Value| v.as_u64().and_then(|id| u32::try_from(id).ok());
     let in_view: Vec<&Value> = match result.get("layers").and_then(Value::as_array) {
         Some(ids) => ids.iter().collect(),
@@ -2902,6 +2902,20 @@ fn landed_layers(s: &Session, here: usize, result: &Value) -> Vec<(usize, u32)> 
         Some((s.project.maps.iter().position(|m| m.name == map)?, id(other.get("layer")?)?))
     });
     in_view.into_iter().filter_map(id).map(|id| (here, id)).chain(elsewhere).collect()
+}
+
+/// The layers `added` as a result says them: the ids on the map in view (`"layers"`), then those
+/// elsewhere, each with its map's name (`"onOtherMaps"`).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn layers_by_view(s: &Session, added: &[(usize, u32)]) -> (Vec<Value>, Vec<Value>) {
+    let here = s.project.active_map;
+    let layers = added.iter().filter(|(m, _)| *m == here).map(|(_, id)| json!(id)).collect();
+    let elsewhere = added
+        .iter()
+        .filter(|(m, _)| *m != here)
+        .map(|(m, id)| json!({"map": s.project.maps.get(*m).map(|m| m.name.as_str()), "layer": id}))
+        .collect();
+    (layers, elsewhere)
 }
 
 /// Notes the layers `added` as `dataset`'s on the map of each, in the order added. A standalone
@@ -3192,13 +3206,7 @@ pub(crate) fn add_geodatabase_with(
     let groups = group_feature_datasets(s, path, grouped);
     // One result, as adding a single file gives it: every layer, the first, and the features. The
     // ids are each map's: those on the map in view are `layers`, the rest named by map (#1971).
-    let here = s.project.active_map;
-    let layers: Vec<Value> = added.iter().filter(|(m, _)| *m == here).map(|(_, id)| json!(id)).collect();
-    let elsewhere: Vec<Value> = added
-        .iter()
-        .filter(|(m, _)| *m != here)
-        .map(|(m, id)| json!({"map": s.project.maps.get(*m).map(|m| m.name.as_str()), "layer": id}))
-        .collect();
+    let (layers, elsewhere) = layers_by_view(s, &added);
     let tables: Vec<Value> = results.iter().filter_map(|r| r.get("tables").and_then(Value::as_array)).flatten().cloned().collect();
     let features = results.iter().filter_map(|r| r.get("features").and_then(Value::as_u64)).fold(0, u64::saturating_add);
     let mut out = json!({"layers": layers, "tables": tables, "features": features});
@@ -16182,6 +16190,22 @@ mod geodatabase_tests {
     fn filegdb_layers_landed_on_other_maps_are_named_by_map() {
         use crate::Session;
         use serde_json::json;
+        // The names of the layers `out` says were added, sorted: each id of `layers` found on the
+        // map in view, each of `onOtherMaps` on the other map it names.
+        let landed_names = |s: &Session, out: &serde_json::Value| {
+            let name = |m: &rustgis_map::Map, id: &serde_json::Value| {
+                let id = u32::try_from(id.as_u64().unwrap()).unwrap();
+                m.layer(id).map(|l| l.name.clone()).unwrap_or_else(|| panic!("no layer {id} on '{}': {out}", m.name))
+            };
+            let mut names: Vec<String> = out["layers"].as_array().unwrap().iter().map(|id| name(s.map(), id)).collect();
+            for e in out["onOtherMaps"].as_array().unwrap_or_else(|| panic!("nothing on other maps: {out}")) {
+                let map = s.project.maps.iter().find(|m| e["map"] == m.name.as_str()).unwrap();
+                assert_ne!(map.name, s.map().name, "{out}");
+                names.push(name(map, &e["layer"]));
+            }
+            names.sort();
+            names
+        };
         const ITEMS: &[[&str; 4]] = &[
             ["Site", "\\Site", "", "<DEFeatureDataset/>"],
             ["pipes", "\\Site\\pipes", "", "<DEFeatureClassInfo/>"],
@@ -16203,18 +16227,7 @@ mod geodatabase_tests {
         .unwrap();
         let mut s = Session::new(crate::Project::default());
         let out = s.run("layer.addData", &json!({"path": gdb.display().to_string()})).unwrap();
-        let name = |m: &rustgis_map::Map, id: &serde_json::Value| {
-            let id = u32::try_from(id.as_u64().unwrap()).unwrap();
-            m.layer(id).map(|l| l.name.clone()).unwrap_or_else(|| panic!("no layer {id} on '{}': {out}", m.name))
-        };
-        let mut names: Vec<String> = out["layers"].as_array().unwrap().iter().map(|id| name(s.map(), id)).collect();
-        for e in out["onOtherMaps"].as_array().unwrap_or_else(|| panic!("nothing on other maps: {out}")) {
-            let map = s.project.maps.iter().find(|m| e["map"] == m.name.as_str()).unwrap();
-            assert_ne!(map.name, s.map().name, "{out}");
-            names.push(name(map, &e["layer"]));
-        }
-        names.sort();
-        assert_eq!(names, ["pipes", "roads", "yard"], "{out}");
+        assert_eq!(landed_names(&s, &out), ["pipes", "roads", "yard"], "{out}");
         // The dataset's group is on the map its layer landed on.
         let grouped: Vec<Vec<&str>> = s
             .project
@@ -16223,6 +16236,32 @@ mod geodatabase_tests {
             .flat_map(|m| m.groups.iter().map(|g| g.children.iter().filter_map(|id| m.layer(*id).map(|l| l.name.as_str())).collect()))
             .collect();
         assert_eq!(grouped, [["pipes"]], "{out}");
+
+        // A package says the same of the geodatabase it holds, and of a dataset added after it.
+        use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderMethod};
+        let mut w = ArchiveWriter::new(std::io::Cursor::new(Vec::new())).unwrap();
+        w.set_content_methods(vec![EncoderMethod::LZMA.into()]);
+        let mut entry = |name: &str, bytes: Vec<u8>| {
+            w.push_archive_entry(ArchiveEntry::new_file(name), Some(std::io::Cursor::new(bytes))).unwrap();
+        };
+        entry("esriinfo/item.pkinfo", b"<pkinfo><name>S</name><version>3.1</version><type>Map Package</type></pkinfo>".to_vec());
+        for file in std::fs::read_dir(&gdb).unwrap().flatten() {
+            entry(&format!("p30/site.gdb/{}", file.file_name().to_string_lossy()), std::fs::read(file.path()).unwrap());
+        }
+        let wells = br#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[8.5,47.4]}}]}"#;
+        entry("p30/wells.geojson", wells.to_vec());
+        let package = dir.0.join("S.mpkx");
+        std::fs::write(&package, w.finish().unwrap().into_inner()).unwrap();
+        for p in [
+            json!({"path": package.display().to_string()}),
+            json!({"path": package.display().to_string(), "layers": ["p30/site.gdb", "p30/wells.geojson"]}),
+        ] {
+            let mut s = Session::new(crate::Project::default());
+            s.set_packages_folder(Some(dir.0.join("Packages")));
+            let out = s.run("layer.addData", &p).unwrap();
+            assert_eq!(landed_names(&s, &out), ["pipes", "roads", "wells", "yard"], "{out}");
+            assert_eq!(out["layer"], out["layers"][0], "{out}");
+        }
     }
 
     /// A feature dataset's group past the map's limit, and a dataset name too long for a group,

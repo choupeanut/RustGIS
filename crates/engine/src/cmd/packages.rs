@@ -677,7 +677,8 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> CmdResult {
         s.notify(format!("{shown}: the name '{name}' was not used: the package's {} datasets keep their own names", members.len()), false);
     }
     let mut added = Vec::new();
-    let mut layers = Vec::new();
+    // Every layer added, with its map: a dataset can land on another than the one before it.
+    let mut landed = Vec::new();
     let mut failed: Vec<(String, String)> = unresolved.into_iter().map(|(name, why)| (name, why.unwrap_or_default())).collect();
     for Member { item, params, ready, geodatabase } in members {
         let add = |s: &mut Session| match (geodatabase, ps(&params, "path")) {
@@ -690,10 +691,7 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> CmdResult {
         };
         match super::reads::placing(s, ready, add) {
             Ok(result) => {
-                match result.get("layers").and_then(Value::as_array) {
-                    Some(names) => layers.extend(names.iter().cloned()),
-                    None => layers.extend(result.get("layer").filter(|l| !l.is_null()).cloned()),
-                }
+                landed.extend(super::layer::landed_layers(s, s.project.active_map, &result));
                 let mut entry = json!({"item": item, "result": result});
                 if let Some(layer) = ps(&params, "layer").filter(|l| !l.trim().is_empty()) {
                     entry["layer"] = json!(layer);
@@ -727,7 +725,9 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> CmdResult {
         };
         s.notify_loss(rustgis_data::loss::LossCode::DroppedFeature, text.into());
     }
-    Ok(json!({
+    // Layer ids are each map's (#1971): those on the map in view are `layers`, the rest named by map.
+    let (layers, elsewhere) = super::layer::layers_by_view(s, &landed);
+    let mut out = json!({
         "layer": layers.first(),
         "layers": layers,
         "added": added,
@@ -739,7 +739,11 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> CmdResult {
             "reused": unpacked.reused,
             "version": contents.version,
         },
-    }))
+    });
+    if let (Some(o), false) = (out.as_object_mut(), elsewhere.is_empty()) {
+        o.insert("onOtherMaps".into(), Value::Array(elsewhere));
+    }
+    Ok(out)
 }
 
 /// Says which version folder a package's data was taken from when it holds others, and what it
