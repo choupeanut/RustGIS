@@ -620,40 +620,176 @@ fn redacted(config: &postgres::Config, error: DataError) -> DataError {
     }
 }
 
+/// Every address the configured hosts name, one connection setting each: libpq stops trying a
+/// host's addresses once one gives an answer, so a refused login is not hidden by a later
+/// address that refuses the connection (#5371).
+fn connect_candidates(config: &postgres::Config) -> Vec<postgres::Config> {
+    use std::net::ToSocketAddrs;
+    let ports = config.get_ports();
+    let port_for = |i: usize| ports.get(i).or_else(|| ports.first()).copied().unwrap_or(5432);
+    if !config.get_hostaddrs().is_empty() {
+        if (!config.get_hosts().is_empty() && config.get_hosts().len() != config.get_hostaddrs().len())
+            || (ports.len() > 1 && ports.len() != config.get_hostaddrs().len())
+        {
+            return vec![config.clone()];
+        }
+        return config
+            .get_hostaddrs()
+            .iter()
+            .enumerate()
+            .map(|(i, addr)| {
+                let host = config.get_hosts().get(i).and_then(|host| match host {
+                    postgres::config::Host::Tcp(name) => Some(name.as_str()),
+                    #[cfg(unix)]
+                    postgres::config::Host::Unix(_) => None,
+                });
+                connect_config_at(config, host, Some(*addr), None, port_for(i))
+            })
+            .collect();
+    }
+    // No host is the default local socket.
+    if config.get_hosts().is_empty() {
+        return vec![config.clone()];
+    }
+    // A mismatched port list is the driver's error to report, not ours to pick a port for.
+    if ports.len() > 1 && ports.len() != config.get_hosts().len() {
+        return vec![config.clone()];
+    }
+    let mut candidates = Vec::new();
+    for (i, host) in config.get_hosts().iter().enumerate() {
+        let port = port_for(i);
+        match host {
+            postgres::config::Host::Tcp(name) => match (name.as_str(), port).to_socket_addrs() {
+                Ok(addrs) => {
+                    for addr in addrs {
+                        candidates.push(connect_config_at(config, Some(name), Some(addr.ip()), None, port));
+                    }
+                }
+                Err(_) => candidates.push(connect_config_at(config, Some(name), None, None, port)),
+            },
+            #[cfg(unix)]
+            postgres::config::Host::Unix(path) => {
+                candidates.push(connect_config_at(config, None, None, Some(path), port));
+            }
+        }
+    }
+    if candidates.is_empty() { vec![config.clone()] } else { candidates }
+}
+
+/// [`connect_candidates`]'s copy of the connection settings for one host address.
+fn connect_config_at(
+    config: &postgres::Config,
+    host: Option<&str>,
+    hostaddr: Option<std::net::IpAddr>,
+    path: Option<&std::path::Path>,
+    port: u16,
+) -> postgres::Config {
+    let mut one = postgres::Config::new();
+    if let Some(v) = config.get_user() {
+        one.user(v);
+    }
+    if let Some(v) = config.get_password() {
+        one.password(v);
+    }
+    if let Some(v) = config.get_dbname() {
+        one.dbname(v);
+    }
+    if let Some(v) = config.get_options() {
+        one.options(v);
+    }
+    if let Some(v) = config.get_application_name() {
+        one.application_name(v);
+    }
+    one.ssl_mode(config.get_ssl_mode());
+    one.ssl_negotiation(config.get_ssl_negotiation());
+    if let Some(v) = config.get_connect_timeout() {
+        one.connect_timeout(*v);
+    }
+    if let Some(v) = config.get_tcp_user_timeout() {
+        one.tcp_user_timeout(*v);
+    }
+    one.keepalives(config.get_keepalives());
+    one.keepalives_idle(config.get_keepalives_idle());
+    if let Some(v) = config.get_keepalives_interval() {
+        one.keepalives_interval(v);
+    }
+    if let Some(v) = config.get_keepalives_retries() {
+        one.keepalives_retries(v);
+    }
+    one.target_session_attrs(config.get_target_session_attrs());
+    one.channel_binding(config.get_channel_binding());
+    one.load_balance_hosts(config.get_load_balance_hosts());
+    if let Some(host) = host {
+        one.host(host);
+    }
+    if let Some(addr) = hostaddr {
+        one.hostaddr(addr);
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    #[cfg(unix)]
+    if let Some(path) = path {
+        one.host_path(path);
+    }
+    one.port(port);
+    one
+}
+
+/// The error a connection attempt was given, with the server's own message or the transport
+/// cause.
+fn connect_error(e: postgres::Error) -> DataError {
+    let message = match e.as_db_error() {
+        Some(db) => db.message().to_string(),
+        // The cause ("password authentication failed", "connection refused"), not just
+        // "error connecting to server".
+        None => std::error::Error::source(&e).map(|s| format!("{e}: {s}")).unwrap_or_else(|| e.to_string()),
+    };
+    if refused_login(&e) { DataError::Login(message) } else { DataError::Format(message) }
+}
+
 /// Connects with `config` over `tls`, setting up the session: read only unless `writable`, the
 /// statement timeout, full float precision, and dates as ISO text in UTC. The second value says
 /// whether the connection is unencrypted (`sslmode=disable`, or `prefer` when the server offered
 /// no TLS).
 fn connect_client(config: &postgres::Config, tls: &Tls, writable: bool) -> Result<(postgres::Client, bool)> {
-    let handshake = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mut client = match tls {
-        Tls::Disable => config.connect(postgres::NoTls),
-        Tls::Unverified | Tls::Verified(_) => config
-            .connect(TrackTls { inner: tokio_postgres_rustls::MakeRustlsConnect::new(rustls_config(tls)?), handshake: handshake.clone() }),
-    }
-    .map_err(|e| {
-        let message = match e.as_db_error() {
-            Some(db) => db.message().to_string(),
-            // The cause ("password authentication failed", "connection refused"), not just
-            // "error connecting to server".
-            None => std::error::Error::source(&e).map(|s| format!("{e}: {s}")).unwrap_or_else(|| e.to_string()),
-        };
-        if refused_login(&e) { DataError::Login(message) } else { DataError::Format(message) }
-    })?;
-    let plain = match tls {
-        Tls::Disable => true,
-        Tls::Unverified => !handshake.load(std::sync::atomic::Ordering::Relaxed),
-        Tls::Verified(_) => false,
+    let tls_config = match tls {
+        Tls::Disable => None,
+        Tls::Unverified | Tls::Verified(_) => Some(rustls_config(tls)?),
     };
-    let read_only = if writable { "" } else { "SET default_transaction_read_only = on; " };
-    // Dates as text in ISO 8601 whatever the server's own settings, and `timestamptz` in UTC
-    // (`+00`), so a date-time with a zone reads as that instant.
-    client
-        .batch_execute(&format!(
-            "{read_only}SET statement_timeout = '{STATEMENT_TIMEOUT}'; SET extra_float_digits = 3; SET DateStyle = 'ISO, YMD'; SET TimeZone = 'UTC';"
-        ))
-        .map_err(err)?;
-    Ok((client, plain))
+    let mut last_error = None;
+    for candidate in connect_candidates(config) {
+        let handshake = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let attempt = match &tls_config {
+            None => candidate.connect(postgres::NoTls),
+            Some(config) => candidate
+                .connect(TrackTls { inner: tokio_postgres_rustls::MakeRustlsConnect::new(config.clone()), handshake: handshake.clone() }),
+        };
+        let mut client = match attempt {
+            Ok(client) => client,
+            Err(e) => {
+                if refused_login(&e) || e.as_db_error().is_some() {
+                    return Err(connect_error(e));
+                }
+                last_error = Some(e);
+                continue;
+            }
+        };
+        let plain = match tls {
+            Tls::Disable => true,
+            Tls::Unverified => !handshake.load(std::sync::atomic::Ordering::Relaxed),
+            Tls::Verified(_) => false,
+        };
+        let read_only = if writable { "" } else { "SET default_transaction_read_only = on; " };
+        // Dates as text in ISO 8601 whatever the server's own settings, and `timestamptz` in UTC
+        // (`+00`), so a date-time with a zone reads as that instant.
+        client
+            .batch_execute(&format!(
+                "{read_only}SET statement_timeout = '{STATEMENT_TIMEOUT}'; SET extra_float_digits = 3; SET DateStyle = 'ISO, YMD'; SET TimeZone = 'UTC';"
+            ))
+            .map_err(err)?;
+        return Ok((client, plain));
+    }
+    Err(last_error.map(connect_error).unwrap_or_else(|| DataError::Format("no host to connect to".into())))
 }
 
 /// Tracks whether the final socket connected by `tokio-postgres` completed a TLS handshake,
@@ -1228,6 +1364,9 @@ pub fn families(conn: &Conn, table: &Table) -> Result<Vec<Family>> {
 // ---------------------------------------------------------------------------------------------
 // The source
 
+/// What opening a table says when looking for Z and M values failed.
+const ZM_UNKNOWN: &str = "couldn't tell whether it has Z or M values, which RustGIS doesn't keep";
+
 /// A table's rows read to be edited ([`PostgisSource::read_editable`]).
 #[derive(Debug, Default)]
 pub struct Editable {
@@ -1246,6 +1385,11 @@ pub struct Editable {
     pub unread_dates: Vec<usize>,
     /// Rows whose geometry kept only some of its parts ([`super::part_kept_note`]).
     pub part_kept: usize,
+    /// Rows whose geometry had Z or M values, which are dropped ([`crate::zm_note`]).
+    pub zm_dropped: u64,
+    /// Rows the condition keeps that are left out for their SRID, in a column that doesn't fix it
+    /// ([`PostgisSource::other_srid_note`]); `None` when the server couldn't count them.
+    pub other_srid: Option<u64>,
 }
 
 impl Editable {
@@ -1368,6 +1512,17 @@ impl PostgisSource {
     /// Opens a table's geometry column (`family`: the one family to read of a column of mixed
     /// types). `crs` (`EPSG:…`) is the coordinate system of a geometry that doesn't say its own.
     pub fn open(conn: Arc<Conn>, table: Table, family: Option<Family>, crs: Option<&str>) -> Result<Self> {
+        Self::open_with(conn, table, family, crs, true)
+    }
+
+    /// Opens a table's geometry column for editing (`pg.addLayer`, `pg.discardEdits`, `pg.save`):
+    /// skips the open-time other-SRID scan because [`Self::read_editable`] counts other-SRID rows
+    /// under the layer's condition and [`Self::notes_beside_rows`] omits open-time SRID notes.
+    pub fn open_for_editing(conn: Arc<Conn>, table: Table, family: Option<Family>, crs: Option<&str>) -> Result<Self> {
+        Self::open_with(conn, table, family, crs, false)
+    }
+
+    fn open_with(conn: Arc<Conn>, table: Table, family: Option<Family>, crs: Option<&str>, check_other_srid: bool) -> Result<Self> {
         // Probe and cache server identity while opening off the UI thread so reopened project and
         // layer-file PostGIS sources participate in the server-identity replace guard (#4975).
         let _ = conn.server_identity();
@@ -1376,13 +1531,33 @@ impl PostgisSource {
         // The SRID: the column's, else its rows', else the one given.
         let mut srid = if table.geography && table.srid == 0 { 4326 } else { table.srid };
         if srid == 0 {
-            let sql = format!("SELECT ST_SRID({g}) FROM {} WHERE {g} IS NOT NULL LIMIT 1", table.sql_from());
-            srid = conn.with(|c| c.query_typed_opt(sql.as_str(), &[]))?.and_then(|r| r.try_get::<_, i32>(0).ok()).unwrap_or(0);
+            let from = table.sql_from();
+            let base = format!("SELECT ST_SRID({g}) FROM {from} WHERE {g} IS NOT NULL AND NOT ST_IsEmpty({g})");
+            let scoped = family.filter(|_| table.declared_family().is_none()).map(|family| {
+                let dimensions = match family {
+                    Family::Points => "0",
+                    Family::Lines => "1",
+                    Family::Polygons => "2, 3",
+                };
+                format!("{base} AND ST_Dimension({g}) IN ({dimensions}) LIMIT 1")
+            });
+            let row = if let Some(sql) = scoped {
+                // Bounded like the other opening probes: when `families()` timed out on a large
+                // table and guessed all three families, an absent family would otherwise scan the
+                // whole table until the session timeout. Fall back to the first non-empty row.
+                match conn.snapshot(Some(PROBE_TIMEOUT), |c| match c.query_typed_opt(sql.as_str(), &[]) {
+                    Err(e) if e.code() == Some(&postgres::error::SqlState::QUERY_CANCELED) => Ok(None),
+                    r => r.map(Some),
+                })? {
+                    Some(row) => row,
+                    None => conn.with(|c| c.query_typed_opt(format!("{base} LIMIT 1").as_str(), &[]))?,
+                }
+            } else {
+                conn.with(|c| c.query_typed_opt(format!("{base} LIMIT 1").as_str(), &[]))?
+            };
+            srid = row.and_then(|r| r.try_get::<_, i32>(0).ok()).unwrap_or(0);
         }
         let raw_srid = srid;
-        if table.srid == 0 && !table.geography && raw_srid != 0 {
-            notes.push(format!("the column doesn't fix a coordinate system: rows in one other than EPSG:{raw_srid} are left out"));
-        }
         let given = crs.map(str::trim).filter(|c| !c.is_empty());
         let mut native = g.clone();
         if srid == 0 {
@@ -1507,12 +1682,38 @@ impl PostgisSource {
             catalog.unwrap_or_else(|| Catalog { indexed: src.has_index(), estimate: src.row_estimate(), extent: src.estimated_extent() });
         src.info.indexed = catalog.indexed;
         let zm = src.probe(&catalog);
+        if check_other_srid {
+            src.check_other_srid(catalog.estimate);
+        }
         match zm {
             Some(true) => src.info.drop_zm(None),
             Some(false) => {}
-            None => src.info.notes.push("couldn't tell whether it has Z or M values, which RustGIS doesn't keep"),
+            None => src.info.notes.push(ZM_UNKNOWN),
         }
         Ok(src)
+    }
+
+    /// What opening the table noted, for rows read to be edited: without what [`Editable`] counts
+    /// in those rows, their Z and M values and the rows in another coordinate system.
+    pub fn notes_beside_rows(&self) -> impl Iterator<Item = &crate::loss::Note> {
+        self.info.notes.iter().filter(|note| {
+            note.loss != Some(crate::loss::LossCode::DroppedZm) && note.text != ZM_UNKNOWN && !note.text.starts_with(super::ANY_SRID)
+        })
+    }
+
+    /// What a read to edit says of the rows it left out for their SRID ([`Editable::other_srid`]).
+    pub fn other_srid_note(&self, rows: Option<u64>) -> Option<crate::loss::Note> {
+        if !self.any_srid() {
+            return None;
+        }
+        let other = format!("in one other than EPSG:{}", self.raw_srid);
+        let text = match rows {
+            Some(0) => return None,
+            Some(1) => format!("{}: 1 row {other} is left out", super::ANY_SRID),
+            Some(n) => format!("{}: {n} rows {other} are left out", super::ANY_SRID),
+            None => format!("{}: rows {other} are left out, and couldn't be counted", super::ANY_SRID),
+        };
+        Some(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, text))
     }
 
     /// The table's single-column integer primary key, if it has one.
@@ -1543,19 +1744,19 @@ impl PostgisSource {
         })?;
         let limit = limit.clamp(1, MAX_EDITABLE);
         let from = self.table.sql_from();
-        let mut filter = self.filter(false);
-        if let Some(c) = condition.map(str::trim).filter(|c| !c.is_empty()) {
-            if c.contains(';') {
-                return Err(DataError::Format("the condition: one SQL expression, without ';'".into()));
-            }
-            filter = format!("{filter} AND ({c})");
+        let condition = condition.map(str::trim).filter(|c| !c.is_empty());
+        if condition.is_some_and(|c| c.contains(';')) {
+            return Err(DataError::Format("the condition: one SQL expression, without ';'".into()));
         }
+        let and = condition.map(|c| format!(" AND ({c})")).unwrap_or_default();
+        let filter = self.filter(false) + &and;
+        let others = self.any_srid().then(|| format!("SELECT count(*) FROM {from} WHERE {}{and}", self.filter_srid(false, "<>")));
         let version = self.select.len();
         let mut cols: Vec<String> = self.select.iter().enumerate().map(|(i, e)| format!("{e} AS c{i}")).collect();
         cols.push(format!("xmin::text::int8 AS c{version}"));
         let sql = format!("SELECT {} FROM {from} WHERE {filter} ORDER BY {} LIMIT {limit}", cols.join(", "), ident(key));
         let rel = format!("{}.{}", ident(&self.table.schema), ident(&self.table.name));
-        let (matched, rows, writable) = self.conn.snapshot(None, |t| {
+        let (matched, rows, writable, other_srid) = self.conn.snapshot(None, |t| {
             let n: i64 = t.query_typed_one(format!("SELECT count(*) FROM {from} WHERE {filter}").as_str(), &[])?.try_get(0)?;
             let writable: bool = t
                 .query_typed_one(
@@ -1563,7 +1764,19 @@ impl PostgisSource {
                     &[(&rel, Type::TEXT)],
                 )?
                 .try_get(0)?;
-            Ok((u64::try_from(n).unwrap_or(0), t.query_typed(sql.as_str(), &[])?, writable))
+            let rows = t.query_typed(sql.as_str(), &[])?;
+            // Last, as an error ends the transaction, and the rows read stand without this count: a
+            // condition that compares the geometry with one in the SRID read fails on the rows in
+            // another, and the count may time out (Cancel sends no request to a snapshot).
+            let other = match &others {
+                None => Some(0),
+                Some(sql) => match t.query_typed_one(sql.as_str(), &[]).and_then(|r| r.try_get::<_, i64>(0)) {
+                    Ok(n) => u64::try_from(n).ok(),
+                    Err(e) if e.code().is_some() && !t.is_closed() => None,
+                    Err(e) => return Err(e),
+                },
+            };
+            Ok((u64::try_from(n).unwrap_or(0), rows, writable, other))
         })?;
         let mut out = Editable {
             features: Vec::with_capacity(rows.len()),
@@ -1573,13 +1786,17 @@ impl PostgisSource {
             writable,
             unread_dates: Vec::new(),
             part_kept: 0,
+            zm_dropped: 0,
+            other_srid,
         };
         for r in &rows {
             // Dates that aren't ones are counted in the rows kept.
             let mut unread = Vec::new();
             let decoded = self.feature(r, &mut unread);
             let row_version = r.try_get::<_, Option<i64>>(version).ok().flatten();
+            let kept = out.features.len();
             out.push_decoded(decoded, row_version, &unread);
+            out.zm_dropped += u64::from(out.features.len() > kept && row_wkb(r).is_some_and(wkb::has_zm));
         }
         Ok(out)
     }
@@ -1854,11 +2071,22 @@ impl PostgisSource {
     /// The `WHERE` condition: a geometry, of the family read, and with `in_extent`, in the extent
     /// given as `$1`–`$4` (in the column's coordinates).
     fn filter(&self, in_extent: bool) -> String {
+        self.filter_srid(in_extent, "=")
+    }
+
+    /// Whether the column fixes no SRID, so only its rows in [`Self::raw_srid`] are read.
+    fn any_srid(&self) -> bool {
+        self.table.srid == 0 && !self.table.geography && self.raw_srid != 0
+    }
+
+    /// [`Self::filter`] with how the SRID compares with the one read: `=`, or `<>` for the rows
+    /// left out.
+    fn filter_srid(&self, in_extent: bool, compare: &str) -> String {
         let g = self.table.geom();
         let mut w = format!("{g} IS NOT NULL AND NOT ST_IsEmpty({g})");
         // A column of no fixed SRID: only the rows in the one read (others would fail the read).
-        if self.table.srid == 0 && !self.table.geography && self.raw_srid != 0 {
-            w.push_str(&format!(" AND ST_SRID({g}) = {}", self.raw_srid));
+        if self.any_srid() {
+            w.push_str(&format!(" AND ST_SRID({g}) {compare} {}", self.raw_srid));
         }
         if in_extent {
             let col = ident(&self.table.column);
@@ -1878,6 +2106,45 @@ impl PostgisSource {
             w.push_str(&format!(" AND ST_Dimension({g}) IN ({dims})"));
         }
         w
+    }
+
+    /// Counts other-SRID rows within the same bound as the other opening probes. Large tables
+    /// (at or above [`EXACT_COUNT_BELOW`]) and tables whose row count already timed out skip the
+    /// scan and say only that rows in another SRID are left out; a completed zero is silent.
+    fn check_other_srid(&mut self, estimate: Option<f64>) {
+        if !self.any_srid() {
+            return;
+        }
+        let srid = i64::from(self.raw_srid);
+        if estimate.is_some_and(|n| n >= EXACT_COUNT_BELOW) {
+            self.info.notes.push(super::other_srid_unchecked_note(srid, super::OtherSridUnchecked::LargeTable));
+            return;
+        }
+        if self.info.count.is_none() {
+            self.info.notes.push(super::other_srid_unchecked_note(srid, super::OtherSridUnchecked::NoCount));
+            return;
+        }
+        let sql = format!("SELECT count(*) FROM {} WHERE {}", self.table.sql_from(), self.filter_srid(false, "<>"));
+        let probe = self.conn.snapshot(Some(PROBE_TIMEOUT), |c| match c.query_typed_one(sql.as_str(), &[]) {
+            Err(e) if e.code() == Some(&postgres::error::SqlState::QUERY_CANCELED) => Ok(None),
+            r => r.map(Some),
+        });
+        match probe {
+            Ok(Some(row)) => match row.try_get::<_, i64>(0).ok().and_then(|n| u64::try_from(n).ok()) {
+                Some(rows) => {
+                    if let Some(note) = super::other_srid_note(srid, rows) {
+                        self.info.notes.push(note);
+                    }
+                }
+                None => self.info.notes.push(super::other_srid_unchecked_note(srid, super::OtherSridUnchecked::NoCount)),
+            },
+            Ok(None) => {
+                self.info.notes.push(super::other_srid_unchecked_note(srid, super::OtherSridUnchecked::TimedOut(u64::from(PROBE_TIMEOUT))));
+            }
+            Err(e) => {
+                self.info.notes.push(super::other_srid_unchecked_note(srid, super::OtherSridUnchecked::Error(&e.to_string())));
+            }
+        }
     }
 }
 
@@ -3297,6 +3564,68 @@ mod tests {
     }
 
     #[test]
+    fn other_srid_filter_keeps_the_layer_family_and_clean_counts_are_silent() {
+        let mut src = source("GEOMETRY");
+        src.raw_srid = 4326;
+        src.srid = 4326;
+        src.family = Some(Family::Points);
+        assert!(src.any_srid());
+        assert_eq!(
+            src.filter_srid(false, "<>"),
+            "\"geom\" IS NOT NULL AND NOT ST_IsEmpty(\"geom\") AND ST_SRID(\"geom\") <> 4326 AND ST_Dimension(\"geom\") IN (0)"
+        );
+        assert!(src.other_srid_note(Some(0)).is_none());
+        let loss = src.other_srid_note(Some(3)).unwrap();
+        assert_eq!(loss.loss, Some(crate::loss::LossCode::DroppedFeature));
+        assert!(loss.text.contains("3 rows in one other than EPSG:4326"), "{}", loss.text);
+        src.table.srid = 4326;
+        assert!(!src.any_srid() && src.other_srid_note(Some(3)).is_none());
+    }
+
+    /// Both ordinary live opening and editable loading count rows excluded by another row-level
+    /// SRID, while an unconstrained column whose rows share one SRID says nothing.
+    #[test]
+    #[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+    fn postgis_live_other_srids_are_counted_and_clean_tables_are_silent() {
+        let Ok(dsn) = std::env::var("RUSTGIS_TEST_POSTGIS") else { return };
+        let super::super::duckdb::Database::Postgres(dsn) = super::super::duckdb::Database::parse(&dsn) else { panic!("not a connection") };
+        let conn = connect_writable(&dsn, true).unwrap_or_else(|e| panic!("{e}"));
+        let name = format!("{SCRATCH}srid_{}", std::process::id());
+        struct Dropped<'a>(&'a Conn, &'a str);
+        impl Drop for Dropped<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.with(|c| c.batch_execute(&format!("DROP TABLE IF EXISTS {0}_mixed, {0}_clean", self.1)));
+            }
+        }
+        let _dropped = Dropped(&conn, &name);
+        conn.with(|c| {
+            c.batch_execute(&format!(
+                "DROP TABLE IF EXISTS {name}_mixed, {name}_clean; \
+                 CREATE TABLE {name}_mixed (id integer PRIMARY KEY, geom geometry); \
+                 INSERT INTO {name}_mixed VALUES (1, ST_SetSRID(ST_Point(1, 2), 4326)), (2, ST_SetSRID(ST_Point(3, 4), 3857)); \
+                 CREATE TABLE {name}_clean (id integer PRIMARY KEY, geom geometry); \
+                 INSERT INTO {name}_clean VALUES (1, ST_SetSRID(ST_Point(1, 2), 4326)), (2, ST_SetSRID(ST_Point(3, 4), 4326));"
+            ))
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+        let open = |suffix: &str| {
+            let table = find_table(&conn, &format!("{name}_{suffix}")).unwrap_or_else(|e| panic!("{e}"));
+            PostgisSource::open(conn.clone(), table, Some(Family::Points), None).unwrap_or_else(|e| panic!("{e}"))
+        };
+        let mixed = open("mixed");
+        let losses: Vec<_> = mixed.info().notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedFeature)).collect();
+        assert_eq!(losses.len(), 1, "{:?}", mixed.info().notes);
+        assert!(losses[0].contains("1 row was left out") && losses[0].contains("EPSG:"), "{}", losses[0].text);
+        let editable = mixed.read_editable(None, 10).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((editable.features.len(), editable.other_srid), (1, Some(1)));
+        assert_eq!(mixed.other_srid_note(editable.other_srid).and_then(|n| n.loss), Some(crate::loss::LossCode::DroppedFeature));
+
+        let clean = open("clean");
+        assert!(!clean.info().notes.iter().any(|n| n.contains("doesn't fix a coordinate system")), "{:?}", clean.info().notes);
+        assert_eq!(clean.read_editable(None, 10).map(|e| e.other_srid).ok(), Some(Some(0)));
+    }
+
+    #[test]
     fn table_names() {
         let t = |schema: &str, several| Table {
             schema: schema.into(),
@@ -3737,6 +4066,30 @@ mod tests {
         assert_eq!(stored, (text.to_string(), "new".to_string()));
     }
 
+    /// The rows read to edit stand when counting those left out for their SRID times out.
+    #[test]
+    #[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+    fn postgis_live_rows_stand_when_the_others_cannot_be_counted() {
+        let Ok(dsn) = std::env::var("RUSTGIS_TEST_POSTGIS") else { return };
+        let super::super::duckdb::Database::Postgres(dsn) = super::super::duckdb::Database::parse(&dsn) else { panic!("not a connection") };
+        let conn = connect_writable(&dsn, true).unwrap_or_else(|e| panic!("{e}"));
+        let name = format!("{SCRATCH}other_srid_{}", std::process::id());
+        let setup = format!(
+            "DROP TABLE IF EXISTS {name}; CREATE TABLE {name} (id integer PRIMARY KEY, geom geometry); \
+             INSERT INTO {name} VALUES (1, 'SRID=4326;POINT(1 2)'), (2, 'SRID=3857;POINT(3 4)'); SET statement_timeout = '500ms'"
+        );
+        conn.with(|c| c.batch_execute(&setup)).unwrap_or_else(|e| panic!("{e}"));
+        let src = PostgisSource::open(conn.clone(), find_table(&conn, &name).unwrap(), None, None).unwrap_or_else(|e| panic!("{e}"));
+        let counted = src.read_editable(None, 10);
+        // Slow only on the row in the other system.
+        let timed_out = src.read_editable(Some("ST_SRID(geom) = 4326 OR pg_sleep(60)::text IS NULL"), 10);
+        conn.with(|c| c.batch_execute(&format!("DROP TABLE {name}"))).unwrap_or_else(|e| panic!("{e}"));
+        for (read, others) in [(counted, Some(1)), (timed_out, None)] {
+            let read = read.unwrap_or_else(|e| panic!("{others:?}: {e}"));
+            assert_eq!((read.features.len(), read.matched, read.other_srid), (1, 1, others));
+        }
+    }
+
     /// Layers of one server read side by side, each statement on a client of its own, up to the
     /// pool's size; a layer read alongside others reads what it reads alone.
     #[test]
@@ -3901,5 +4254,20 @@ mod tests {
         let two = skipped_editable_note(out.skipped).unwrap();
         assert_eq!(two.loss, Some(crate::loss::LossCode::DroppedFeature));
         assert!(two.text.contains("2 rows") && two.text.contains("weren't loaded"), "{}", two.text);
+    }
+
+    #[test]
+    fn connect_candidates_give_each_address_of_a_host_one_attempt() {
+        use std::net::ToSocketAddrs;
+        let (config, _) = config("host=localhost port=5432 user=me sslmode=verify-full").unwrap();
+        let addresses: Vec<_> = ("localhost", 5432).to_socket_addrs().unwrap().map(|addr| addr.ip()).collect();
+        let candidates = connect_candidates(&config);
+        assert_eq!(candidates.len(), addresses.len().max(1));
+        for (candidate, addr) in candidates.iter().zip(&addresses) {
+            assert_eq!(candidate.get_ssl_mode(), postgres::config::SslMode::Require);
+            assert_eq!(candidate.get_ports().first(), Some(&5432));
+            assert_eq!(candidate.get_hosts().len(), 1);
+            assert_eq!(candidate.get_hostaddrs(), std::slice::from_ref(addr));
+        }
     }
 }

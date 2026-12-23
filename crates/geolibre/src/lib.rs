@@ -741,9 +741,14 @@ fn lonlat_box(geometry: &Geometry, crs: Crs) -> Option<Extent> {
 
 /// The system tool `id` is told its output's coordinates are in, by its `epsg`: the one it gives the
 /// points of a table or a grid of a box, or, for Assign Projection Vector, in place of the input's.
-fn told_crs(id: &str, epsg: Option<&Value>) -> Option<Option<Crs>> {
+/// Text that can't be read is a system not known, for the runner to refuse; past the limit of typed
+/// systems it is an error.
+fn told_crs(id: &str, epsg: Option<&Value>) -> Result<Option<Option<Crs>>, String> {
     let takes = matches!(id, "assign_projection_vector" | "csv_points_to_vector" | "grid_index_features");
-    epsg.filter(|_| takes).map(|v| Crs::parse(arg_text(v).trim()).ok())
+    match epsg.filter(|_| takes).map(|v| Crs::parse_typed(arg_text(v).trim())) {
+        Some(Err(e)) if e.starts_with("too many") => Err(e),
+        told => Ok(told.map(Result::ok)),
+    }
 }
 
 /// What a run says of the system the map's vector layers were staged in by [`working_crs`] with no
@@ -1487,7 +1492,7 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
         let paths = if on_disk(given) { vec![given.as_str()] } else { given.split([';', ',']).map(str::trim).collect() };
         systems.extend(paths.into_iter().filter(|n| holds_places(n) && on_disk(n)).map(path_crs));
     }
-    if let Some(told) = told_crs(id, value_of("epsg")) {
+    if let Some(told) = told_crs(id, value_of("epsg")).map_err(|e| format!("{}: {e}", spec.name))? {
         if id == "assign_projection_vector" {
             systems.clear();
         }
@@ -1705,10 +1710,15 @@ fn output_name(spec: &ToolSpec, params: &Value, notes: &mut Vec<Note>) -> Result
 
 /// `base` with `suffix` (one output's own name) after it, or, while `taken` claims that, the
 /// first with ` 2`, ` 3`… after the suffix that it doesn't. Each fits [`MAX_OUTPUT_NAME`]
-/// characters by cutting `base`, never the suffix or the number.
+/// characters by cutting `base` first; when the suffix (with any counter) alone exceeds
+/// [`MAX_OUTPUT_NAME`], its trailing [`MAX_OUTPUT_NAME`] characters are kept.
 fn numbered(base: &str, suffix: &str, taken: impl Fn(&str) -> bool) -> String {
     let fit = |tail: &str| -> String {
-        let room = MAX_OUTPUT_NAME.saturating_sub(tail.chars().count());
+        let tail_len = tail.chars().count();
+        if tail_len > MAX_OUTPUT_NAME {
+            return tail.chars().skip(tail_len - MAX_OUTPUT_NAME).collect();
+        }
+        let room = MAX_OUTPUT_NAME - tail_len;
         base.chars().take(room).chain(tail.chars()).collect()
     };
     let mut name = fit(suffix);
@@ -2095,6 +2105,7 @@ fn unshifted_note(ds: &Dataset, layer_name: &str, job: &Job) -> Option<LossMessa
 /// Reads one output file back as a layer, table or message. `dir` is the native working folder,
 /// for formats read with their sidecar files (shapefiles). GeoJSON with values JSON can't hold is
 /// rewritten in place ([`non_finite_as_null`]).
+#[expect(clippy::too_many_arguments, reason = "output loading carries job, folder, notices and remaining split budget")]
 fn load(
     file_name: &str,
     file: &mut Vec<u8>,
@@ -2103,6 +2114,7 @@ fn load(
     dir: Option<&Path>,
     messages: &mut Vec<String>,
     losses: &mut Vec<LossMessage>,
+    budget_remaining: Option<&mut u64>,
 ) -> Option<OutputLayer> {
     let mut ext = Path::new(file_name).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let bytes: &[u8] = file;
@@ -2140,7 +2152,10 @@ fn load(
     match ext.as_str() {
         "tif" | "tiff" | "asc" => match rustgis_data::raster::read_bytes(file_name, bytes) {
             Ok(grey) => {
-                let bytes = if ext == "asc" { bytes.to_vec() } else { colours_split(&grey, bytes, layer_name, messages, losses) };
+                // `bytes` always covers the whole `file` for raster extensions (never BOM-stripped),
+                // so moving `file` avoids duplicating unchanged encoded buffers.
+                let raw = std::mem::take(file);
+                let bytes = if ext == "asc" { raw } else { colours_split(&grey, raw, layer_name, messages, losses, budget_remaining) };
                 Some(OutputLayer::Raster { name: layer_name.to_string(), file_name: file_name.to_string(), bytes })
             }
             Err(e) => {
@@ -2384,17 +2399,43 @@ fn hold_in_lonlat_in_place(ds: &mut Dataset) -> rustgis_data::Result<()> {
 /// A GeoTIFF output's bytes for its layer: one of packed colour (a single `UInt32` band of
 /// `0xAABBGGRR`, as Panchromatic Sharpening writes by default) rewritten as red, green, blue and
 /// alpha byte bands before anything holds it as `f32`, which drops the red byte (#2594), and said;
-/// any other as the tool wrote it. `grey` is the file as read.
+/// any other as the tool wrote it. `grey` is the file as read. When `budget_remaining` is given,
+/// the split's extra transient peak must fit within it and the net retained increase is deducted.
 fn colours_split(
     grey: &rustgis_data::raster::Raster,
-    bytes: &[u8],
+    bytes: Vec<u8>,
     layer_name: &str,
     messages: &mut Vec<String>,
     losses: &mut Vec<LossMessage>,
+    budget_remaining: Option<&mut u64>,
 ) -> Vec<u8> {
+    use rustgis_data::capped::Limit;
     use rustgis_data::raster::geotiff;
-    match geotiff::unpack_rgba(grey, bytes).and_then(|r| r.map(|r| geotiff::write_all(&r)).transpose()) {
+    // Extra peak during `write_all_within` beyond `grey` and `bytes`: four f32 bands (16), four
+    // byte channels (4), interleaved RGBA buffer (4), plus strip compression scratch (4) = 28
+    // bytes/pixel, plus the encoded TIFF capped by `Limit`.
+    const REWRITE_SCRATCH_PER_PIXEL: u64 = 28;
+    let old_len = bytes.len() as u64;
+    let pixels = u64::from(grey.width).saturating_mul(u64::from(grey.height));
+    let rewrite = match budget_remaining.as_deref() {
+        Some(&remaining) => geotiff::unpack_rgba_budgeted(grey, &bytes, remaining, REWRITE_SCRATCH_PER_PIXEL).and_then(|r| {
+            r.map(|r| {
+                let scratch = pixels.saturating_mul(REWRITE_SCRATCH_PER_PIXEL);
+                let out_cap = usize::try_from(remaining.saturating_sub(scratch)).unwrap_or(usize::MAX);
+                geotiff::write_all_within(&r, &Limit::new(out_cap))
+            })
+            .transpose()
+        }),
+        None => geotiff::unpack_rgba(grey, &bytes).and_then(|r| r.map(|r| geotiff::write_all(&r)).transpose()),
+    };
+    match rewrite {
         Ok(Some(rgba)) => {
+            if let Some(remaining) = budget_remaining {
+                // One decoded f32 band and the original encoded bytes were already counted;
+                // splitting replaces them with four decoded f32 bands and the new encoded TIFF.
+                let retained_extra = (rgba.len() as u64).saturating_add(pixels.saturating_mul(12)).saturating_sub(old_len);
+                *remaining = remaining.saturating_sub(retained_extra);
+            }
             messages.push(format!(
                 "{layer_name}: its one band of packed colours (alpha, blue, green and red bytes) was split into red, green and blue bands, see-through where alpha is 0 or the pixel is no-data"
             ));
@@ -2408,19 +2449,19 @@ fn colours_split(
             }
             rgba
         }
-        Ok(None) => bytes.to_vec(),
+        Ok(None) => bytes,
         // Undecided: the band may not be colour at all, so no loss is claimed.
         Err(rustgis_data::DataError::Unsupported(why)) => {
             messages.push(format!(
                 "{layer_name}: its one band couldn't be checked for packed colours ({why}): it is kept as written; if it holds packed colours, their red byte is lost"
             ));
-            bytes.to_vec()
+            bytes
         }
         Err(e) => {
             messages.push(format!(
                 "{layer_name}: its one band of packed colours couldn't be split into red, green and blue bands ({e}): it is kept as one band of 32-bit floats, which lose the red byte"
             ));
-            bytes.to_vec()
+            bytes
         }
     }
 }
@@ -2749,6 +2790,7 @@ fn load_csv_part(
     messages: &mut Vec<String>,
     losses: &mut Vec<LossMessage>,
     emptied: &mut usize,
+    budget_remaining: Option<&mut u64>,
 ) -> Option<OutputLayer> {
     let csv = Path::new(file_name).extension().is_some_and(|e| e.eq_ignore_ascii_case("csv"));
     let part_emptied = if csv {
@@ -2762,7 +2804,7 @@ fn load_csv_part(
     } else {
         0
     };
-    let layer = load(file_name, bytes, layer_name, job, dir, messages, losses)?;
+    let layer = load(file_name, bytes, layer_name, job, dir, messages, losses, budget_remaining)?;
     *emptied += part_emptied;
     Some(layer)
 }
@@ -2780,11 +2822,49 @@ fn emptied_note(output: &str, emptied: usize, losses: &mut Vec<LossMessage>) {
     });
 }
 
+/// The numbered raster files a tool writes beside the output path it was given. PCA writes one
+/// file per component instead of the declared path; its inverse writes one per reconstructed
+/// image. The number stays as text so an unexpectedly large one is still loaded, not dropped by
+/// an integer conversion.
+fn numbered_output<'a>(tool: &str, requested: &str, written: &'a str) -> Option<(&'static str, &'a str)> {
+    let kind = match tool {
+        "principal_component_analysis" => "comp",
+        "inverse_pca" => "img",
+        _ => return None,
+    };
+    let requested = Path::new(requested).file_stem()?.to_str()?;
+    let written = Path::new(written).file_stem()?.to_str()?;
+    let number = written.strip_prefix(requested)?.strip_prefix('_')?.strip_prefix(kind)?;
+    (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())).then_some((kind, number))
+}
+
+/// Compares non-negative whole numbers held as decimal text, without a size limit.
+fn numeric_text_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    fn significant(n: &str) -> &str {
+        let n = n.trim_start_matches('0');
+        if n.is_empty() { "0" } else { n }
+    }
+    let (a_number, b_number) = (significant(a), significant(b));
+    a_number.len().cmp(&b_number.len()).then_with(|| a_number.cmp(b_number)).then_with(|| a.len().cmp(&b.len())).then_with(|| a.cmp(b))
+}
+
 /// Turns a finished run into layers and messages. `files` are the new files in the working
 /// folder (by file name), `lines` what the runner printed (its last line, if JSON, holds the
 /// tool's structured results), `dir` the native working folder if there is one. A file's bytes
-/// may be rewritten in their buffer as they are read ([`load`]).
+/// may be rewritten or moved out of their buffer as they are read ([`load`]).
 pub fn finish(job: &Job, files: &mut [(String, Vec<u8>)], lines: &[String], dir: Option<&Path>) -> ToolResult {
+    finish_within(job, files, lines, dir, None)
+}
+
+/// [`finish`], additionally bounding packed-colour raster splits against `budget_remaining` when
+/// supplied by the native output collector.
+pub(crate) fn finish_within(
+    job: &Job,
+    files: &mut [(String, Vec<u8>)],
+    lines: &[String],
+    dir: Option<&Path>,
+    mut budget_remaining: Option<u64>,
+) -> ToolResult {
     let mut lines: Vec<&str> = lines.iter().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
     let outputs = match lines.last().map(|l| serde_json::from_str::<Value>(l)) {
         Some(Ok(Value::Object(m))) => {
@@ -2804,55 +2884,103 @@ pub fn finish(job: &Job, files: &mut [(String, Vec<u8>)], lines: &[String], dir:
     messages.extend(lines.into_iter().take(40).map(str::to_string));
 
     let mut layers = Vec::new();
+    let mut used_names: Vec<String> = Vec::new();
+    let mut used_slots = vec![false; files.len()];
+    let mut shortened_names = 0usize;
     for (file, name) in &job.outputs {
-        // A tool may pick its own extension (a shapefile for a vector output).
+        // A tool may pick its own extension (a shapefile for a vector output). Each slot in
+        // `files` is matched at most once so moving its buffer out in `load` never leaves a later
+        // output reading an emptied slot.
         let stem = Path::new(file).file_stem();
-        let found = files.iter().position(|(f, _)| f == file).or_else(|| {
-            files.iter().position(|(f, _)| {
+        let unused = |i: usize| !used_slots.get(i).copied().unwrap_or(false);
+        let found = files.iter().enumerate().position(|(i, (f, _))| unused(i) && f == file).or_else(|| {
+            files.iter().enumerate().position(|(i, (f, _))| {
                 let p = Path::new(f);
-                p.file_stem() == stem && p.extension().is_some_and(|e| e != "dbf" && e != "shx" && e != "prj")
+                unused(i) && p.file_stem() == stem && p.extension().is_some_and(|e| e != "dbf" && e != "shx" && e != "prj")
             })
         });
-        let Some((f, bytes)) = found.and_then(|i| files.get_mut(i)) else { continue };
-        let blocks = if Path::new(f.as_str()).extension().is_some_and(|e| e.eq_ignore_ascii_case("csv")) {
-            match csv_blocks(bytes) {
-                Ok(b) => b,
-                Err(e) => {
-                    messages.push(format!("{name}: {e}"));
+        let mut found: Vec<(usize, Option<String>)> = found.into_iter().map(|i| (i, None)).collect();
+        let mut numbered_files: Vec<(usize, &str, String)> = files
+            .iter()
+            .enumerate()
+            .filter(|(i, (f, _))| unused(*i) && Path::new(f).extension().is_some_and(|e| e != "dbf" && e != "shx" && e != "prj"))
+            .filter_map(|(i, (f, _))| numbered_output(&job.tool, file, f).map(|(kind, number)| (i, kind, number.to_string())))
+            .collect();
+        numbered_files.sort_by(|(_, _, a), (_, _, b)| numeric_text_cmp(a, b));
+        found.extend(numbered_files.into_iter().map(|(i, kind, number)| (i, Some(format!("{kind}{number}")))));
+        for (i, suffix) in found {
+            if let Some(slot) = used_slots.get_mut(i) {
+                if *slot {
                     continue;
                 }
+                *slot = true;
             }
-        } else {
-            Vec::new()
-        };
-        let mut emptied = 0;
-        if blocks.len() < 2 {
-            if let Some(l) = load_csv_part(f, bytes, name, job, dir, &mut messages, &mut losses, &mut emptied) {
-                layers.push(l);
+            let Some((f, bytes)) = files.get_mut(i) else { continue };
+            let (layer_name, was_shortened) = match suffix.as_deref() {
+                None => (name.clone(), false),
+                Some(suffix) => {
+                    let suffix_text = format!(" {suffix}");
+                    let chosen = numbered(name, &suffix_text, |candidate| used_names.iter().any(|u| u.eq_ignore_ascii_case(candidate)));
+                    let unclipped = chosen.strip_prefix(name.as_str()).is_some_and(|rest| rest.starts_with(&suffix_text));
+                    (chosen, !unclipped)
+                }
+            };
+            let blocks = if Path::new(f.as_str()).extension().is_some_and(|e| e.eq_ignore_ascii_case("csv")) {
+                match csv_blocks(bytes) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        messages.push(format!("{layer_name}: {e}"));
+                        continue;
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            let mut emptied = 0;
+            if blocks.len() < 2 {
+                if let Some(l) =
+                    load_csv_part(f, bytes, &layer_name, job, dir, &mut messages, &mut losses, &mut emptied, budget_remaining.as_mut())
+                {
+                    layers.push(l);
+                    used_names.push(layer_name.clone());
+                    if was_shortened {
+                        shortened_names += 1;
+                    }
+                }
+                emptied_note(&layer_name, emptied, &mut losses);
+                continue;
             }
-            emptied_note(name, emptied, &mut losses);
-            continue;
-        }
-        // A report made of tables of different widths (Generalized Linear Regression's model
-        // block, then its terms, #4501): each is read as its own table under its own header, so
-        // none loses the columns past the first's. The first keeps the output's name; the others
-        // are named after their header's first cell.
-        // The names given (each block's, read or not) and the tables read, which the note lists:
-        // one that wasn't read has said why.
-        let (mut given, mut read) = (Vec::new(), Vec::new());
-        for (i, block) in blocks.iter().enumerate() {
-            let block_name = if i == 0 { name.clone() } else { block_name(name, bytes, block, &given) };
-            let mut part = bytes.get(block.clone()).unwrap_or_default().to_vec();
-            if let Some(l) = load_csv_part(f, &mut part, &block_name, job, dir, &mut messages, &mut losses, &mut emptied) {
-                layers.push(l);
-                read.push(block_name.clone());
+            // A report made of tables of different widths (Generalized Linear Regression's model
+            // block, then its terms, #4501): each is read as its own table under its own header, so
+            // none loses the columns past the first's. The first keeps the output's name; the others
+            // are named after their header's first cell.
+            // The names given (each block's, read or not) and the tables read, which the note lists:
+            // one that wasn't read has said why.
+            let (mut given, mut read) = (Vec::new(), Vec::new());
+            for (i, block) in blocks.iter().enumerate() {
+                let block_name = if i == 0 { layer_name.clone() } else { block_name(&layer_name, bytes, block, &given) };
+                let mut part = bytes.get(block.clone()).unwrap_or_default().to_vec();
+                if let Some(l) =
+                    load_csv_part(f, &mut part, &block_name, job, dir, &mut messages, &mut losses, &mut emptied, budget_remaining.as_mut())
+                {
+                    layers.push(l);
+                    read.push(block_name.clone());
+                }
+                given.push(block_name);
             }
-            given.push(block_name);
+            emptied_note(&layer_name, emptied, &mut losses);
+            if !read.is_empty() {
+                used_names.extend(read.iter().cloned());
+                if was_shortened {
+                    shortened_names += 1;
+                }
+                messages.push(blocks_note(&layer_name, blocks.len(), &read));
+            }
         }
-        emptied_note(name, emptied, &mut losses);
-        if !read.is_empty() {
-            messages.push(blocks_note(name, blocks.len(), &read));
-        }
+    }
+    if shortened_names > 0 {
+        let what = if shortened_names == 1 { "output name was" } else { "output names were" };
+        messages.push(format!("{}: {shortened_names} numbered {what} cut to fit within {MAX_OUTPUT_NAME} characters", job.name));
     }
     // Statistics and other results the tool returns rather than writes (paths of the outputs,
     // which came back as layers, are left out).
@@ -2882,7 +3010,7 @@ fn run(spec: &ToolSpec, inputs: &dyn Inputs, params: &Value) -> Result<ToolResul
     let job = prepare(spec, inputs, params)?;
     #[cfg(not(target_arch = "wasm32"))]
     {
-        native::run(&job).map_err(|e| format!("{}: {e}", spec.name))
+        native::run(&job).map_err(|e| rustgis_data::error::ErrorCode::with_context(&e, spec.name))
     }
     #[cfg(target_arch = "wasm32")]
     {

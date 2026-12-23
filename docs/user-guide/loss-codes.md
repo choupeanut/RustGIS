@@ -198,7 +198,7 @@ The date the coordinates are valid at (the coordinate epoch) was not kept, so po
 
 Whole features, rows or items were left out because they could not be read, are not supported, or were replaced by a later GeoJSON `"features"` member.
 
-**Where you see it:** reading GeoJSON, GeoRSS, OpenStreetMap, spreadsheet, GRIB, GrADS or point-cloud (LAS and LAZ) files, reading back a GeoLibre tool's vector output, scanning the images in a GeoTIFF read in place, and running the Geostatistical Wizard, IDW Interpolation, Ordinary Kriging or Kernel Density. Points Along Lines gives it for point features and for lines with no measurable segment, and Tabulate Intersection for zone or class features with no polygon. Union, Symmetrical Difference and Update give it for a feature of the overlay or update layer left out for having no polygon or no area (Update writes a polygon whose parts have no area as it is): Update writes every usable feature, and Union and Symmetrical Difference write its part outside the input (Union also joins overlapping parts to input rows), so the left-out feature's attributes appear nowhere in the output. Clip, Erase, Split, Intersect and Identity give a plain notice instead (Clip gives the same plain notice for a single polygon with no area): they never write a row of the overlay or mask layer's own, and a feature with no polygon or no area gives them nothing to cut or join, so their output is the same. A feature service read page by page (by a command or the app's service dialog) gives it when a page or a description it needs can't be read, or its pages can't be followed, and the rest of the features aren't read.
+**Where you see it:** reading GeoJSON, GeoRSS, OpenStreetMap, spreadsheet, GRIB, GrADS or point-cloud (LAS and LAZ) files, reading back a GeoLibre tool's vector output, scanning the images in a GeoTIFF read in place, and running the Geostatistical Wizard, IDW Interpolation, Ordinary Kriging or Kernel Density. Points Along Lines gives it for point features and for lines with no measurable segment, and Tabulate Intersection for zone or class features with no polygon. Union, Symmetrical Difference and Update give it for a feature of the overlay or update layer left out for having no polygon or no area (Update writes a polygon whose parts have no area as it is): Update writes every usable feature, and Union and Symmetrical Difference write its part outside the input (Union also joins overlapping parts to input rows), so the left-out feature's attributes appear nowhere in the output. Clip, Erase, Split, Intersect and Identity give a plain notice instead (Clip gives the same plain notice for a single polygon with no area): they never write a row of the overlay or mask layer's own, and a feature with no polygon or no area gives them nothing to cut or join, so their output is the same. A feature service read page by page (by a command or the app's service dialog) gives it when a page or a description it needs can't be read, or its pages can't be followed, and the rest of the features aren't read. A layout chart drawn as a range gives it for the rows it leaves out with a value in only one of its two fields, past its "bars" limit or past a number's range, and the features with no number in them.
 
 **What to do:** Correct those features in the source, or read the source in the way the notice suggests.
 
@@ -461,13 +461,25 @@ Unsupported details of a saved data source were left out when this session repla
 
 **What to do:** Review the saved data source and re-enter its details in a version of RustGIS that supports them.
 
+### `dropped.sort-order` { #dropped.sort-order }
+
+A file written again no longer says its rows are sorted: they are written in the layer's order, which edits may have changed.
+
+**Where you see it:** publishing a layer's edits back to its GeoParquet (Publish to Source).
+
+**What to do:** If a program relies on the file's sort order, sort the file again with that program after publishing.
+
 ### `dropped.reference` { #dropped.reference }
 
 Something that refers to an item that isn't there, such as a layout element or map series tied to a map frame its layout lacks, was left out.
 
-**Where you see it:** opening a project or importing a layout file.
+**Where you see it:** opening a project, importing a layout file, or deleting a field
+(`edit.deleteField`) used as a relationship key; exporting a layout, or changing the titles, text
+size or order of a bivariate key, when the key's layer, or its frame's map, is no longer there, so
+the key draws an empty placeholder; giving a bivariate key another layer, whose classes its order
+doesn't name.
 
-**What to do:** Correct the file so it holds the item referred to, or add what was left out again.
+**What to do:** Correct the file so it holds the item referred to, or add what was left out again. After deleting a relationship's key field, Undo brings the relationship back; otherwise define it again.
 
 ### `dropped.symbol-layers` { #dropped.symbol-layers }
 
@@ -487,7 +499,7 @@ Draw effects of an imported style were left out: the drop shadows and outer glow
 
 ### `dropped.qgis-export` { #dropped.qgis-export }
 
-A layer's look was exported as a QGIS style (`.qml`) without part of it: settings a style written by RustGIS doesn't hold yet (label callouts, other places tried round a point and every label drawn where they crowd, labels moved by hand, which QGIS keeps beside its style, classes of an empty value, diagrams, sizes and widths by a field's range of values, sizes, colours and angles from fields or expressions on a marker of several marks, a line of several strokes or a polygon of several fills, masks, and points' hash marks), that a QGIS style doesn't hold (definition queries, which QGIS keeps on the layer as its filter rather than in its style, and time windows), that QGIS has no setting for (hexagon and square bins, display filters, draw priority, an extrusion's base and its walls facing away, labels' viewing distances, two lines or smaller sizes tried where a label doesn't fit, an order by expression, room kept round a label, duplicates left out, crowded labels moved apart, labels curved along or turned square to another layer's lines, names fitted to their lines, and other places tried along a line or inside a polygon), that a QGIS style can't keep undrawn (Merge features or Fill outside polygons, a heat map, clusters or displacement on a layer that isn't of points, clusters or displacement under a heat map, or an extrusion on a layer that isn't of polygons, or sizes, fill colours and angles from fields or expressions on layers RustGIS doesn't draw them on, each kept but not drawn), or that a QGIS renderer can't hold (an extrusion of a layer with classes or proportional symbols, in degrees, or of a height QGIS's 2.5D renderer can't take, written flat, and the point symbols kept under a heat map).
+A layer's look was exported as a QGIS style (`.qml`) without part of it: settings a style written by RustGIS doesn't hold yet (label callouts, other places tried round a point and every label drawn where they crowd, labels moved by hand, which QGIS keeps beside its style, classes of an empty value, diagrams, sizes, widths, colours and angles from fields (by a range of values too) or expressions on a marker of several marks, a line of several strokes or a polygon of several fills, masks, and points' hash marks), that a QGIS style doesn't hold (definition queries, which QGIS keeps on the layer as its filter rather than in its style, and time windows), that QGIS has no setting for (hexagon and square bins, display filters, draw priority, an extrusion's base and its walls facing away, labels' viewing distances, two lines or smaller sizes tried where a label doesn't fit, an order by expression, room kept round a label, duplicates left out, crowded labels moved apart, labels curved along or turned square to another layer's lines, names fitted to their lines, and other places tried along a line or inside a polygon), that a QGIS style can't keep undrawn (Merge features or Fill outside polygons, a heat map, clusters or displacement on a layer that isn't of points, clusters or displacement under a heat map, or an extrusion on a layer that isn't of polygons, or sizes, fill colours and angles from fields or expressions on layers RustGIS doesn't draw them on, each kept but not drawn), or that a QGIS renderer can't hold (an extrusion of a layer with classes or proportional symbols, in degrees, or of a height QGIS's 2.5D renderer can't take, written flat, and the point symbols kept under a heat map).
 
 **Where you see it:** exporting a layer's style as a QGIS style (**Export QGIS Style…** in the Symbology pane, `style.exportQgis`).
 
@@ -511,11 +523,11 @@ A relief preset held settings this version doesn't apply from a preset (a newer 
 
 ### `dropped.relief-color` { #dropped.relief-color }
 
-A Shaded Relief's tones (its shadow, flat-ground and highlight colors) or its color ramp were left out because another way of coloring the relief replaced them: tones replace a color ramp, a color ramp or a light color replaces the tones, as a relief takes one of them, and another Symbology type than Shaded Relief replaces the tones with its own colors.
+A Shaded Relief's tones (its shadow, flat-ground and highlight colors), its color ramp or its colored light were left out because another way of coloring the relief replaced them: tones replace a color ramp or a colored light, a color ramp or a light color replaces the tones, as a relief takes one of them, and another Symbology type than Shaded Relief replaces the tones with its own colors.
 
-**Where you see it:** giving a toned relief a color ramp or a light color (`raster.symbology`, or a color scheme with `layer.ramp`), giving tones to a relief that has a ramp (`raster.symbology`), choosing another Symbology type for a toned relief (`raster.symbology`), or applying a relief preset that holds tones to a layer with a color ramp (`raster.reliefPreset`), which leaves the tones out.
+**Where you see it:** giving a toned relief a color ramp or a light color (`raster.symbology`, or a color scheme with `layer.ramp`), giving tones to a relief that has a ramp or colored light (`raster.symbology`), choosing another Symbology type for a toned relief (`raster.symbology`), or applying a relief preset that holds tones to a layer with a color ramp (`raster.reliefPreset`), which leaves the tones out.
 
-**What to do:** Set the one that was left out again, keeping only one of the tones and a color ramp on the layer (Undo brings back what the layer held before the command); for a preset's tones, make the relief grey (`"grey": true` on `raster.symbology`) and apply the preset again.
+**What to do:** Set the one that was left out again, keeping only tones or a color ramp and colored light on the layer (Undo brings back what the layer held before the command); for a preset's tones, make the relief grey (`"grey": true` on `raster.symbology`) and apply the preset again.
 
 ### `dropped.legend-setting` { #dropped.legend-setting }
 
@@ -647,6 +659,17 @@ this loss; the skipped note says that the symbols were left out.
 
 **What to do:** Embed the picture in the QGIS style or project, or put a readable picture file within the limits beside the style or project and import that style or project from its file.
 
+### `dropped.color-key` { #dropped.color-key }
+
+A layout's colorbar or bivariate key was drawn as an empty placeholder, as its layer is no longer drawn in a way it can show.
+
+**Where you see it:** exporting a layout, after the element's layer was given another symbology or
+stacked strokes or fills, and, for a bivariate key, colours set by an expression or classes the key's
+order doesn't name, also when the key's titles, text size, layer or order is changed. A key whose
+layer is gone is [`dropped.reference`](#dropped.reference).
+
+**What to do:** Draw the layer again in a way the element shows, which its notice says, or pick another layer for it. For a bivariate key whose order no longer names the classes, give the order again, or null for the usual one.
+
 ### `dropped.element` { #dropped.element }
 
 An element of an XML file that this reader doesn't keep was left out, such as the extensions, links and satellite counts of GPX points.
@@ -712,12 +735,15 @@ Changed means data is still there but was altered, such as cut short or rounded.
 
 ### `dropped.chart-shape` { #dropped.chart-shape }
 
-A layout chart did not draw some of its values in full: a treemap draws no box for a value of zero or below, a box drawn under a point across not to its share, a line of its key wider than the chart cut short with an ellipsis, and nothing but its placeholder when its title or its key leaves its boxes no room.
+A layout chart did not draw some of its values in full: a treemap draws no box for a value of zero or below, a box drawn under a point across not to its share, a line of its key wider than the chart cut short with an ellipsis, and nothing but its placeholder when its title or its key leaves its boxes no room; a range draws its rows as bars when its second field is gone from its layer, a row past its maximum to the end of its scale, and nothing but its placeholder when its labels, values and marks leave its rows no room.
 
 **Where you see it:** adding or changing a layout chart drawn as a treemap, and exporting a layout
 or a report that shows one. The notice says how many bars got no box, how many boxes are drawn
 under a point across, how many lines of its key are cut short, or that its title or its key leaves
 its boxes no room. A box too small for its text isn't a loss: the key under the boxes names it.
+
+A layout chart drawn as a range says it too when its second field is gone from its layer, so it is
+drawn as bars, when a row runs past its maximum, and when its box leaves its rows no room.
 
 **What to do:** Give the chart a larger box, a shorter title, shorter names or fewer bars (a lower "bars" count, with an Other bar). A chart of a bar per feature can leave its values of zero and below out with a definition query; a grouped chart can't, as the query changes each group's sum.
 
@@ -1063,7 +1089,7 @@ A web style draws part of a layer's symbology differently from the map, such as 
 
 ### `approximated.qgis-export` { #approximated.qgis-export }
 
-An exported QGIS style (`.qml`) holds part of a layer's look otherwise than RustGIS draws it, such as proportional symbols written as one symbol of their base size, classes by an expression, label classes by a clause, labels' text, sizes, colours and angles by an expression, or a heat map's weight written as RustGIS has it, which QGIS may read otherwise, a heat map's colour ramp sampled where the style has no room for all the places it turns, image markers written as circles, an extrusion raised on the map by QGIS's 2.5D renderer, labels beside a line's middle written centred on it, polygon labels curved along their centre lines written centred, offsets of labels QGIS doesn't offset left out, a halo in a colour that stands out from each label's own colour written in one colour, how much labels keep off the layer's features written as QGIS's obstacle weight, markers smaller than a point written at a point, classes switched off that only expressions paint written switched on, a class order set by hand that Import QGIS Style sorts again, font markers' characters XML can't hold written as A, a transparency that isn't a number written opaque, or class values, labels, field names, expressions and font names written without the characters XML can't hold.
+An exported QGIS style (`.qml`) holds part of a layer's look otherwise than RustGIS draws it, such as proportional symbols of a layer that isn't of points written as one symbol of their base size, sizes and widths by a field's range of values left out under an expression's, markers smaller than a point or lines of no width by such a range, a range too narrow for QGIS, classes by an expression, label classes by a clause, labels' text, sizes, colours and angles by an expression, or a heat map's weight written as RustGIS has it, which QGIS may read otherwise, a heat map's colour ramp sampled where the style has no room for all the places it turns, image markers written as circles, an extrusion raised on the map by QGIS's 2.5D renderer, labels beside a line's middle written centred on it, polygon labels curved along their centre lines written centred, offsets of labels QGIS doesn't offset left out, a halo in a colour that stands out from each label's own colour written in one colour, how much labels keep off the layer's features written as QGIS's obstacle weight, markers smaller than a point written at a point, classes switched off that only expressions paint written switched on, a class order set by hand that Import QGIS Style sorts again, font markers' characters XML can't hold written as A, a transparency that isn't a number written opaque, or class values, labels, field names, expressions and font names written without the characters XML can't hold.
 
 **Where you see it:** exporting a layer's style as a QGIS style (**Export QGIS Style…** in the Symbology pane, `style.exportQgis`).
 
@@ -1071,11 +1097,11 @@ An exported QGIS style (`.qml`) holds part of a layer's look otherwise than Rust
 
 ### `approximated.qgis-import` { #approximated.qgis-import }
 
-A QGIS style read by Import QGIS Style (or with a QGIS project) draws part of a layer's look otherwise than QGIS draws it: a heat map's radius, its colour ramp where RustGIS's fade from clear can't follow it, its render quality or its legend's colour bar, or the heat map left out on a layer that isn't of points or is drawn as tiles; point clusters' or displacement's colour, opacity, shape, distances, placement or labels, or grouping left out on a layer that isn't of points, is drawn as tiles or is under a heat map; or a 2.5D renderer's features drawn flat, some (a height of 0 or less, or no number) or all (a height or symbol RustGIS's extrusion doesn't take, a layer in degrees or not of polygons, a field the layer hasn't).
+A QGIS style read by Import QGIS Style (or with a QGIS project) draws part of a layer's look otherwise than QGIS draws it: a heat map's radius, its colour ramp where RustGIS's fade from clear can't follow it, its render quality or its legend's colour bar, or the heat map left out on a layer that isn't of points or is drawn as tiles; point clusters' or displacement's colour, opacity, shape, distances, placement or labels, or grouping left out on a layer that isn't of points, is drawn as tiles or is under a heat map; or a 2.5D renderer's features drawn flat, some (a height of 0 or less, or no number) or all (a height or symbol RustGIS's extrusion doesn't take, a layer in degrees or not of polygons, a field the layer hasn't); sizes or widths by a field the layer hasn't are drawn at its symbols' own; or a curve drawn by hand in a size, width or angle assistant isn't followed.
 
 **Where you see it:** importing a QGIS style (**Import QGIS Style…** in the Symbology pane, `style.importQgis`) or opening a QGIS project (`project.importQgis`) whose layers have a heat map, point clusters or displacement, or a 2.5D renderer.
 
-**What to do:** Check the layer against QGIS, and set the part the notice names by hand in the Symbology pane where it has the setting (RustGIS picks a heat map's render quality itself and shows its legend as the layer's point symbol, which can't be set).
+**What to do:** Check the layer against QGIS, and set the part the notice names by hand in the Symbology pane where it has the setting (RustGIS picks a heat map's render quality itself and draws its own colour bar in legends, which takes no QGIS legend settings).
 
 ### `approximated.service-style` { #approximated.service-style }
 

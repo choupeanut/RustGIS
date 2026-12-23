@@ -1632,6 +1632,17 @@ impl Raster {
         self.bands.iter().zip(&self.scales).map(|(band, given)| given.as_ref().map(|(s, _)| *s).filter(|s| taken(band, s))).collect()
     }
 
+    /// Whether [`Raster::to_physical`] would change a value: some band has a pending scale that is not left as
+    /// stored (a colour table, named classes, an alpha band or a scale that can't be applied).
+    pub fn has_applicable_scale(&self) -> bool {
+        let palette = matches!(self.color, ColorHint::Palette(_));
+        let alpha = self.color.alpha(self.bands.len()).is_some();
+        self.scales.iter().enumerate().any(|(i, given)| {
+            let classes = self.bands.get(i).is_some_and(|b| !b.classes.is_empty());
+            given.as_ref().is_some_and(|(scaling, _)| unscaled_because(palette, classes, alpha, scaling).is_none())
+        })
+    }
+
     /// Applies the scales and offsets [`Raster::apply_pam`] found, in place: each valid value `v`
     /// of such a band becomes `v × scale + offset`, so the values are in the units the file says
     /// they mean, and the raster is `Float32`. No-data is compared before scaling, as GDAL defines
@@ -1806,6 +1817,15 @@ impl Raster {
         let (sx, sy) = self.file_pixels();
         let (ox, oy) = self.file_origin();
         (x * sx + ox, y * sy + oy)
+    }
+
+    /// The displayed column and row of a point given in the original file's pixels: the way back of
+    /// [`Raster::file_position`], for drawing a control point on the image.
+    pub fn display_position(&self, file_col: f64, file_row: f64) -> (f64, f64) {
+        let (sx, sy) = self.file_pixels();
+        let (ox, oy) = self.file_origin();
+        let (x, y) = ((file_col - ox) / sx, (file_row - oy) / sy);
+        from_stored(self.file_grid().orientation, f64::from(self.width), f64::from(self.height), x, y)
     }
 
     /// Whether this scan's box is for the EXIF-oriented pixels (#5100).
@@ -3106,6 +3126,20 @@ fn to_stored<T: Copy + std::ops::Sub<Output = T>>(orientation: Orientation, righ
     }
 }
 
+/// The displayed coordinates of a point on the stored grid: [`to_stored`] undone.
+fn from_stored(orientation: Orientation, right: f64, bottom: f64, x: f64, y: f64) -> (f64, f64) {
+    match orientation {
+        Orientation::NoTransforms => (x, y),
+        Orientation::FlipHorizontal => (right - x, y),
+        Orientation::Rotate180 => (right - x, bottom - y),
+        Orientation::FlipVertical => (x, bottom - y),
+        Orientation::Rotate90FlipH => (y, x),
+        Orientation::Rotate90 => (right - y, x),
+        Orientation::Rotate270FlipH => (right - y, bottom - x),
+        Orientation::Rotate270 => (y, bottom - x),
+    }
+}
+
 /// The mapping back to a scan's file pixels when an extent placement embeds
 /// a GeoTIFF of the displayed pixels. The TIFF itself has no JPEG orientation.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -3373,15 +3407,9 @@ fn north_up<B: AsRef<[f32]>>(bands: &[B], w: u32, h: u32, affine: [f64; 6], max:
     north_up_from(bands, SampleGrid { width: w, height: h, orientation: Orientation::NoTransforms }, affine, max)
 }
 
-/// A rotated world file already resamples its input. Look up each stored pixel
-/// in the oriented bands so failure still hands back the original scan.
-fn north_up_from<B: AsRef<[f32]>>(
-    bands: &[B],
-    grid: SampleGrid,
-    affine: [f64; 6],
-    max: usize,
-) -> Result<(Vec<Vec<f32>>, u32, u32, GeoTransform)> {
-    let (w, h) = grid.size();
+/// Dimensions and grid origin for resampling a `w × h` raster with `nbands` bands and an affine
+/// transform into a north-up grid within `max` samples: returns `(ow, oh, cell, min_x, max_y)`.
+pub(crate) fn north_up_size(w: u32, h: u32, nbands: usize, affine: [f64; 6], max: usize) -> Result<(u32, u32, f64, f64, f64)> {
     let [x0, xc, xr, y0, yc, yr] = affine;
     let det = xc * yr - xr * yc;
     if !affine.iter().all(|v| v.is_finite()) || !det.is_normal() {
@@ -3391,7 +3419,7 @@ fn north_up_from<B: AsRef<[f32]>>(
     let corners = [(0.0, 0.0), (fw, 0.0), (0.0, fh), (fw, fh)].map(|(c, r)| (x0 + c * xc + r * xr, y0 + c * yc + r * yr));
     let (min_x, max_x) = corners.iter().fold((f64::MAX, f64::MIN), |(a, b), (x, _)| (a.min(*x), b.max(*x)));
     let (min_y, max_y) = corners.iter().fold((f64::MAX, f64::MIN), |(a, b), (_, y)| (a.min(*y), b.max(*y)));
-    let nbands = bands.len().max(1);
+    let nbands = nbands.max(1);
     let mut cell = det.abs().sqrt();
     let size = |cell: f64| (((max_x - min_x) / cell).ceil().max(1.0), ((max_y - min_y) / cell).ceil().max(1.0));
     let (mut ow, mut oh) = size(cell);
@@ -3408,7 +3436,22 @@ fn north_up_from<B: AsRef<[f32]>>(
     if ow * oh * nbands as f64 > max as f64 {
         return Err(DataError::Format(format!("{w} × {h} pixels turned is too large to open")));
     }
-    let (ow, oh) = (ow as u32, oh as u32);
+    Ok((ow as u32, oh as u32, cell, min_x, max_y))
+}
+
+/// A rotated world file already resamples its input. Look up each stored pixel
+/// in the oriented bands so failure still hands back the original scan.
+fn north_up_from<B: AsRef<[f32]>>(
+    bands: &[B],
+    grid: SampleGrid,
+    affine: [f64; 6],
+    max: usize,
+) -> Result<(Vec<Vec<f32>>, u32, u32, GeoTransform)> {
+    let (w, h) = grid.size();
+    let [x0, xc, xr, y0, yc, yr] = affine;
+    let det = xc * yr - xr * yc;
+    let (fw, fh) = (f64::from(w), f64::from(h));
+    let (ow, oh, cell, min_x, max_y) = north_up_size(w, h, bands.len(), affine, max)?;
     let mut out = (0..bands.len()).map(|_| filled(ow as usize, oh as usize, f32::NAN)).collect::<Result<Vec<_>>>()?;
     for row in 0..oh {
         let y = max_y - (f64::from(row) + 0.5) * cell - y0;
@@ -5364,6 +5407,25 @@ mod scan_tests {
             let r = read_scan_limited("scan", Cursor::new(oriented_jpeg(tag)), 1000).unwrap();
             assert_eq!(r.file_grid().index(20, 2), Some(row * r.width as usize + col));
             assert_eq!(r.file_position(col as f64 + 0.5, row as f64 + 0.5), (41., 5.), "EXIF {tag}");
+        }
+    }
+
+    /// The way back from a control point's file pixels to the displayed image, for drawing it (#5324).
+    #[test]
+    fn scan_display_positions_undo_file_positions() {
+        let sizes = [None, Some(1000)];
+        for limit in sizes {
+            for tag in 1..=8 {
+                let scan = match limit {
+                    None => read_bytes("portrait.jpg", &oriented_jpeg(tag)).unwrap(),
+                    Some(l) => read_scan_limited("scan", Cursor::new(oriented_jpeg(tag)), l).unwrap(),
+                };
+                for (col, row) in [(1.25, 2.5), (0.5, 0.5), (3.0, 7.75)] {
+                    let (fc, fr) = scan.file_position(col, row);
+                    let (c, r) = scan.display_position(fc, fr);
+                    assert!((c - col).abs() < 1e-9 && (r - row).abs() < 1e-9, "EXIF {tag} limit {limit:?}: ({col}, {row}) -> ({c}, {r})");
+                }
+            }
         }
     }
 

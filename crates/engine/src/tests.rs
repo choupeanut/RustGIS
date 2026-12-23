@@ -21,6 +21,8 @@ mod drop_shadow;
 mod empty_group_order;
 #[path = "tests/parquet_columns.rs"]
 mod parquet_columns;
+#[path = "tests/parquet_crs.rs"]
+mod parquet_crs;
 #[path = "tests/parquet_geometry_columns.rs"]
 mod parquet_geometry_columns;
 #[path = "tests/shared_raster_files.rs"]
@@ -64,6 +66,8 @@ mod zip_member_range;
 mod graphics_frames;
 #[path = "tests/graphics_move.rs"]
 mod graphics_move;
+#[path = "tests/layer_tone.rs"]
+mod layer_tone;
 #[path = "tests/plugin_fetch_post.rs"]
 mod plugin_fetch_post;
 #[path = "tests/plugin_fetch_ranges.rs"]
@@ -287,6 +291,8 @@ mod layout_legend_frame;
 
 #[path = "tests/layout_legend_headings.rs"]
 mod layout_legend_headings;
+#[path = "tests/layout_legend_heat.rs"]
+mod layout_legend_heat;
 #[path = "tests/layout_legend_hidden_classes.rs"]
 mod layout_legend_hidden_classes;
 
@@ -2306,7 +2312,6 @@ fn a_style_exported_as_qgis_reads_back() {
     let mut s = world();
     let id = s.map().layer_by_name("Cities").unwrap().id;
     let symbol = |s: &Session| s.map().layer(id).unwrap().symbol(0);
-    // (The sample's cities are sized by population, which the style writes as one size, and says.)
     let one = rustgis_map::Symbol { size: 9.5, ..rustgis_map::Symbol::default_for(rustgis_data::GeometryType::Point, 3) };
     let l = s.map_mut().layer_mut(id).unwrap();
     l.renderer = rustgis_map::Renderer::Single(one);
@@ -2334,6 +2339,32 @@ fn a_style_exported_as_qgis_reads_back() {
     let after = symbol(&s);
     assert_eq!((after.fill, after.stroke, after.marker), (before.fill, before.stroke, before.marker));
     assert!((after.size - before.size).abs() < 1e-4 && (after.stroke_width - before.stroke_width).abs() < 1e-4, "{after:?} {before:?}");
+    // Sized by a field's values, on a layer that has the field and on one that hasn't: said there.
+    s.run("layer.symbology", &json!({"layer": "Cities", "type": "proportional", "field": "pop_max"})).unwrap();
+    let sized = s.map().layer(id).unwrap().renderer.clone();
+    s.run("style.exportQgis", &json!({"layer": "Cities", "path": path})).unwrap();
+    s.run("layer.symbology", &json!({"layer": "Cities", "type": "single"})).unwrap();
+    s.run("style.importQgis", &json!({"layer": "Cities", "path": path})).unwrap();
+    assert_eq!(s.map().layer(id).unwrap().renderer, sized);
+    let written = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, written.replace("value=\"pop_max\"", "value=\"gone\"")).unwrap();
+    let r = s.run("style.importQgis", &json!({"layer": "Cities", "path": path})).unwrap();
+    let said = |r: &serde_json::Value| {
+        r["notes"].as_array().unwrap().iter().any(|n| {
+            n["loss"] == "approximated.qgis-import" && n["text"].as_str().unwrap().starts_with("its sizes by the values of the field gone")
+        })
+    };
+    assert!(said(&r), "{r}");
+    assert!(matches!(s.map().layer(id).unwrap().renderer, rustgis_map::Renderer::Single(_)));
+    // Beside classes too.
+    s.run("layer.symbology", &json!({"layer": "Cities", "type": "unique", "field": "name"})).unwrap();
+    s.run("layer.sizeBy", &json!({"layer": "Cities", "field": "pop_max"})).unwrap();
+    s.run("style.exportQgis", &json!({"layer": "Cities", "path": path})).unwrap();
+    let written = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, written.replace("value=\"pop_max\"", "value=\"gone\"")).unwrap();
+    let r = s.run("style.importQgis", &json!({"layer": "Cities", "path": path})).unwrap();
+    assert!(said(&r), "{r}");
+    assert!(s.map().layer(id).unwrap().size_by.is_none());
 }
 
 /// A QGIS style's raster image markers draw their PNG or JPEG file, read from the style's folder;
@@ -7079,6 +7110,8 @@ fn hostile_junk() -> Vec<Value> {
         json!({"type": "custom", "min": [1e308, "x", null, 4], "max": [null, -1e308, 5]}),
         json!({"type": "custom", "min": [1e308, null, 0], "max": [-1e308, f64::NAN, null], "red": 3}),
         json!({"kind": "colorbar", "ticks": -1e308, "tickSide": 7, "orientation": "x", "layer": "", "reverse": "maybe"}),
+        json!({"kind": "bivariate", "element": 1, "xTitle": "x".repeat(5000), "xClasses": [null, 1e308, {}], "yClasses": "a"}),
+        json!({"kind": "bivariate", "element": 1, "layer": "Countries", "xTitle": "\n", "xClasses": ["", "", 2], "yClasses": [], "textSize": -1e308}),
         json!({"type": "albers", "lon_0": f64::MAX, "lat_1": "x", "lat_2": -1e308}),
         json!({"kind": "legend", "element": 1, "exclude": [null, 7, "", {"x": 1}]}),
         json!({"kind": "text", "element": 1, "font": {"family": "serif"}, "italic": [], "align": 7}),
@@ -13569,6 +13602,94 @@ fn control_point_files_round_trip_and_say_what_they_lose() {
     }
 }
 
+/// #5323: the full control-point answers stay unchanged for every existing caller, while an MCP client can page
+/// either the points read or the text written without its 40,000-byte result preview replacing the structured answer.
+#[test]
+fn large_control_point_files_can_be_paged_without_changing_full_answers() {
+    const MCP_RESULT_BYTES: usize = 40_000;
+    let mut s = world();
+    let points: Vec<Value> = (0..rustgis_data::gcp_file::MAX_POINTS)
+        .map(|i| {
+            let n = i as f64;
+            json!([n + 0.123_456_789, n + 0.987_654_321, -123.456_789_012_345 + n / 10_000.0, 45.678_901_234_567 + n / 10_000.0])
+        })
+        .collect();
+
+    let write_params = json!({"points": &points, "crs": "EPSG:4326", "format": "csv"});
+    let full_write = s.run("raster.gcpWrite", &write_params).unwrap();
+    let full_text = full_write["text"].as_str().unwrap();
+    assert!(full_write.get("offset").is_none() && full_write.get("total_bytes").is_none(), "the default answer has its original shape");
+    assert!(full_write.to_string().len() > MCP_RESULT_BYTES, "the fixture must cross MCP's default result budget");
+
+    let mut rebuilt = String::new();
+    let mut offset = 0_u64;
+    loop {
+        let page = s
+            .run("raster.gcpWrite", &json!({"points": &points, "crs": "EPSG:4326", "format": "csv", "offset": offset, "limit": 6000}))
+            .unwrap();
+        assert!(page.to_string().len() < MCP_RESULT_BYTES, "{offset}: {} bytes", page.to_string().len());
+        assert_eq!(page["offset"], offset);
+        assert_eq!(page["total_bytes"], full_text.len());
+        rebuilt.push_str(page["text"].as_str().unwrap());
+        let Some(next) = page.get("next_offset").and_then(Value::as_u64) else {
+            assert_eq!(page["truncated"], true, "the final non-first page is still a slice of the whole file");
+            break;
+        };
+        assert!(next > offset, "every page makes progress");
+        offset = next;
+    }
+    assert_eq!(rebuilt, full_text);
+
+    let full_read = s.run("raster.gcpRead", &json!({"text": full_text, "format": "csv"})).unwrap();
+    assert_eq!(full_read["points"].as_array().map(Vec::len), Some(points.len()));
+    assert!(full_read.get("offset").is_none() && full_read.get("total_points").is_none(), "the default answer has its original shape");
+    assert!(full_read.to_string().len() > MCP_RESULT_BYTES, "the fixture must cross MCP's default result budget");
+
+    let mut rebuilt_points = Vec::new();
+    let mut offset = 0_u64;
+    loop {
+        let page = s.run("raster.gcpRead", &json!({"text": full_text, "format": "csv", "offset": offset, "limit": 73})).unwrap();
+        assert!(page.to_string().len() < MCP_RESULT_BYTES, "{offset}: {} bytes", page.to_string().len());
+        assert_eq!(page["offset"], offset);
+        assert_eq!(page["total_points"], points.len());
+        rebuilt_points.extend(page["points"].as_array().into_iter().flatten().cloned());
+        let Some(next) = page.get("next_offset").and_then(Value::as_u64) else {
+            break;
+        };
+        assert!(next > offset, "every page makes progress");
+        offset = next;
+    }
+    assert_eq!(rebuilt_points, *full_read["points"].as_array().unwrap());
+
+    // Multi-byte UTF-8 boundary handling and invalid paging bounds.
+    let utf8_id = "https://example.org/café/canvas";
+    let iiif_full = s
+        .run(
+            "raster.gcpWrite",
+            &json!({"points": &points[..2], "crs": "EPSG:4326", "format": "iiif", "target": {"id": utf8_id, "width": 100, "height": 100}}),
+        )
+        .unwrap();
+    let iiif_text = iiif_full["text"].as_str().unwrap();
+    let accent = iiif_text.find('é').unwrap();
+    let err = s
+        .run(
+            "raster.gcpWrite",
+            &json!({"points": &points[..2], "crs": "EPSG:4326", "format": "iiif", "target": {"id": utf8_id, "width": 100, "height": 100}, "offset": accent + 1, "limit": 10}),
+        )
+        .unwrap_err();
+    assert!(err.contains("UTF-8 character boundary"), "{err}");
+    let single = s
+        .run(
+            "raster.gcpWrite",
+            &json!({"points": &points[..2], "crs": "EPSG:4326", "format": "iiif", "target": {"id": utf8_id, "width": 100, "height": 100}, "offset": accent, "limit": 1}),
+        )
+        .unwrap();
+    assert_eq!(single["text"], "é");
+    assert_eq!(single["next_offset"], accent + 'é'.len_utf8());
+    assert!(s.run("raster.gcpRead", &json!({"text": full_text, "format": "csv", "limit": 0})).is_err());
+    assert!(s.run("raster.gcpWrite", &json!({"points": &points[..2], "crs": "EPSG:4326", "format": "csv", "limit": 6001})).is_err());
+}
+
 /// #5207: the residuals of a `.points` file come from a fit made here, on the window's thread: a spline over what its
 /// leave-one-out takes isn't fitted, its file says 0, and a notice says so; a smaller one writes them.
 #[test]
@@ -18251,12 +18372,12 @@ fn scopeguard_remove(path: &std::path::Path) -> impl Drop + use<'_> {
     Remove(path.to_path_buf())
 }
 
-/// Exploratory Analysis, Data Engineering and Domains answer from the features read for the view
-/// of a layer read in place, and say how many of the layer's they looked at (#4940). A layer read
-/// in full or loaded whole says nothing.
+/// Exploratory Analysis, Data Engineering, Domains and Find Similar answer from the features read
+/// for the view of a layer read in place, and say how many of the layer's they looked at (#4940). A
+/// layer read in full or loaded whole says nothing.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn explore_profile_and_domain_on_a_streamed_layer_say_how_much_they_looked_at() {
+fn explore_profile_domain_and_similar_on_a_streamed_layer_say_how_much_they_looked_at() {
     let path = grid_fgb("exploreprofile", 50);
     let _file = scopeguard_remove(&path);
     let mut s = Session::new(Project::default());
@@ -18270,6 +18391,7 @@ fn explore_profile_and_domain_on_a_streamed_layer_say_how_much_they_looked_at() 
         ("data.explore", json!({"layer": layer}), "analyzed"),
         ("data.profile", json!({"layer": layer}), "analyzed"),
         ("data.domain", json!({"layer": layer, "field": "x", "min": -200, "max": 200}), "checked"),
+        ("data.similar", json!({"layer": layer, "row": 0, "fields": ["x"], "select": false}), "analyzed"),
     ];
     for (command, params, verb) in &commands {
         let mark = s.notice_mark();
@@ -28872,6 +28994,48 @@ fn lidar_point_clouds() {
     // Not a point cloud.
     assert!(s.run("layer.addDataBytes", &json!({"fileName": "junk.laz", "data": "AAAA"})).is_err());
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A window restores a saved local point cloud off the frame even when no CRS override was
+/// saved, while a headless session opens it directly and never enters the bounded pending wait.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn saved_point_cloud_without_lidar_crs_follows_session_open_policy() {
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = TempDir(std::env::temp_dir().join(format!("rustgis-lidar-no-crs-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let cloud = dir.0.join("survey.las");
+    std::fs::write(&cloud, las_bytes(&[(10.0, 50.0, 300.0, 2)])).unwrap();
+    let project = dir.0.join("survey.rgis");
+    let mut saved = Session::new(Project::default());
+    saved.run("layer.addData", &json!({"path": cloud})).unwrap();
+    assert!(saved.map().layers[0].source.as_ref().unwrap().lidar_crs.is_none());
+    saved.run("project.save", &json!({"path": project})).unwrap();
+
+    let mut window = Session::new(Project::default());
+    window.in_place_wait = false;
+    window.run("project.open", &json!({"path": project})).unwrap();
+    let window_source = window.map().layers[0].source.as_ref().unwrap();
+    assert!(window_source.is_pending(), "the window must restore the point cloud off the frame");
+    assert!(!window_source.is_open());
+    let window_source = window.map_mut().layers[0].source.as_mut().unwrap();
+    window_source.wait_open(std::time::Duration::from_secs(10)).unwrap();
+    assert!(window_source.is_open(), "the deferred window open must finish");
+    assert!(!window_source.is_pending());
+
+    let mut headless = Session::new(Project::default());
+    headless.run("project.open", &json!({"path": project})).unwrap();
+    let headless_source = headless.map().layers[0].source.as_ref().unwrap();
+    assert!(headless_source.is_open(), "the headless session must restore the point cloud directly");
+    assert!(!headless_source.is_pending());
+
+    drop((saved, window, headless));
 }
 
 /// The fixture `schema/fixtures/vpc_layer.rgis` (a project saved with a `.vpc` layer) reopens its
@@ -46801,6 +46965,75 @@ fn change_detection_leaves_out_see_through_cells() {
     );
 }
 
+/// An uploaded GeoParquet keeps its own rows and no record, whatever `"path"` its parameters
+/// carry: the path names no file of the upload's, so the file there is never read for it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_upload_with_a_path_keeps_its_own_rows() {
+    use base64::Engine;
+    let dir = std::env::temp_dir().join(format!("rustgis-engine-upload-path-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (on_disk, uploaded) = (dir.join("on-disk.parquet"), dir.join("uploaded.parquet"));
+    let mut s = world();
+    s.run("share.exportLayer", &json!({"layer": "Cities", "path": on_disk})).unwrap();
+    let cities = s.map().layers.iter().find(|l| l.name == "Cities").unwrap().id;
+    s.run("edit.setValue", &json!({"layer": cities, "row": 0, "field": "name", "value": "Uploaded"})).unwrap();
+    s.run("share.exportLayer", &json!({"layer": "Cities", "path": uploaded})).unwrap();
+    let data = base64::engine::general_purpose::STANDARD.encode(std::fs::read(&uploaded).unwrap());
+    let p = json!({"fileName": "uploaded.parquet", "data": data, "stream": false, "path": on_disk});
+    let id = s.run("layer.addDataBytes", &p).unwrap()["layer"].as_u64().unwrap() as u32;
+    let layer = s.map().layer(id).unwrap();
+    assert!(layer.synced.is_none());
+    let name = layer.dataset.fields.iter().position(|f| f.name == "name").unwrap();
+    assert_eq!(layer.dataset.value(0, name), rustgis_data::ValueRef::Text("Uploaded"));
+    // Its state says it has no record, without a reason that is only true of a file's copy.
+    let e = s.run("source.syncState", &json!({"layer": id})).unwrap_err().to_string();
+    assert!(e.contains("keeps no record of the file it was read from, so it can't be published back"), "{e}");
+    assert!(!e.contains("chosen columns"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A layer copied from a GeoParquet publishes its edits to the file: the file then holds them and
+/// the layer reads `inSync`; one read in place has no record to publish with.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_layer_copied_from_a_geoparquet_publishes_its_edits_to_it() {
+    let dir = std::env::temp_dir().join(format!("rustgis-engine-publish-parquet-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("towns.parquet");
+    let mut s = world();
+    s.run("share.exportLayer", &json!({"layer": "Cities", "path": path})).unwrap();
+    let id = s.run("layer.addData", &json!({"path": path, "name": "towns", "stream": false})).unwrap()["layer"].as_u64().unwrap();
+    let state = |s: &mut Session| s.run("source.syncState", &json!({"layer": id})).unwrap()["state"].clone();
+    assert_eq!(state(&mut s), "inSync");
+    s.run("edit.setValue", &json!({"layer": id, "row": 0, "field": "name", "value": "Renamed"})).unwrap();
+    assert_eq!(state(&mut s), "edited");
+    let out = s.run("source.publish", &json!({"layer": id})).unwrap();
+    assert_eq!(out["published"], true);
+    assert_eq!(state(&mut s), "inSync");
+    let (read, _) = rustgis_data::io::read_path(&path).unwrap();
+    let name = read.fields.iter().position(|f| f.name == "name").unwrap();
+    assert_eq!(read.value(0, name), rustgis_data::ValueRef::Text("Renamed"));
+    let linked = s.run("layer.addData", &json!({"path": path, "name": "linked", "stream": true})).unwrap()["layer"].as_u64().unwrap();
+    assert!(s.run("source.publish", &json!({"layer": linked})).is_err());
+    // A Parquet table has no GeoParquet to publish to: it is a standalone table, which holds no
+    // record, and no layer takes one for it.
+    let mut table = rustgis_data::Dataset::new(
+        "t",
+        rustgis_data::GeometryType::None,
+        vec![rustgis_data::Field::new("n", rustgis_data::FieldType::Integer)],
+    );
+    table.features.push_row(rustgis_data::Feature::new(1, None, vec![rustgis_data::Value::Int(7)]));
+    let table_path = dir.join("table.parquet");
+    std::fs::write(&table_path, rustgis_data::source::parquet::write(&table).unwrap()).unwrap();
+    let out = s.run("layer.addData", &json!({"path": table_path, "name": "table", "stream": false})).unwrap();
+    assert!(s.project.tables.iter().any(|t| t.dataset.name == "table"), "{out}");
+    assert!(s.project.maps.iter().flat_map(|m| &m.layers).all(|l| l.name != "table"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A layer read from a Shapefile publishes its edits to the file (#1385): the file then holds
 /// them, the layer reads `inSync`, and undoing an edit made before shows it as an edit again,
 /// as the file keeps it. A layer without edits writes nothing; a file changed since it was read,
@@ -47063,7 +47296,7 @@ fn a_layer_read_from_a_file_says_whether_it_and_the_file_are_in_step() {
         let id = s.map().layer_by_name("towns.shp").unwrap().id;
         s.map_mut().layer_mut(id).unwrap().dataset.source = Some(path.into());
         let e = s.run("source.syncState", &json!({"layer": id})).unwrap_err();
-        assert!(e.contains("isn't a Shapefile or .geojson file on this computer"), "{path}: {e}");
+        assert!(e.contains("isn't a Shapefile, .geojson or GeoParquet file on this computer"), "{path}: {e}");
         // Nor read on a thread of its own: the desktop's check makes no read, and refuses as it lands.
         let ahead = crate::cmd::reads::read_ahead(&mut s, "source.syncState", &json!({"layer": id})).unwrap();
         assert!(!ahead.reads(), "{path}");
@@ -48750,6 +48983,37 @@ fn similar_zoom_keeps_results_until_the_active_filter_set_changes() {
             assert!(!s.notices.iter().any(|n| n.text.contains("without replacing the current selection")));
         }
     }
+}
+
+/// Find Similar prepared ahead for a partly read streamed layer says how much of the layer it
+/// ranked once, when the read lands.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn prepared_similar_on_a_streamed_layer_says_how_much_it_looked_at_once() {
+    use crate::cmd::reads::{read_ahead, read_land};
+    use rustgis_analysis::control::Control;
+    let path = grid_fgb("streamedsimilar", 50);
+    let _file = scopeguard_remove(&path);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap();
+    let layer = s.map().layers[0].id;
+    let v = view_of(&mut s, rustgis_geom::Extent::new(0.0, 0.0, 60.0, 40.0));
+    crate::render::render_png(s.map_mut(), &v).unwrap();
+    let read_count = s.map().layer(layer).unwrap().dataset.features.len();
+    assert!(read_count > 0 && read_count < 2500, "part of the layer is read: {read_count}");
+    let p = json!({"layer": layer, "row": 0, "fields": ["x"], "select": false});
+    let mark = s.notice_mark();
+    let read = read_ahead(&mut s, "data.similar", &p).unwrap().run(&Control::stoppable()).unwrap();
+    assert!(s.notices_since(mark).is_empty(), "prepared work says nothing until it lands");
+    read_land(&mut s, read).unwrap();
+    let notices: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    assert_eq!(notices.len(), 1, "landing: {notices:?}");
+    assert!(
+        notices[0].contains("streamedsimilar")
+            && notices[0].contains(&format!("only {read_count} of its 2500 features read for the view were analyzed"))
+            && notices[0].contains("layer.loadAll"),
+        "{notices:?}"
+    );
 }
 
 #[test]
@@ -51128,10 +51392,15 @@ fn database_login_codes_reach_saved_connection_commands() {
     use rustgis_data::{DataError, error::ErrorCode, source::postgis};
     let server = HeldPostgres::starting(0, true);
     let address = server.dsn();
+    // `connect` takes the address without its `postgres:`. With it, the host isn't read and `localhost`
+    // serves instead: where that is also `::1`, its refused connection hides the server's answer.
+    let rustgis_data::source::duckdb::Database::Postgres(key) = rustgis_data::source::duckdb::Database::parse(&address) else {
+        panic!("the fixture must name PostgreSQL");
+    };
     // The mock's first connection drops without replying: transport isn't a login refusal.
-    let transport = postgis::connect(&address, false).err().unwrap();
+    let transport = postgis::connect(&key, false).err().unwrap();
     assert_eq!(transport.code(), None);
-    let missing = postgis::connect(&address, false).err().unwrap();
+    let missing = postgis::connect(&key, false).err().unwrap();
     assert!(missing.to_string().contains("password missing"), "{missing}");
     assert_eq!(missing.code(), Some(ErrorCode::SourceAccessDenied));
     assert!(!missing.to_string().starts_with("[error."));
@@ -51140,9 +51409,6 @@ fn database_login_codes_reach_saved_connection_commands() {
     assert_eq!(ErrorCode::from_message(&plain.with_context("source")), None);
 
     // Command paths use only the fixture credential, including Browse's fallback.
-    let rustgis_data::source::duckdb::Database::Postgres(key) = rustgis_data::source::duckdb::Database::parse(&address) else {
-        panic!("the fixture must name PostgreSQL");
-    };
     rustgis_data::source::duckdb::remember_password(&key, "mock-password");
     let mut session = Session::new(Project::default());
     session.run("connection.new", &json!({"kind":"postgres", "name":"Access test", "address":address})).unwrap();
@@ -51213,6 +51479,28 @@ fn database_login_codes_reach_postgis_commands() {
     }
     assert_eq!(*server.passwords.lock().unwrap(), vec!["fixture-retry"; 5]);
     assert!(codes.iter().all(|(_, code)| *code == Some(ErrorCode::SourceAccessDenied)), "{codes:?}");
+}
+
+/// A refused login is reported even when another address of the host cannot be reached, in
+/// either order: libpq stops trying a host's addresses once one reaches authentication (#5371).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn database_login_answer_survives_an_unreachable_address() {
+    let server = HeldPostgres::start(0);
+    for hosts in ["127.0.0.1,::1", "::1,127.0.0.1"] {
+        let address = format!("postgres:host={hosts} port={} dbname=held user=me sslmode=disable", server.port);
+        let mut s = world();
+        let mut params = serde_json::Map::new();
+        params.insert("connection".into(), serde_json::Value::String(address));
+        params.insert("password".into(), serde_json::Value::String("fixture-wrong".into()));
+        let error = s.run("pg.connect", &serde_json::Value::Object(params)).unwrap_err();
+        assert_eq!(
+            rustgis_data::error::ErrorCode::from_message(&error),
+            Some(rustgis_data::error::ErrorCode::SourceAccessDenied),
+            "{hosts}: {error}"
+        );
+        assert!(error.contains("password authentication failed"), "{hosts}: {error}");
+    }
 }
 
 /// A typed cache failure survives the SQL adapters; ordinary validation and Cancel stay plain.
@@ -54316,6 +54604,30 @@ fn a_relief_color_taken_by_another_is_a_loss_with_its_code() {
     let mark = s.notices.len();
     relief(&mut s, tones.clone()).unwrap();
     assert_eq!(coded(&s, mark), 1, "{:?}", &s.notices[mark..]);
+    // Tones over a grey relief's colored light (cleared in the same request).
+    relief(&mut s, json!({"grey": true, "tones": null, "sunColor": "#FFFBF3"})).unwrap();
+    let mark = s.notices.len();
+    relief(&mut s, json!({"grey": true, "sunColor": null, "shadowColor": null, "tones": {"flat": "#CCCCCC"}})).unwrap();
+    assert_eq!(coded(&s, mark), 1, "{:?}", &s.notices[mark..]);
+    assert!(s.notices[mark..].iter().any(|n| n.text.contains("colored light was replaced by tones")), "{:?}", &s.notices[mark..]);
+    // Tones over a relief with both a ramp and a colored light: one notice naming both.
+    relief(&mut s, json!({"ramp": "Terrain", "tones": null, "sunColor": "#FFFBF3"})).unwrap();
+    let mark = s.notices.len();
+    relief(&mut s, json!({"grey": true, "sunColor": null, "shadowColor": null, "tones": {"flat": "#CCCCCC"}})).unwrap();
+    assert_eq!(coded(&s, mark), 1, "{:?}", &s.notices[mark..]);
+    assert!(
+        s.notices[mark..].iter().any(|n| n.text.contains("color ramp and colored light were replaced by tones")),
+        "{:?}",
+        &s.notices[mark..]
+    );
+    // Clean cases: clearing colored light without tones, and turning tones on from a plain grey relief.
+    relief(&mut s, json!({"grey": true, "tones": null, "sunColor": "#FFFBF3"})).unwrap();
+    let mark = s.notices.len();
+    relief(&mut s, json!({"grey": true, "sunColor": null, "shadowColor": null})).unwrap();
+    assert_eq!(coded(&s, mark), 0, "{:?}", &s.notices[mark..]);
+    let mark = s.notices.len();
+    relief(&mut s, json!({"grey": true, "tones": {"flat": "#CCCCCC"}})).unwrap();
+    assert_eq!(coded(&s, mark), 0, "{:?}", &s.notices[mark..]);
     // A ramp, or a light color, given with `"tones": null`.
     let mark = s.notices.len();
     relief(&mut s, json!({"ramp": "Terrain", "tones": null})).unwrap();
@@ -54488,4 +54800,59 @@ fn every_unreadable_layer_notice_uses_warning_severity() {
             assert_eq!(record.severity, Severity::Warning, "{record:?}");
         }
     }
+}
+
+/// Getting Started's "Select and export a list": Asian countries selected, the cities that
+/// intersect only those selected, a layer made from them, and that layer written as CSV.
+#[test]
+fn the_getting_started_select_and_export_walkthrough_gives_the_cities_in_the_selected_countries() {
+    let mut s = world();
+    // The folder goes even when an assertion fails.
+    struct Folder(std::path::PathBuf);
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = Folder(std::env::temp_dir().join(format!("rustgis-walkthrough-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let rows = |s: &Session, layer: &str| s.map().layer_by_name(layer).unwrap().dataset.features.len();
+    let selected = |s: &Session, layer: &str| s.map().layer_by_name(layer).unwrap().selection.len();
+    s.run("select.byAttributes", &json!({"layer": "Countries", "where": "continent = 'Asia'"})).unwrap();
+    let countries = selected(&s, "Countries");
+    assert!(countries > 0 && countries < rows(&s, "Countries"), "{countries} countries");
+    // Each selected country is in Asia.
+    let world = s.map().layer_by_name("Countries").unwrap();
+    let ci = world.dataset.field_index("continent").unwrap();
+    assert!(world.selection.iter().all(|&row| world.dataset.value(row, ci).to_string() == "Asia"), "a selected country is not in Asia");
+    s.run(
+        "gp.run",
+        &json!({"tool": "selectByLocation", "params": {"input": "Cities", "select": "Countries", "relationship": "Intersects", "mode": "new"}}),
+    )
+    .unwrap();
+    let cities = selected(&s, "Cities");
+    assert!(cities > 0 && cities < rows(&s, "Cities"), "{cities} cities selected, not every one");
+    // The cities selected, by name, to compare with the layer made from them.
+    let all = s.map().layer_by_name("Cities").unwrap();
+    let ai = all.dataset.field_index("name").unwrap();
+    let mut chosen: Vec<String> = all.selection.iter().map(|&row| all.dataset.value(row, ai).to_string()).collect();
+    chosen.sort();
+    let before: Vec<u32> = s.map().layers.iter().map(|l| l.id).collect();
+    s.run("select.layerFromSelection", &json!({"layer": "Cities"})).unwrap();
+    let new: Vec<String> = s.map().layers.iter().filter(|l| !before.contains(&l.id)).map(|l| l.name.clone()).collect();
+    assert_eq!(new.len(), 1, "a layer was made: {new:?}");
+    let made = new[0].clone();
+    assert_eq!(rows(&s, &made), cities, "the new layer holds the selected cities");
+    // They are the cities in Asia: Tokyo is among them and Paris is not.
+    let layer = s.map().layer_by_name(&made).unwrap();
+    let ni = layer.dataset.field_index("name").unwrap();
+    let mut names: Vec<String> = (0..layer.dataset.features.len()).map(|i| layer.dataset.value(i, ni).to_string()).collect();
+    names.sort();
+    assert_eq!(names, chosen, "the new layer holds the cities that were selected, no others");
+    assert!(names.iter().any(|n| n == "Tokyo"), "Tokyo is in Asia: {names:?}");
+    assert!(!names.iter().any(|n| n == "Paris"), "Paris isn't in Asia");
+    let path = dir.0.join("cities.csv");
+    s.run("share.exportLayer", &json!({"layer": made, "path": path})).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text.lines().count(), cities + 1, "a header and a row for each city");
 }

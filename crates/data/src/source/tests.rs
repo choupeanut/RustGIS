@@ -6,6 +6,36 @@ use rustgis_geom::{Coord, lonlat_to_merc};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn other_srid_losses_are_counted_and_clean_columns_are_silent() {
+    assert!(other_srid_note(4326, 0).is_none());
+    let one = other_srid_note(4326, 1).unwrap();
+    assert_eq!(one.loss, Some(crate::loss::LossCode::DroppedFeature));
+    assert_eq!(one.text, "the column doesn't fix a coordinate system: 1 row was left out because its SRID isn't EPSG:4326");
+    let several = other_srid_note(3857, 7).unwrap();
+    assert_eq!(several.loss, Some(crate::loss::LossCode::DroppedFeature));
+    assert!(several.text.contains("7 rows were left out") && several.text.ends_with("EPSG:3857"), "{}", several.text);
+
+    assert!(other_srid_note(0, 0).is_none());
+    let zero = other_srid_note(0, 2).unwrap();
+    assert_eq!(zero.loss, Some(crate::loss::LossCode::DroppedFeature));
+    assert!(
+        zero.text.contains("2 rows were left out") && zero.text.ends_with("0 (unspecified)") && !zero.text.contains("EPSG:0"),
+        "{}",
+        zero.text
+    );
+
+    let timed_out = other_srid_unchecked_note(26910, OtherSridUnchecked::TimedOut(10));
+    assert!(timed_out.contains("couldn't be checked within 10 s") && timed_out.contains("EPSG:26910"), "{timed_out}");
+    let failed = other_srid_unchecked_note(26910, OtherSridUnchecked::Error("permission denied"));
+    assert!(failed.contains("permission denied") && !failed.contains("within") && failed.contains("EPSG:26910"), "{failed}");
+    let large = other_srid_unchecked_note(4326, OtherSridUnchecked::LargeTable);
+    assert!(large.contains("large tables aren't scanned") && large.contains("EPSG:4326"), "{large}");
+    let no_count = other_srid_unchecked_note(0, OtherSridUnchecked::NoCount);
+    assert!(no_count.contains("couldn't be checked") && no_count.contains("0 (unspecified)") && !no_count.contains("EPSG:0"), "{no_count}");
+}
+
 /// Builds a minimal synthetic X.509 v3 CA certificate in DER and PEM for offline CA-loader tests.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn synthetic_ca_cert() -> (Vec<u8>, String) {
@@ -367,6 +397,14 @@ fn a_database_crs_read_by_its_code_says_its_definitions_grid() {
     );
     assert_eq!(given_epsg(ED50_UTM31).unwrap(), (23031, None));
     assert_eq!(given_epsg("EPSG:23031").unwrap(), (23031, None));
+    // So does one whose own shift is set aside, as the code has none (#5426).
+    let shifted = r#"GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563],TOWGS84[1,2,3,0,0,0,0]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433],AUTHORITY["EPSG","4326"]]"#;
+    let said = "crs: the definition's own shift to WGS 84 is set aside, as EPSG:4326 has none, as in PROJ";
+    assert_eq!(
+        given_epsg(shifted).unwrap(),
+        (4326, Some(crate::loss::Note::loss(crate::loss::LossCode::ApproximatedTransformation, said)))
+    );
+    assert_eq!(given_epsg(&shifted.replace("1,2,3", "0,0,0")).unwrap(), (4326, None));
     for refused in [crate::raster::wkt::tests::BOUND_BY_A_GRID, "Mercator"] {
         let said = format!("'{refused}': give the coordinate system as an EPSG code (EPSG:4326)");
         assert_eq!(given_epsg(refused).unwrap_err().to_string(), said);
@@ -2730,10 +2768,10 @@ fn flatgeobuf_area_temporal_filter_agrees_with_and_without_ranges() {
     let extent = Extent::new(0.0, 0.0, 2.0, 2.0);
     let filter = "issued = '2026-03-05T00:00:00Z' AND raw <> '2026-03-05T00:00:00Z'";
     let (send, receive) = std::sync::mpsc::channel();
-    read_url_extent(url, extent, Some(filter.into()), Vec::new(), Box::new(move |result| send.send(result).unwrap()));
+    read_url_extent(url, extent, Some(filter.into()), Vec::new(), None, Box::new(move |result| send.send(result).unwrap()));
     // test-wait: a range reader that fails to deliver its result should fail the test.
     let (ranged, _) = receive.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap();
-    let (fallback, _) = read_downloaded_extent(url, bytes, extent, Some(filter), &[]).unwrap();
+    let (fallback, _) = read_downloaded_extent(url, bytes, extent, Some(filter), &[], None).unwrap();
     for result in [ranged, fallback] {
         assert_eq!(result.features.len(), 1);
         assert_eq!(result.fields[0].ty, FieldType::DateTime);
@@ -2757,11 +2795,11 @@ fn vector_area_query_refuses_an_ambiguous_area_as_a_definition_query_does() {
         remote::testing::serve(&url, bytes.clone());
         let ranged = |filter: &str| {
             let (send, receive) = std::sync::mpsc::channel();
-            read_url_extent(&url, extent, Some(filter.into()), Vec::new(), Box::new(move |result| send.send(result).unwrap()));
+            read_url_extent(&url, extent, Some(filter.into()), Vec::new(), None, Box::new(move |result| send.send(result).unwrap()));
             // test-wait: a range reader that fails to deliver its result should fail the test.
             receive.recv_timeout(std::time::Duration::from_secs(5)).unwrap()
         };
-        let fallback = |filter: &str| read_downloaded_extent(&url, bytes.clone(), extent, Some(filter), &[]);
+        let fallback = |filter: &str| read_downloaded_extent(&url, bytes.clone(), extent, Some(filter), &[], None);
         let (loaded, _) = fallback("kind > 0").unwrap();
         assert_eq!(loaded.features.len(), 2, "{ext}");
         // A measure the expression never reaches for a row still counts it, as on the layer.
@@ -2787,14 +2825,14 @@ fn vector_area_query_refuses_row_numbers_and_unknown_files() {
     let extent = Extent::new(0.0, 0.0, 2.0, 2.0);
     let url = "https://test.example/numbered.fgb";
     // The file's order isn't the layer's, and there is no layer yet to number.
-    let error = read_downloaded_extent(url, bytes.clone(), extent, Some("@row_number = 1"), &[]).unwrap_err().to_string();
+    let error = read_downloaded_extent(url, bytes.clone(), extent, Some("@row_number = 1"), &[], None).unwrap_err().to_string();
     assert!(error.contains("@row_number"), "{error}");
-    assert!(read_downloaded_extent(url, bytes.clone(), extent, Some("kind = 1"), &[]).is_ok());
+    assert!(read_downloaded_extent(url, bytes.clone(), extent, Some("kind = 1"), &[], None).is_ok());
     // A FlatGeobuf has no nested columns to read: refused, not left unread.
     let columns = ["names.primary".to_string()];
-    let error = read_downloaded_extent(url, bytes.clone(), extent, None, &columns).unwrap_err().to_string();
+    let error = read_downloaded_extent(url, bytes.clone(), extent, None, &columns, None).unwrap_err().to_string();
     assert!(error.contains(ONLY_GEOPARQUET_COLUMNS), "{error}");
-    let error = read_downloaded_extent("https://test.example/points.csv", bytes, extent, None, &[]).unwrap_err().to_string();
+    let error = read_downloaded_extent("https://test.example/points.csv", bytes, extent, None, &[], None).unwrap_err().to_string();
     assert!(error.contains("only FlatGeobuf and GeoParquet"), "{error}");
 }
 
@@ -2832,6 +2870,46 @@ fn vector_area_query_counts_only_matching_rows() {
             local.read_url_area(&req, filter.as_ref())
         });
     }
+}
+
+/// A GeoParquet whose row groups' own statistics bound them, with no covering, is read by range:
+/// only the row groups a view meets are fetched, with the features the file on disk gives and
+/// nothing said. One whose statistics leave a group unbounded is downloaded whole instead.
+#[test]
+fn geoparquet_by_address_by_its_statistics() {
+    // 20 strips of 2 000 points, one a row group.
+    let mut groups = Vec::new();
+    let mut boxes = Vec::new();
+    for s in 0..20 {
+        let x = f64::from(s) * 5.0;
+        groups.push((0..2000).map(|i| Some(Geometry::Point(Coord::new(x + f64::from(i % 50) * 0.1, f64::from(i / 50) * 0.1)))).collect());
+        boxes.push(Some([x, x + 4.9, 0.0, 3.9]));
+    }
+    let bytes = parquet::native_test_file(&groups, false, &boxes);
+    let url = "https://test.example/native-stats.parquet";
+    let sent = remote::testing::serve(url, bytes.clone());
+    let src = open_driven(url);
+    assert!(src.info().notes.is_empty(), "{:?}", src.info().notes);
+    assert_eq!(src.info().extent, Extent::new(0.0, 0.0, 95.0 + 4.9, 3.9));
+    let opened = sent.load(std::sync::atomic::Ordering::Relaxed);
+    let req = Request { extent: Some(Extent::new(50.0, 0.0, 51.0, 1.0)), limit: 10_000, own: None };
+    let got = src.read(&req).unwrap();
+    let local = open_bytes("native-stats.parquet", bytes.clone(), None).unwrap().read(&req).unwrap();
+    let ids = |b: &Batch| b.features.iter().map(|f| f.id).collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(got.features.len(), 121);
+    assert_eq!(ids(&got), ids(&local));
+    // The footer, then one row group's geometry.
+    let fetched = sent.load(std::sync::atomic::Ordering::Relaxed) - opened;
+    assert!(fetched < bytes.len() / 8, "fetched {fetched} of {} bytes", bytes.len());
+    // Opening and reading together, footer included, take well under the whole file.
+    let total = sent.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(total < bytes.len() / 2, "sent {total} of {} bytes", bytes.len());
+
+    boxes[7] = None;
+    let url = "https://test.example/native-stats-unbounded.parquet";
+    remote::testing::serve(url, parquet::native_test_file(&groups, false, &boxes));
+    let e = open_url_blocking(url).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains(remote::READ_WHOLE), "{e}");
 }
 
 #[test]
@@ -7933,5 +8011,37 @@ fn an_area_read_in_pieces_emits_fieldless_points_and_holds_progress_through_last
             "{name}: progress must reach 100% after final visit"
         );
         assert!(seen_during_visit.last().is_some_and(|&(d, t)| d < t), "{name}: {seen_during_visit:?}");
+    }
+}
+
+/// A source that says, or doesn't, that its polygons lie on the left of their rings (#1354).
+struct Sided(Box<dyn FeatureSource>, bool);
+impl FeatureSource for Sided {
+    fn info(&self) -> &SourceInfo {
+        self.0.info()
+    }
+    fn read(&self, req: &Request) -> Result<Batch> {
+        self.0.read(req)
+    }
+    fn polygon_on_left(&self) -> bool {
+        self.1
+    }
+}
+
+/// An area filter measures a loop around a pole by the side its source says is inside: a westward
+/// loop along 80° N is everything south of it where the source says its polygons lie on the left
+/// of their rings, and the Arctic cap otherwise (#1354).
+#[test]
+fn an_area_filter_reads_a_loop_by_the_side_its_source_says() {
+    let mut ds = Dataset::new("caps", GeometryType::Polygon, vec![]);
+    let ring: Vec<Coord> = (0..12).map(|i| Coord::new(-30.0 * f64::from(i), 80.0)).chain([Coord::new(0.0, 80.0)]).collect();
+    ds.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+    let bytes = fgb::write(&ds).unwrap();
+    for (left, kept) in [(true, true), (false, false)] {
+        let src = Sided(open_bytes("caps.fgb", bytes.clone(), None).unwrap(), left);
+        let feature = src.read(&Request::all()).unwrap().features.remove(0);
+        let filter = AreaQuery::compile(&src, "$area > 1e14").unwrap();
+        assert_eq!(filter.matches(&feature), kept, "polygon_on_left: {left}");
+        assert_eq!(filter.refusal(), None);
     }
 }

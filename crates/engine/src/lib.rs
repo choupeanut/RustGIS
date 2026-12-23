@@ -17,7 +17,8 @@ pub mod durable;
 pub mod extensions;
 mod failure;
 #[cfg(not(target_arch = "wasm32"))]
-pub use failure::{BackgroundStart, StartedOn};
+pub use failure::BackgroundStart;
+pub use failure::{StartedOn, given_file};
 pub mod geometry_calc;
 pub mod grids;
 pub mod image_grid;
@@ -932,15 +933,17 @@ impl Session {
         }
     }
 
-    /// What a tool's inner parameters worked on: a layer, table or map name in the project, never
-    /// a file path or address (some tools accept an on-disk path in `input`).
-    fn tool_run_target(&self, params: &Value) -> Option<String> {
-        let name = ["layer", "table", "input", "map"].iter().find_map(|key| params.get(*key).and_then(Value::as_str))?;
+    /// What a tool's inner parameters worked on, only while it names a layer in the map in view or
+    /// a table in the project, as a tool binds its input: otherwise the tool reads it as a file (some
+    /// accept an on-disk path in `input`), which a run's target never names, even when another map
+    /// has a layer of that name.
+    pub(crate) fn tool_run_target(&self, params: &Value) -> Option<String> {
+        let name = ["layer", "input"].iter().find_map(|key| params.get(*key).and_then(Value::as_str))?;
         let name = name.trim();
-        let in_project = !name.is_empty()
-            && (self.project.maps.iter().any(|m| m.name.eq_ignore_ascii_case(name) || m.layer_by_name(name).is_some())
-                || crate::project::find_table(&self.project.tables, name).is_some());
-        in_project.then(|| format_run_target(name)).flatten()
+        if self.map().layer_by_name(name).is_none() && crate::project::find_table(&self.project.tables, name).is_none() {
+            return None;
+        }
+        format_run_target(name)
     }
 }
 
@@ -1276,6 +1279,9 @@ pub struct Session {
     /// Desktop and browser sessions take the results as the map draws. Failed raster reads
     /// can retry through [`Session::read_in_place_again`].
     pub in_place_wait: bool,
+    /// Set by the app around the `raster.gcpRead` of a file the user picked: a system its text defines is that file's
+    /// and isn't counted as typed in a command. Not a parameter, which any caller could give.
+    pub picked_file_text: bool,
     /// [`Session::read_in_place_again`] has started a read since this was last cleared, from a
     /// command or a frame: a copy of the maps made before doesn't have it.
     pub in_place_retried: bool,
@@ -2042,6 +2048,8 @@ impl Session {
         // cloud-optimised GeoTIFFs' overviews for raster layers read in place.
         render::rustgis_tiles::remote::install();
         map::raster::set_in_place_reader(render::rustgis_tiles::cog::raster::overview);
+        // A scan fitted to control points is warped again as its project opens.
+        cmd::imagery::register_georef();
         // A large tiled GeoTIFF on this computer is read in place too, on the desktop (#2761).
         #[cfg(not(target_arch = "wasm32"))]
         map::raster::set_tiled_probe(crate::cmd::raster::tiled_in_place);
@@ -2095,6 +2103,7 @@ impl Session {
             view_size: (1200.0, 720.0),
             style_view: None,
             in_place_wait: true,
+            picked_file_text: false,
             in_place_retried: false,
             on_window_thread: false,
             notices: Vec::new(),
@@ -2479,6 +2488,12 @@ impl Session {
     /// defers vector area reads made directly on its session, including by the assistant.
     pub fn run_leaving_downloads(&mut self, id: &str, params: &serde_json::Value) -> CmdResult {
         self.with_deferred_downloads(|s| s.run(id, params))
+    }
+
+    /// [`Session::run_leaving_downloads`], its error kept with what is known of it as
+    /// [`Session::run_detailed`] keeps it: for a plugin's command the window runs.
+    pub fn run_detailed_leaving_downloads(&mut self, id: &str, params: &serde_json::Value) -> RunResult {
+        self.with_deferred_downloads(|s| s.run_detailed(id, params))
     }
 
     /// Restores the caller's download mode after a UI plugin invocation, including a failed one.
@@ -4098,7 +4113,7 @@ impl Session {
         #[cfg(not(target_arch = "wasm32"))]
         for layer in self.project.maps.iter_mut().flat_map(|map| &mut map.layers) {
             if layer.source.as_ref().is_some_and(rustgis_map::source::SourceLayer::reconversion_landed)
-                && let Err(e) = layer.open_saved_source()
+                && let Err(e) = layer.open_saved_source(false)
             {
                 log::warn!("{}: {e}", layer.name);
             }
@@ -4446,9 +4461,10 @@ impl Session {
         }
     }
 
-    /// Installs point clouds whose assigned CRS requires an asynchronous reopen. Headless
-    /// sessions need their extents and counts immediately. Window sessions take the opens as
-    /// they draw. All pending point clouds share one deadline.
+    /// Installs point clouds and other pending local vector opens (such as FlatGeobuf date scans)
+    /// whose opening runs off the frame. Headless sessions need their extents, counts and opening
+    /// notes immediately; window sessions take the opens as they draw. All pending sources share
+    /// one deadline, reusing `rustgis_data::raster::IN_PLACE_WAIT` on purpose.
     fn wait_in_place_point_clouds(project: &mut Project, in_place_wait: bool) -> Result<Vec<String>, String> {
         #[cfg(not(target_arch = "wasm32"))]
         if in_place_wait {
@@ -4458,12 +4474,15 @@ impl Session {
             let mut warnings = Vec::new();
             let still = current_still();
             for l in project.maps.iter_mut().flat_map(|m| &mut m.layers) {
-                if let Some(src) = l.source.as_mut().filter(|src| src.reopens_assigned_point_cloud() && !src.is_open() && src.is_pending())
-                {
+                if let Some(src) = l.source.as_mut().filter(|src| {
+                    (src.reopens_assigned_point_cloud() && !src.is_open() && src.is_pending())
+                        || (src.local_opening() && !src.saved_conversion_opening())
+                }) {
+                    let point_cloud = src.reopens_assigned_point_cloud();
                     let result = src.wait_open_in_place(deadline.saturating_duration_since(web_time::Instant::now()));
                     // Revocation fails the command. An unreadable or timed-out layer is reported.
                     check_still(&still)?;
-                    if let Err(error) = result {
+                    if point_cloud && let Err(error) = result {
                         warnings.push(format!("{}: {error}", l.name));
                     }
                 }

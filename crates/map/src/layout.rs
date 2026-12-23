@@ -14,6 +14,7 @@ use crate::report::StatKind;
 use crate::symbology::Dash;
 use crate::{Camera, Layer, Map, Rgba};
 
+mod bivariate;
 mod chart;
 mod colorbar;
 mod elements;
@@ -29,6 +30,7 @@ mod section;
 mod stats;
 mod text;
 
+pub use bivariate::*;
 pub use chart::*;
 pub use colorbar::*;
 pub use elements::*;
@@ -955,6 +957,8 @@ impl Layout {
             }
             let mut cut = e.name.chars().nth(200).is_some();
             e.name = e.name.chars().take(200).collect();
+            // As it is drawn: a range with nothing to draw a row between is drawn as bars (#5314).
+            let range = e.kind.chart_form() == Some(ChartForm::Range);
             match &mut e.kind {
                 ElementKind::MapFrame {
                     center,
@@ -1193,9 +1197,19 @@ impl Layout {
                 }
                 // A maximum the chart can't draw to (only a hand-edited file has one) gives it its
                 // bars' own scale back, counted with the values out of range (#2487 part 4); a bar
-                // outline's width past 5 points is held to them, and one below 0 let go (part 4b).
-                ElementKind::Chart { max, bar_outline, .. } => {
-                    *max = chart_max(*max);
+                // outline's width past 5 points is held to them, and one below 0 let go (part 4b). A
+                // range's scale (#5314) ends at any number, kept too for bars with a second field,
+                // which may be a range again; the names of its ends are cut at the most characters a
+                // command gives them.
+                ElementKind::Chart { max, bar_outline, field2, end_names, .. } => {
+                    if !range && field2.is_none() {
+                        *max = chart_max(*max);
+                    }
+                    for name in end_names.iter_mut().flatten() {
+                        let end = name.char_indices().nth(MAX_END_NAME_CHARS).map_or(name.len(), |(i, _)| i);
+                        cut |= end < name.len();
+                        name.truncate(end);
+                    }
                     *bar_outline = chart_outline(*bar_outline);
                 }
                 ElementKind::ScaleBar {
@@ -1241,6 +1255,7 @@ impl Layout {
                 // dropped.
                 ElementKind::Picture { source, .. } if source.as_deref().is_some_and(|s| !picture_source_kept(s)) => *source = None,
                 ElementKind::Profile(p) => cut |= p.clamp(),
+                ElementKind::Bivariate(key) => cut |= key.clamp(),
                 _ => {}
             }
             // A map frame draws its map and its paper itself: a background on one (a hand-edited

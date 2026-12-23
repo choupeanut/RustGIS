@@ -954,6 +954,15 @@ enum Row {
     Bad,
 }
 
+impl GpkgSource {
+    /// Whether the table has a row past the first `n`, as `conn` sees it: SQLite steps over `n` rows
+    /// to answer. One that can't answer is taken to.
+    fn has_rows_past(&self, conn: &Connection, n: u64) -> bool {
+        let sql = format!("SELECT EXISTS(SELECT 1 FROM {} LIMIT 1 OFFSET ?1)", quote(&self.table));
+        i64::try_from(n).ok().and_then(|n| conn.query_row(&sql, [n], |r| r.get(0)).ok()).unwrap_or(true)
+    }
+}
+
 impl FeatureSource for GpkgSource {
     /// Text that isn't valid UTF-8 is said as GeoPackage text ([`super::not_utf8_note`]).
     fn text_encoding(&self) -> &'static str {
@@ -975,12 +984,14 @@ impl FeatureSource for GpkgSource {
         if !self.count_kept {
             return None;
         }
-        let sql = format!("SELECT EXISTS(SELECT 1 FROM {} LIMIT 1 OFFSET ?1)", quote(&self.table));
-        let asked = |offset: i64| {
-            let guard = self.conn.lock().ok()?;
-            guard.as_ref()?.query_row(&sql, [offset], |r| r.get(0)).ok()
-        };
-        Some(i64::try_from(n).ok().and_then(asked).unwrap_or(true))
+        let guard = self.conn.lock().ok();
+        Some(guard.and_then(|conn| Some(self.has_rows_past(conn.as_ref()?, n))).unwrap_or(true))
+    }
+
+    /// A read of an area gives its rows in a whole read's order ([`Self::order_by`]), so one that
+    /// gave every row, as the read itself found ([`Batch::every_row`]), numbers them.
+    fn window_row_order(&self, batch: &Batch) -> Option<super::WindowRowOrder> {
+        (batch.complete && batch.every_row == Some(true)).then_some(super::WindowRowOrder::WholeLayer)
     }
 
     /// Its own system, in which it gives its features as the file holds them.
@@ -1025,15 +1036,16 @@ impl FeatureSource for GpkgSource {
         if limit == 0 && req.extent.is_some() && native.is_none() {
             return Err(super::unbounded_count());
         }
+        // One read, so a write between picking the ids and fetching them (and, for a key apart from
+        // the rowid, between looking up their rowids and fetching by them) can't hand back a row
+        // that wasn't picked, and whether they are every row is asked of the table they came from.
+        // A read rolls nothing back.
+        let _read = req.extent.filter(|_| conn.is_autocommit()).map(|_| conn.unchecked_transaction().map_err(err)).transpose()?;
         let mut out = Batch::default();
         let mut part_kept = 0usize;
         match (native, &self.rtree, &self.pk) {
             // A count alone (`limit` 0) fetches no rows, so it needs no order: the index counts it.
             (Some(e), Some(rt), Some(pk)) if limit == 0 || !matches!(self.row_order, RowOrder::Scan) => {
-                // One read, so a write between picking the ids and fetching them (and, for a key
-                // apart from the rowid, between looking up their rowids and fetching by them)
-                // can't hand back a row that wasn't picked. A read rolls nothing back.
-                let _read = conn.unchecked_transaction().map_err(err)?;
                 // The index gives the matching ids; an evenly spread sample of them is fetched.
                 // Counted first, then streamed keeping every `step`-th, so a huge match never sits
                 // in memory as a list of ids.
@@ -1131,6 +1143,9 @@ impl FeatureSource for GpkgSource {
             }
         }
         out.notes.extend(super::part_kept_note(part_kept));
+        if req.extent.is_some() && out.complete {
+            out.every_row = Some(!self.has_rows_past(conn, out.features.len() as u64));
+        }
         Ok(out)
     }
 
@@ -1208,7 +1223,7 @@ impl FeatureSource for GpkgSource {
         parts: &mut dyn FnMut(crate::columns::BuiltRows, usize) -> Result<()>,
     ) -> Option<Result<Batch>> {
         let split = parallel::Split::auto(self.info.count);
-        Some(self.visit_whole_in_parts(check_workspace, workspace_left, visit, parts, split))
+        Some(self.visit_whole_in_parts(check_workspace, workspace_left, visit, parts, None, split))
     }
 
     /// Only where the read names its order ([`GpkgSource::order_by`]): without an ORDER BY, SQLite
@@ -1238,6 +1253,23 @@ impl FeatureSource for GpkgSource {
             Some(workspace_left),
             Some(&fields),
         ))
+    }
+
+    /// On several threads where it can, as a whole read is ([`GpkgSource::visit_whole_in_parts`]).
+    fn visit_whole_fields_in_parts(
+        &self,
+        keep: &[usize],
+        check_workspace: &dyn Fn(usize) -> Result<()>,
+        workspace_left: &dyn Fn() -> usize,
+        visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
+        parts: &mut dyn FnMut(crate::columns::BuiltRows, usize) -> Result<()>,
+    ) -> Option<Result<Batch>> {
+        if !self.reads_fields_alone() {
+            return None;
+        }
+        let fields: Vec<Field> = keep.iter().filter_map(|&k| self.info.fields.get(k).cloned()).collect();
+        let split = parallel::Split::auto(self.info.count);
+        Some(self.visit_whole_in_parts(check_workspace, workspace_left, visit, parts, Some(&fields), split))
     }
 }
 
@@ -2282,26 +2314,6 @@ const INDEX_CHECK_EVERY: usize = 8192;
 /// (1,000 in this crate's tests, so they reach a second load.)
 const INDEX_BATCH: usize = if cfg!(test) { 1000 } else { 1 << 21 };
 
-/// The distance along a Hilbert curve of 2^16 by 2^16 cells at which the cell `(x, y)` lies.
-fn hilbert(mut x: u32, mut y: u32) -> u64 {
-    const SIDE: u32 = 1 << 16;
-    let mut d = 0u64;
-    let mut s = SIDE >> 1;
-    while s > 0 {
-        let (rx, ry) = (u32::from(x & s != 0), u32::from(y & s != 0));
-        d += u64::from(s) * u64::from(s) * u64::from((3 * rx) ^ ry);
-        if ry == 0 {
-            if rx == 1 {
-                x = SIDE - 1 - x;
-                y = SIDE - 1 - y;
-            }
-            std::mem::swap(&mut x, &mut y);
-        }
-        s >>= 1;
-    }
-    d
-}
-
 /// Fills the table's spatial index with `boxes`, one entry for each, in Hilbert order of their
 /// centres. SQLite's R-tree picks a leaf for each entry by walking down from the root, which costs
 /// far more when consecutive entries lie all over the map than when neighbours arrive together.
@@ -2312,24 +2324,14 @@ fn fill_index(conn: &Connection, layout: &Layout, boxes: &mut Vec<IndexBox>) -> 
     if !layout.has_geom || boxes.is_empty() {
         return Ok(());
     }
-    let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+    let mut grid = crate::hilbert::Grid::EMPTY;
     for b in boxes.iter() {
-        for (axis, (a, z)) in [(0, 1), (2, 3)].into_iter().enumerate() {
-            let centre = (b.bounds[a] + b.bounds[z]) / 2.0;
-            if centre.is_finite() {
-                lo[axis] = lo[axis].min(centre);
-                hi[axis] = hi[axis].max(centre);
-            }
-        }
+        let [x0, x1, y0, y1] = b.bounds;
+        grid.add((x0 + x1) / 2.0, (y0 + y1) / 2.0);
     }
-    let cell = |v: f64, axis: usize| {
-        let span = hi[axis] - lo[axis];
-        // A NaN or an empty span lands in the first cell.
-        if span > 0.0 { (((v - lo[axis]) / span) * 65535.0).clamp(0.0, 65535.0) as u32 } else { 0 }
-    };
     for b in boxes.iter_mut() {
         let [x0, x1, y0, y1] = b.bounds;
-        b.key = hilbert(cell((x0 + x1) / 2.0, 0), cell((y0 + y1) / 2.0, 1));
+        b.key = grid.key((x0 + x1) / 2.0, (y0 + y1) / 2.0);
     }
     crate::progress::check()?;
     boxes.sort_unstable_by_key(|b| (b.key, b.id));
@@ -2674,6 +2676,36 @@ mod tests {
         db.execute("UPDATE points SET label = CAST(zeroblob(2000000) AS TEXT) WHERE fid = 1", []).unwrap();
         let err = src.read_clip_area(&req, 1 << 20, None).unwrap_err().to_string();
         assert!(err.contains("read budget") && err.contains("use a smaller clip area"), "{err}");
+    }
+
+    /// An area holding every row numbers them as a whole read does; one missing a row can't (#1998).
+    #[test]
+    fn an_area_of_every_row_numbers_them() {
+        use super::*;
+        use crate::{Dataset, Geometry};
+        use rustgis_geom::Coord;
+        let mut ds = Dataset::new("sites", GeometryType::Point, vec![]);
+        for x in [20.0, 0.0, 10.0] {
+            ds.push_next(Some(Geometry::Point(Coord::new(x, 0.0))), vec![]);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sites.gpkg");
+        write(&ds, &path).unwrap();
+        let src = GpkgSource::open(&path, None).unwrap();
+        let read = |max_x| src.read(&Request { extent: Some(Extent::new(-1.0, -1.0, max_x, 1.0)), ..Request::all() }).unwrap();
+        let all = read(21.0);
+        assert_eq!(all.features, src.read(&Request::all()).unwrap().features);
+        assert!(matches!(src.window_row_order(&all), Some(crate::source::WindowRowOrder::WholeLayer)));
+        assert!(src.window_row_order(&read(11.0)).is_none());
+        // Another program adds a row outside the view: the three read are no longer every row.
+        let sql = "DROP TRIGGER rtree_sites_geom_insert; INSERT INTO sites (fid) VALUES (100);";
+        rusqlite::Connection::open(&path).unwrap().execute_batch(sql).unwrap();
+        let then = read(21.0);
+        assert!(src.window_row_order(&then).is_none());
+        // Then deletes it again: the table now holds just the rows read, but when they were read it
+        // held more, so their places then stay unknown.
+        rusqlite::Connection::open(&path).unwrap().execute("DELETE FROM sites WHERE fid = 100", []).unwrap();
+        assert!(src.window_row_order(&then).is_none());
     }
 
     /// Rows fetched together that hold more than the budget leaves for features: read whole they
@@ -3122,6 +3154,35 @@ mod tests {
         let source = super::GpkgSource::open(&path, Some("points")).unwrap();
         let small = super::super::materialize_up_to(&source, budget, "row budget").map(|(ds, _)| ds.features.len());
         assert_eq!(small.map_err(|e| e.to_string()), Ok(1), "a small value refused where the large one was: {refused:?}");
+    }
+
+    /// A wide table whose values pack small is read whole within a budget its values alone would
+    /// pass: a full part counts what it keeps, not each value at its size as a value. A budget
+    /// below what it keeps still refuses it.
+    #[test]
+    fn a_wide_packed_table_is_read_within_what_it_keeps() {
+        use crate::{Field, FieldType, Value};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wide.gpkg");
+        let (width, rows) = (24, 12 * crate::columns::PART);
+        let fields = (0..width).map(|i| Field::new(format!("f{i}"), if i % 2 == 0 { FieldType::Integer } else { FieldType::Text }));
+        let mut wide = crate::Dataset::new("wide", crate::GeometryType::Point, fields.collect());
+        for r in 0..rows {
+            let attrs = (0..width).map(|i| if i % 2 == 0 { Value::Int((r % 7) as i64) } else { Value::Text(format!("kind {}", r % 5)) });
+            wide.push_next(Some(crate::Geometry::Point(rustgis_geom::Coord::new(r as f64, 0.0))), attrs.collect());
+        }
+        super::write(&wide, &path).unwrap();
+        drop(wide);
+
+        let source = super::GpkgSource::open(&path, Some("wide")).unwrap();
+        // Half of what the values take as values, before their text.
+        let budget = (rows * width * size_of::<Value>() / 2) as u64;
+        let (loaded, _) = super::super::materialize_up_to(&source, budget, "wide budget").unwrap();
+        assert_eq!(loaded.features.len(), rows);
+        let kept = loaded.features.held_bytes() as u64;
+        assert!(kept < budget / 2, "the layer keeps {kept} bytes");
+        let refused = super::super::materialize_up_to(&source, kept - 1, "wide budget").map(|_| ()).map_err(|e| e.to_string());
+        assert_eq!(refused, Err(crate::DataError::Format("wide budget".into()).to_string()));
     }
 
     /// Inspection, opening and later traversal all retain the one uploaded database.

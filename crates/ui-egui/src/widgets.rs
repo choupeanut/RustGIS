@@ -733,6 +733,27 @@ pub fn big_form_menu(ui: &mut Ui, app: &mut RustGisApp, icon: &str, label: &str,
     show_menu(&resp, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| menu(ui, app));
 }
 
+/// The `UiStack` tag of a menu that holds several settings.
+const HOLDS_SETTINGS: &str = "rustgis_menu_holds_settings";
+
+/// `menu`, marked as holding several settings, so that [`picked`] leaves it open. For a menu
+/// that clicks inside keep open ([`big_form_menu`], [`big_split_form_menu`]). The mark doesn't
+/// reach a submenu, which starts a `UiStack` of its own, so [`picked`] in one still closes.
+pub(crate) fn holds_settings(menu: impl FnOnce(&mut Ui, &mut RustGisApp)) -> impl FnOnce(&mut Ui, &mut RustGisApp) {
+    move |ui: &mut Ui, app: &mut RustGisApp| {
+        let info = egui::UiStackInfo::default().with_tag(HOLDS_SETTINGS);
+        ui.scope_builder(egui::UiBuilder::new().ui_stack_info(info), |ui| menu(ui, app));
+    }
+}
+
+/// Closes the menu around `ui` once `response`, a choice in it, is clicked: a pick closes a menu
+/// that sets one thing, and leaves one that [`holds_settings`] open.
+pub(crate) fn picked(ui: &Ui, response: &Response) {
+    if response.clicked() && !ui.stack().iter().any(|s| s.info.tags.contains(HOLDS_SETTINGS)) {
+        ui.close();
+    }
+}
+
 /// A small button that opens a menu.
 pub fn small_menu(ui: &mut Ui, app: &mut RustGisApp, icon: &str, label: &str, desc: &str, menu: impl FnOnce(&mut Ui, &mut RustGisApp)) {
     small_menu_with(ui, app, icon, label, desc, egui::PopupCloseBehavior::CloseOnClick, menu);
@@ -779,13 +800,18 @@ fn small_menu_with(
 }
 
 /// Shows the menu `opener` opens, closed as `close` says. Where the menu was taller than the
-/// window has room for under `opener`, its body scrolls, with a scroll bar beside its rows, so it
-/// opens there with its last rows in reach in a short window or a long language; a menu that fits
-/// is laid out as it always was.
+/// window has room for on the roomier side of `opener`, its body scrolls, with a scroll bar beside
+/// its rows, so it opens there with its last rows in reach in a short window or a long language; a
+/// menu that fits is laid out as it always was.
 pub(crate) fn show_menu<R>(opener: &Response, close: egui::PopupCloseBehavior, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
     let ctx = opener.ctx.clone();
-    // Less the menu's frame, above and below, and a gap from the window's edge.
-    let room = (ctx.content_rect().bottom() - opener.rect.bottom() - 24.0).max(120.0);
+    // Less the menu's frame and a gap from the window's edge. egui opens the popup on whichever
+    // side fits, so a button in a bottom bar must lend it the room above rather than the sliver
+    // below the button.
+    let window = ctx.content_rect();
+    let above = opener.rect.top() - window.top();
+    let below = window.bottom() - opener.rect.bottom();
+    let room = (above.max(below) - 24.0).max(120.0);
     // The menu's height last frame.
     let tall = opener.id.with("menu_body_height");
     // Whether the press under way began on the scroll bar: egui forgets where a press was by the
@@ -812,6 +838,18 @@ pub(crate) fn show_menu<R>(opener: &Response, close: egui::PopupCloseBehavior, a
         });
     }
     shown.map(|r| r.inner)
+}
+
+/// A plain button whose menu uses [`show_menu`], so a long list scrolls within the window.
+pub(crate) fn menu_button<R>(
+    ui: &mut Ui,
+    label: impl Into<egui::WidgetText>,
+    close: egui::PopupCloseBehavior,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> Response {
+    let opener = ui.button(label);
+    show_menu(&opener, close, add);
+    opener
 }
 
 /// Whether this frame holds a press-and-release tap on the scroll bar area stored in `bar_area`,
@@ -1527,6 +1565,114 @@ mod tests {
         assert!(h.query_by_label("Row 1").is_none(), "a click outside closes it");
     }
 
+    /// [`super::picked`] closes a menu that sets one thing, and leaves one that
+    /// [`super::holds_settings`] open (#5298).
+    #[test]
+    fn picked_closes_only_a_menu_that_sets_one_thing() {
+        fn rows(ui: &mut egui::Ui, _: &mut crate::RustGisApp) {
+            let row = ui.button("Row");
+            super::picked(ui, &row);
+        }
+        for several in [false, true] {
+            let mut fonts = false;
+            let mut h = egui_kittest::Harness::builder().build_ui_state(
+                move |ui, app: &mut crate::RustGisApp| {
+                    if !fonts {
+                        crate::theme::install_fonts(ui.ctx(), &[], None);
+                        fonts = true;
+                    } else if several {
+                        super::big_form_menu(ui, app, "settings", "Open", "", super::holds_settings(rows));
+                    } else {
+                        super::big_form_menu(ui, app, "settings", "Open", "", rows);
+                    }
+                },
+                crate::RustGisApp::with_sample(),
+            );
+            h.run();
+            h.get_by_label("Open").click();
+            h.run();
+            h.get_by_label("Row").click();
+            h.run();
+            assert_eq!(h.query_by_label("Row").is_some(), several, "still open, holding several settings: {several}");
+        }
+    }
+
+    /// The long top-level menus named in #5349 share the same bounded list and retain the close
+    /// behavior their callers choose.
+    #[test]
+    fn a_forty_row_menu_stays_in_a_1280_by_720_window() {
+        for close in [egui::PopupCloseBehavior::CloseOnClick, egui::PopupCloseBehavior::CloseOnClickOutside] {
+            let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1280.0, 720.0)).build_ui_state(
+                move |ui, picked: &mut Option<usize>| {
+                    super::menu_button(ui, "Open", close, |ui| {
+                        for i in 0..40 {
+                            if ui.button(format!("Row {i}")).clicked() {
+                                *picked = Some(i);
+                            }
+                        }
+                    });
+                },
+                None,
+            );
+            let open = |h: &mut egui_kittest::Harness<'_, Option<usize>>| {
+                h.get_by_label("Open").click();
+                h.run_steps(4);
+                assert!(h.query_by_label("Row 0").is_some(), "the menu opens ({close:?})");
+            };
+
+            open(&mut h);
+            h.get_by_label("Row 39").scroll_to_me();
+            h.run_steps(3);
+            let last = h.get_by_label("Row 39").rect();
+            let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+            assert!(window.contains_rect(last), "the last row is reachable within the window ({close:?}): {last:?}");
+
+            let bar = egui::pos2(last.max.x + 7.0, last.center().y);
+            h.event(egui::Event::PointerMoved(bar));
+            h.run();
+            for pressed in [true, false] {
+                h.event(egui::Event::PointerButton {
+                    pos: bar,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                h.run();
+            }
+            h.run_steps(2);
+            assert!(h.query_by_label("Row 39").is_some(), "a scroll bar click keeps the menu open ({close:?})");
+
+            let outside = egui::pos2(1275.0, 715.0);
+            h.event(egui::Event::PointerMoved(outside));
+            h.run();
+            for pressed in [true, false] {
+                h.event(egui::Event::PointerButton {
+                    pos: outside,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                h.run();
+            }
+            h.run_steps(2);
+            assert!(h.query_by_label("Row 39").is_none(), "a click outside closes the menu ({close:?})");
+
+            open(&mut h);
+            h.get_by_label("Row 39").scroll_to_me();
+            h.run();
+            let last = h.get_by_label("Row 39").rect();
+            assert!(window.contains_rect(last), "the last row is visible before it is picked ({close:?}): {last:?}");
+            h.get_by_label("Row 39").click();
+            h.run_steps(2);
+            assert_eq!(*h.state(), Some(39), "the last row can be picked ({close:?})");
+            assert_eq!(
+                h.query_by_label("Row 39").is_some(),
+                close == egui::PopupCloseBehavior::CloseOnClickOutside,
+                "the caller's close behavior is retained ({close:?})"
+            );
+        }
+    }
+
     /// A long submenu inside a menu that closes on any click scrolls within the window, a press
     /// on its scroll bar leaves it open, and picking a row closes it (#5182).
     #[test]
@@ -1749,6 +1895,21 @@ mod tests {
         h.get_by_label("Ctx row 39").click();
         h.run_steps(3);
         assert!(h.query_by_label("Ctx row 39").is_none(), "picking a row closes the context menu");
+    }
+
+    /// The ✕ in a search field clears its text.
+    #[test]
+    fn search_field_clear_button_clears_the_text() {
+        let mut h = egui_kittest::Harness::builder().build_ui_state(
+            |ui, text: &mut String| {
+                super::search_field(ui, text, "Search");
+            },
+            "abc".to_string(),
+        );
+        h.run_steps(2);
+        h.get_by_label("Clear").click();
+        h.run_steps(2);
+        assert_eq!(h.state(), "", "the ✕ clears the text");
     }
 
     /// A toolbar control reached with Tab past the row's visible part is scrolled into view, so

@@ -209,14 +209,17 @@ When a flagged feature is fine as it is (drawn that way on purpose, or checked o
 say why in the field that appears: the reason is required and saved with the project. Excluded
 features leave the row's count and the badge; the row says how many are excluded, and goes when
 all of them are. **Show excluded**, under the rows, lists each layer's exclusions by reason, with
-how many features the latest check flagged of them and **Include** to bring them back. Undo takes
+how many features the latest check flagged of them and **Include** to bring them back; for a layer
+not checked whole since the project opened, it counts shapes, as features with the same shape share
+one exclusion. Undo takes
 back an Exclude or Include. A feature is matched by its shape: once you edit it, the next check
 flags it again. After the project is opened again, a layer with excluded features shows **Not
 checked** until you use **Check again**, which applies the exclusions to what it finds; it isn't
 counted in the badge. A copy of the layer (Duplicate Map, Copy and Paste) keeps its exclusions; an
 export of its features doesn't carry them. A project with exclusions needs this version of RustGIS
 or later to open. Scripts and agents use `attention.exclude`, `attention.include` and
-`attention.exclusions`. On the phone the rows show, without Exclude yet.
+`attention.exclusions`. On the phone, the reason is typed in the phone's own text field, opened from
+the box under **Exclude…**.
 
 #### History
 
@@ -340,8 +343,11 @@ rustgis-cli run --sample --cmd extension.list \
 `extension.enable` takes `"enabled": true` or `false` (default `true`) and refuses other values.
 
 Menus with checkboxes stay open while you change options: stack or show web basemaps, combine
-Visual and Camera Effects, or customize Ribbon tabs and Quick Access buttons. Click outside
-the menu to dismiss it. The time slider's Layers menu likewise stays open while binding layers.
+Visual and Camera Effects, or customize Ribbon tabs and Quick Access buttons. **View ›
+Graticule ▾**, **Publish › Page Size** and **Settings › Language › Worldview** hold several
+settings, so picking one leaves them open too; **Use System**, or a system taken from its list,
+still closes the Graticule menu. Click outside a menu, or press ++esc++, to dismiss it. The time
+slider's Layers menu likewise stays open while binding layers.
 
 ## Projects
 
@@ -552,8 +558,8 @@ tooltip says what to do; no notification offers Reload Data, which can't read su
 
 ### Publish to source
 
-`source.publish` writes a layer's edits back over the Shapefile or `.geojson` file it was read
-from, so the file that other people and programs read holds them. Use **Source File State** in
+`source.publish` writes a layer's edits back over the Shapefile, `.geojson` file or GeoParquet it
+was read from, so the file that other people and programs read holds them. Use **Source File State** in
 Command Search (`source.syncState`) to compare the layer and its file before publishing.
 
 #### Shapefile
@@ -662,6 +668,55 @@ overwritten by the publish. Stop other writers before publishing. A field remove
 the layer produces a notice naming the properties left out. Afterward the
 layer takes the file's read-back values and its new sync point, without changing the project
 format. Undo changes the layer, and shows it as edited; it does not undo a write to the file.
+
+#### GeoParquet
+
+A layer copied into the project from a GeoParquet on this computer (not one read in place) can be
+published to it. One copied with chosen columns, from a geometry column other than the main one,
+or in a coordinate system given to Add Data can't, as the file couldn't be written back as it
+was: Add Data says so. The whole file is written again in the form it had: the same columns in the same
+order with the same types, each column's compression (at its default level, which a file doesn't
+record), row groups of its largest group's size, its Parquet version and its metadata, with the
+`geo` metadata's `bbox` and geometry types set for the rows written. A GeoParquet 2.0 file stays
+2.0: its geometry column keeps Parquet's `GEOMETRY` type with its coordinate system, each row
+group's statistics give its box and geometry types, and it has a bbox column only if it had one.
+The rows stay in the layer's order: unlike Export, a publish doesn't sort them in space. A
+pandas range index is updated for the rows written. A row group's declared sort order isn't kept,
+and the publish says so; key-value metadata kept on a column chunk is lost without a notice, as
+RustGIS can't read it yet ([#5421](https://github.com/opengeos/RustGIS/issues/5421)). When the
+`geo` metadata says polygon rings wind counterclockwise, a ring wound the other way is turned, an
+outer ring to counterclockwise and a hole to clockwise (judged at its lowest, then leftmost, point,
+so a ring that crosses itself turns as its outline does), including any the file held the other
+way; the publish says how many rings in how many rows it turned. The shapes are the same, their
+points in the other order. A ring with no way round, its points in a line or touching itself at
+that lowest point, is written as it is, and the same notice counts it. In longitude and latitude, a ring that loops around a pole is
+written as it is, as its winding says which side is inside. It refuses, with nothing written, when:
+
+- the file changed since the layer was read, or reads otherwise now;
+- it has columns RustGIS doesn't read (lists, maps, structs, binary columns, another geometry
+  column), or nested columns read as JSON text: the message names them, as writing it again
+  would lose them;
+- a column has a type RustGIS doesn't write back as it was (decimals, unsigned integers, INT96
+  and time-of-day values), or its geometry column is Parquet's `GEOGRAPHY` type;
+- reading it says anything (a value rounded, Z values dropped), or it splits into layers of
+  several geometry types;
+- the layer's fields aren't the file's (one added, removed, renamed or of another type), or its
+  coordinate system was changed since it was read;
+- a column is compressed differently in different row groups;
+- a value doesn't fit its column (a whole number past a 32-bit column, a number a single-precision
+  column rounds, no value in a column that takes none, text that isn't JSON in a JSON column): the
+  message names each column and how many values;
+- its `geo` metadata isn't JSON, so its `bbox` can't be set for the rows written;
+- its largest row group, read twice at once (the file, and the file written), is more than the
+  memory RustGIS can take for it now. A file written as one large group can need about four
+  times the layer's memory; write it again in smaller row groups to publish to it. The edited
+  layer then no longer matches its file: keep the edits first (Export Features, for example),
+  add the rewritten file, and make the edits again in that layer.
+
+A refused publish writes nothing; use Export Features to keep the edits in a new file. A publish
+that goes ahead writes the file beside the old one, checks it, and renames it over the old one
+under the same lock as for a Shapefile; cancellation or failure before then leaves the file
+unchanged.
 
 #### Running a publish
 

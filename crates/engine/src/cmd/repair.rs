@@ -355,6 +355,7 @@ fn install(s: &mut Session, prepared: Prepared) -> Result<(), String> {
                 || current.subdataset != prior.subdataset
                 || current.crs != prior.crs
                 || current.placement != prior.placement
+                || current.georef != prior.georef
                 || current.style != prior.style
                 || current.embedded != prior.embedded
                 || current.file_name != prior.file_name
@@ -392,6 +393,7 @@ fn install(s: &mut Session, prepared: Prepared) -> Result<(), String> {
                 || current.table != prior.table
                 || current.shapefile_crs != prior.shapefile_crs
                 || current.lidar_crs != prior.lidar_crs
+                || current.parquet_crs != prior.parquet_crs
                 || current.dbf_encoding != prior.dbf_encoding
                 || current.embedded != prior.embedded
                 || current.file_name != prior.file_name

@@ -404,8 +404,9 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     // "dash": null makes a line solid, "background": null takes the background away, and
     // "border": null gives a map frame its default border,
     // "color": null gives a legend, colorbar, table or chart its default ink, "title",
-    // "barColor", "max" or "barOutline": null a chart its given title, default bars, its bars'
-    // own scale or no outline, and "unitLabel": null a scale bar its unit's abbreviation
+    // "barColor", "endColors", "endNames", "min", "max" or "barOutline": null a chart its given
+    // title, default bars, a range's own ends, its bars' own scale or no outline, and "unitLabel": null a scale bar its
+    // unit's abbreviation
     // ([`ElementKind::null_resets`]), so they are changes too.
     let current = s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind);
     let bar = matches!(current, Some(ElementKind::ScaleBar { .. }));
@@ -472,6 +473,8 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             _ => None,
         }
     };
+    // A bivariate key's options (#5197), read over its own.
+    let new_key = bivariate_update(s, p, li, id)?;
     // Set back to no layer: it follows the map's default, which may have nothing to show (#1679).
     let emptied_colorbar = matches!(&colorbar, Some((Some(None), ..)));
     // Given a layer, it says which classes switched off it leaves out (#5197).
@@ -911,7 +914,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     }
     // Checked before anything changes; read again over the legend's own below.
     legend_styles_param(p, Default::default())?;
-    if p.get("textSize").is_some_and(|v| !v.is_null()) && !sized && !is_table && !is_colorbar {
+    if p.get("textSize").is_some_and(|v| !v.is_null()) && !sized && !is_table && !is_colorbar && new_key.is_none() {
         return Err(ONLY_LAYOUT_TEXT_SIZE.into());
     }
     // A grid's label size is one of its options, given in "grid".
@@ -1274,6 +1277,11 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
                 *reverse = v;
             }
         }
+        ElementKind::Bivariate(key) => {
+            if let Some((new, _)) = &new_key {
+                key.clone_from(new);
+            }
+        }
         ElementKind::MapFrame { map, center, scale, bearing, pitch, border_color, border_width, sections, shape, .. } => {
             if let Some(v) = new_shape {
                 *shape = v;
@@ -1357,6 +1365,10 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             bar_outline,
             form,
             percent,
+            field2,
+            end_colors,
+            end_names,
+            min,
             ..
         } => {
             if let Some((l, f)) = &checked {
@@ -1372,6 +1384,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
                 (*classes, *stack) = (o.classes, o.stack);
                 (*mirror, *max, *hide_labels, *bar_outline, *form, *percent) =
                     (o.mirror, o.max, o.hide_labels, o.bar_outline, o.form, o.percent);
+                (*field2, *end_colors, *end_names, *min) = (o.field2, o.end_colors, o.end_names, o.min);
             }
             if let Some(f) = chart_field {
                 *field = f;
@@ -1435,13 +1448,17 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         say_table_cut(s, li, id);
     }
     // A chart told what to draw, or coloured by classes, says what it leaves out of it.
-    // Given a maximum, it says the bars past it.
+    // Given a maximum or a minimum, it says the bars past it.
     if let Some(said) = chart_unread {
         s.notify(said, false);
     }
     // Drawn in another form, it says what that form leaves out (#2860).
     if !chart_said.is_empty()
-        || ((checked.is_some() || gives_chart_data(p) || b(p, "classes") == Some(true) || gives(p, "max") || gives(p, "form"))
+        || ((checked.is_some()
+            || gives_chart_data(p)
+            || b(p, "classes") == Some(true)
+            || ["max", "min", "form"].iter().any(|k| gives(p, k))
+            || range_limit_let_go(s, li, id, p))
             && is_chart(s, li, id))
     {
         for said in chart_said {
@@ -1455,6 +1472,14 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     }
     if named_colorbar {
         say_colorbar_classes_off(s, li, id);
+    }
+    if let Some((_, dropped)) = &new_key {
+        if let Some(said) = dropped {
+            s.say_warning(crate::data::loss::Note::loss(crate::data::loss::LossCode::DroppedReference, said.clone()));
+        }
+        if changes_bivariate(p) {
+            say_bivariate(s, li, id, p);
+        }
     }
     if emptied_colorbar {
         let frame = s.project.layouts.get(li).and_then(|l| match l.element(id).map(|e| &e.kind) {
@@ -1506,6 +1531,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         || BAR_FIT_KEYS.iter().any(|k| p.get(*k).is_some())
         || given(&["title", "subtitle"])
         // `null` too, which gives the title its own weight or ink back (#3676).
+        || (new_key.is_some() && changes_bivariate(p))
         || (is_legend && ["titleBold", "titleColor", "titleSizeFactor"].iter().any(|k| p.get(*k).is_some()))
     {
         say_text_fit(s, li, id, true);

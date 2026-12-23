@@ -20,6 +20,7 @@ use tiny_skia::{FillRule, Mask, PathBuilder, Pixmap, PixmapPaint, Rect, Stroke, 
 use crate::{View, paint, point_marks, text};
 
 mod anchor;
+mod bivariate;
 mod chart;
 mod colorbar;
 mod coverage;
@@ -40,6 +41,7 @@ mod textbox;
 
 pub use anchor::{Anchored, anchored_at, anchored_hidden, anchored_hidden_notice};
 pub use anchor::{anchor_at_page, anchored_page, with_anchors};
+use bivariate::*;
 pub use chart::*;
 pub use colorbar::*;
 pub use coverage::*;
@@ -116,10 +118,7 @@ pub(crate) const MAX_PIXELS: f64 = if cfg!(target_arch = "wasm32") { 25_000_000.
 
 /// Whether skipping a failed frame would omit required complete-source content.
 pub(crate) fn frame_requires_complete(map: &Map, view: &View) -> bool {
-    let mut scales = vec![map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M];
-    if view.camera.pitch != 0.0 && !map.projection.is_globe() {
-        scales.extend(view.camera.tilt_bands(view.width, view.height).iter().map(|b| map.ground_res_at(&b.camera) / rustgis_geom::PIXEL_M));
-    }
+    let scales = crate::drawn_scales(map, view);
     let complete = |source: &rustgis_map::source::SourceLayer| {
         source.chunk_source().is_some() || (!source.is_open() && crate::is_local_shapefile(source))
     };
@@ -1361,7 +1360,7 @@ fn draw_page(
                         let paper = layout.paper.unwrap_or(Rgba::rgb(0xFF, 0xFF, 0xFF));
                         let paper =
                             e.background.as_ref().map_or(paper, |b| paper.lerp(b.fill.with_alpha(255), f64::from(b.fill.a()) / 255.0));
-                        let look = ChartLook { paper, ..e.kind.chart_look().unwrap_or_default() };
+                        let look = ChartLook { paper, ..e.kind.chart_drawn_look(&data).unwrap_or_default() };
                         chart(&mut pm, r, &data, &look, color.unwrap_or(INK), ppp, layout.decimal_comma)
                     }
                     None => placeholder(&mut pm, r, "Chart", ppp),
@@ -1375,6 +1374,10 @@ fn draw_page(
                     Err(_) => placeholder(&mut pm, r, "Profile", ppp),
                 }
             }
+            ElementKind::Bivariate(key) => match frame(key.frame).and_then(|fr| maps.get(fr.1)).and_then(|m| bivariate_shown(m, key)) {
+                Some(grid) => bivariate(&mut pm, r, (key, &grid), ppp as f32),
+                None => placeholder(&mut pm, r, "Bivariate Key", ppp),
+            },
             ElementKind::Rectangle { fill, outline, width, radius, dash } => {
                 draw_rectangle(&mut pm, r, (*fill, *outline, *width, *radius, dash.as_ref()), ppp, Transform::identity());
             }
@@ -1412,21 +1415,27 @@ fn draw_page(
                 // Each head: a filled triangle, its tip on the line's end.
                 let half = (head_len * 0.45).max(stroke_w);
                 for (tip, (dx, dy)) in [(at_start, a, (-ux, -uy)), (at_end, b, (ux, uy))].into_iter().filter(|h| h.0).map(|h| (h.1, h.2)) {
-                    let base = (tip.0 - dx * head_len, tip.1 - dy * head_len);
-                    let mut pb = PathBuilder::new();
-                    pb.move_to(tip.0, tip.1);
-                    pb.line_to(base.0 - dy * half, base.1 + dx * half);
-                    pb.line_to(base.0 + dy * half, base.1 - dx * half);
-                    pb.close();
-                    if let Some(p) = pb.finish() {
-                        pm.fill_path(&p, &paint(*color, 1.0), FillRule::Winding, Transform::identity(), None);
-                    }
+                    arrow_head(&mut pm, tip, (dx, dy), (head_len, half), *color);
                 }
             }
         }
     }
     pm.layer(None);
     Some(pm)
+}
+
+/// An arrow's head: a filled triangle, its tip at `tip` and pointing along `(dx, dy)` (a unit
+/// vector), `length` long and `half` wide on either side.
+fn arrow_head(pm: &mut Canvas, tip: (f32, f32), (dx, dy): (f32, f32), (length, half): (f32, f32), color: Rgba) {
+    let base = (tip.0 - dx * length, tip.1 - dy * length);
+    let mut pb = PathBuilder::new();
+    pb.move_to(tip.0, tip.1);
+    pb.line_to(base.0 - dy * half, base.1 + dx * half);
+    pb.line_to(base.0 + dy * half, base.1 - dx * half);
+    pb.close();
+    if let Some(p) = pb.finish() {
+        pm.fill_path(&p, &paint(color, 1.0), FillRule::Winding, Transform::identity(), None);
+    }
 }
 
 /// `stroke` dashed along `path` by an element's pattern (points, at `ppp` pixels a point), as a
@@ -2230,7 +2239,7 @@ pub(crate) fn pin_mismatches(what: &str, got: &[(String, u64)], pinned: &[u64]) 
 
 #[expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 #[path = "layout/anchor_tests.rs"]

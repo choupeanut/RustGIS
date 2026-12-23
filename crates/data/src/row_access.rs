@@ -265,6 +265,12 @@ impl Features {
         self.table.bytes()
     }
 
+    /// [`Features::held_bytes`] for rows a reader adds at the end, measuring each full part of
+    /// them once in `counted` rather than every part each time.
+    pub(crate) fn held_bytes_counted(&self, counted: &mut crate::columns::Counted) -> usize {
+        self.table.bytes_counted(counted)
+    }
+
     /// Heap storage these rows will hold after conversion to columns.
     pub fn held_bytes_for_rows(rows: &[Feature]) -> usize {
         crate::Table::held_bytes_for_rows(rows)
@@ -468,6 +474,7 @@ impl Features {
             lonlat_extent: Default::default(),
             max_id: Some(n as u64),
             id_floor: 0,
+            numbers: Default::default(),
         })
     }
 
@@ -487,6 +494,7 @@ impl Features {
                 lonlat_extent: Default::default(),
                 max_id: Some(n),
                 id_floor: 0,
+                numbers: Default::default(),
             });
         }
         // A part at a time, so no more than a part's rows are held as rows, and each full part is
@@ -576,6 +584,17 @@ impl Features {
         self.id_floor = self.id_floor.max(id);
     }
 
+    /// Numbers the rows for `@row_number` as `numbers` says: for a window of a layer read in place.
+    /// Rows put in their place start again at [`crate::RowNumbers::Rows`].
+    pub fn number_rows(&mut self, numbers: crate::RowNumbers) {
+        self.numbers = numbers;
+    }
+
+    /// How the rows are numbered for `@row_number` ([`Features::number_rows`]).
+    pub fn row_numbers(&self) -> crate::RowNumbers {
+        self.numbers
+    }
+
     /// The id new rows are kept above ([`Features::keep_ids_above`]), 0 for none.
     pub fn id_floor(&self) -> u64 {
         self.id_floor
@@ -626,10 +645,10 @@ impl Features {
         t.extend(rows, &mut copy);
     }
 
-    /// What appending a read batch decodes while it is still held: the encoded columns of an
-    /// unfinished last part.
-    pub(crate) fn encoded_tail_bytes(&self) -> usize {
-        self.table.encoded_tail_bytes()
+    /// What appending a read batch allocates decoding the encoded columns of an unfinished last
+    /// part, while they are still held.
+    pub(crate) fn decoded_tail_bytes(&self) -> usize {
+        self.table.decoded_tail_bytes()
     }
 
     /// Appends rows to a fresh reader-owned table, propagating allocation failures, typing numbers

@@ -36,7 +36,7 @@ pub fn commands() -> Vec<C> {
             .params(r#"{"tool": "explore"|"select"|"selectPolygon"|"selectLasso"|"selectRadius"|"zoomIn"|"measure"|"measureArea"|"createPoint"|"createLine"|"createPolygon"|"editVertices"|"rotatedBox"|"circle"|"cutPolygon"|"reshape"|"graphicPoint"|"graphicText"|"graphicLine"|"graphicCurve"|"graphicFreehand"|"graphicPolygon"|"graphicLasso"|"graphicRectangle"|"graphicCircle"|"graphicEllipse"|"graphicPicture"}"#),
         C::new("info.project", "Project Info", "Project", info).inputs(super::tiles::listing_inputs).roles(&[]).effects(crate::policy::Effects::NONE).view().params(r#"{"nameFilter"?: string, "includeFields"?: bool}"#),
         C::new("project.needsAttention", "Needs Attention", "Project", needs_attention).roles(&[]).effects(crate::policy::Effects::NONE).view().params(
-            r#"{} → [{kind, map, subject, count, status, cause, action, guide, details, actions: [{cmd, params}]}] (what needs attention in the project: missing or unreadable layer sources, and layers whose features Check Geometry flagged this session). kind is the row's stable identity ("source-unreadable", "geometry-invalid"), not an error code: with map and subject it keys the row (a duplicated map keeps its layer ids), and it stays the same when the cause changes. One row per layer and kind: count is how many features it covers (1 for a source). status is "open", or "needs-rechecking" when the layer's geometry or rows changed after the check, or "not-checked" for a layer with features excluded and no check since the project opened (count 0, actions: Check again; not counted as needing attention). excluded is how many of a geometry row's flagged features are excluded (attention.exclude), which count leaves out; a row whose features are all excluded isn't listed unless its layer changed after the check (then it is "needs-rechecking" with count 0 and Check again as its only action, counted as needing attention), and one whose layer is excluded whole never is (attention.exclusions lists the exclusions). cause is one plain sentence. action says what to do: the error code's advice when the cause has a code, otherwise the kind's; guide is the URL of the user guide entry for that advice. For source-unreadable, details is {errorCode: the cause's error code (see rustgis-cli explain), null when the error has none; path: the source path; error: the reader's message, null when the error code already says it}. For geometry-invalid, details is {checked, of: the features checked of those the layer had (fewer when it ran on a selection or a definition query), problems: {problem id: features}}, or {excluded} for a not-checked row; attention.features lists the features that aren't excluded, a page at a time ("excluded": true lists those that are). Results of Check Geometry are kept for the session only (run it with gp.run), never saved. Layer subjects are {kind: "layer", id}. Activate the named map before running an action; actions is empty when an earlier map has the same name, until one of them is renamed. Supply a replacement path to run layer.repairSource."#,
+            r#"{} → [{kind, map, subject, count, status, cause, action, guide, details, actions: [{cmd, params}]}] (what needs attention in the project: missing or unreadable layer sources, and layers whose features Check Geometry flagged this session). kind is the row's stable identity ("source-unreadable", "geometry-invalid"), not an error code: with map and subject it keys the row (a duplicated map keeps its layer ids), and it stays the same when the cause changes. One row per layer and kind: count is how many features it covers (1 for a source). status is "open", or "needs-rechecking" when the layer's geometry or rows changed after the check, or "not-checked" for a layer with features excluded and no check since the project opened (count 0, actions: Check again; not counted as needing attention). excluded is how many of a geometry row's flagged features are excluded (attention.exclude), which count leaves out (for a not-checked row, how many shapes); a row whose features are all excluded isn't listed unless its layer changed after the check (then it is "needs-rechecking" with count 0 and Check again as its only action, counted as needing attention), and one whose layer is excluded whole never is (attention.exclusions lists the exclusions). cause is one plain sentence. action says what to do: the error code's advice when the cause has a code, otherwise the kind's; guide is the URL of the user guide entry for that advice. For source-unreadable, details is {errorCode: the cause's error code (see rustgis-cli explain), null when the error has none; path: the source path; error: the reader's message, null when the error code already says it}. For geometry-invalid, details is {checked, of: the features checked of those the layer had (fewer when it ran on a selection or a definition query), problems: {problem id: features}}, or {excluded: shapes excluded (features with the same shape share one)} for a not-checked row; attention.features lists the features that aren't excluded, a page at a time ("excluded": true lists those that are). Results of Check Geometry are kept for the session only (run it with gp.run), never saved. Layer subjects are {kind: "layer", id}. Activate the named map before running an action; actions is empty when an earlier map has the same name, until one of them is renamed. Supply a replacement path to run layer.repairSource."#,
         ),
         C::new("attention.features", "Needs Attention Features", "Project", crate::attention::geometry::listed).roles(&[]).effects(crate::policy::Effects::NONE).view().params(
             r#"{"layer": name|id (in the active map), "kind": "geometry-invalid", "offset"?: whole number (default 0), "limit"?: 1 to 500 (default 50), "excluded"?: bool (true: the flagged features that are excluded instead of those that aren't)} → {kind, map, subject, count: flagged features not excluded, excluded: those excluded, status, offset, features: [{subject: {kind: "feature", layer, fingerprint}, id, problems: [problem id], problem: plain words, detail: what is wrong, null unless the feature is as checked and costs at most 500 (vertices, plus one per ring and part), within 25,000 described per request (problem says it otherwise), now: "asChecked"|"notCompared"|"notFound" (notCompared: the layer changed since the check (status "needs-rechecking"), or is read in place, so the feature is listed as the check found it, not compared or described; notFound: it isn't at its row as checked: moved, deleted, or its id changed), reason: why it is excluded, null when it isn't, actions: [{cmd, params}]: Zoom to and Select while asChecked, and attention.include for an excluded one}], omitted: the features this page doesn't list of those it lists from} (the features Check Geometry flagged in a layer of project.needsAttention, in the order it checked them)"#,
@@ -54,7 +54,7 @@ pub fn commands() -> Vec<C> {
             r#"{"layer": name|id (in the active map), "kind": "geometry-invalid", "scope": "feature"|"layer", "fingerprints"?: [a feature's fingerprint] (scope feature: those features), "reason"?: text (scope feature: the features excluded with this reason; with fingerprints, only those of both)} → {included} (takes exclusions back, so their features need attention again; one Undo step. Scope feature needs fingerprints or reason; scope layer takes neither. Refused when it would take back none)"#,
         ),
         C::new("attention.exclusions", "Needs Attention Exclusions", "Project", crate::attention::exclusions::list).roles(&[]).effects(crate::policy::Effects::NONE).view().params(
-            r#"{"layer"?: name|id (in the active map; default: every layer of every map)} → [{map, subject: {kind: "layer", id}, kind, scope: "feature"|"layer", reason, count: features excluded (1 for the layer), flagged: features the layer's latest Check Geometry flagged that it covers, null when the layer wasn't checked since the project opened, status: "applied", actions: [{cmd: "attention.include", params}]}, or {map, subject, kind, scope, reason (each null when not text), status: "unused" (from a newer RustGIS, or damaged: kept unchanged when the project is saved, never applied), actions: []}] (the project's exclusions from Needs attention, grouped per layer, kind, scope and reason)"#,
+            r#"{"layer"?: name|id (in the active map; default: every layer of every map)} → [{map, subject: {kind: "layer", id}, kind, scope: "feature"|"layer", reason, count: features excluded that the layer's latest Check Geometry flagged (1 for the layer) or, when flagged is null, shapes excluded (features with the same shape share one), flagged: features the layer's latest Check Geometry flagged that it covers, null when the layer wasn't checked since the project opened or, for scope feature, when only some of its features were, status: "applied", actions: [{cmd: "attention.include", params}]}, or {map, subject, kind, scope, reason (each null when not text), status: "unused" (from a newer RustGIS, or damaged: kept unchanged when the project is saved, never applied), actions: []}] (the project's exclusions from Needs attention, grouped per layer, kind, scope and reason)"#,
         ),
         C::new("info.commands", "List Commands", "Help", list).roles(&[]).effects(crate::policy::Effects::NONE).view(),
         // The session log (#797): read, written out, emptied, turned on or off. It sits outside
@@ -509,7 +509,7 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
                     converted = true;
                     // Inside the read's password scope, as when `repair` converted it: the
                     // outgoing project's saved logins aren't seen.
-                    if let Err(e) = rustgis_data::source::duckdb::with_isolated_passwords(|| layer.open_saved_source()) {
+                    if let Err(e) = rustgis_data::source::duckdb::with_isolated_passwords(|| layer.open_saved_source(false)) {
                         log::warn!("{}: {e}", layer.name);
                     }
                 }
@@ -590,7 +590,7 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
             let mut warnings = Vec::new();
             for layer in s.project.maps.iter_mut().flat_map(|m| &mut m.layers) {
                 if point_cloud_needs_open(layer)
-                    && let Err(error) = layer.open_saved_source()
+                    && let Err(error) = layer.open_saved_source(true)
                 {
                     if let Some(source) = layer.source.as_mut() {
                         source.error = Some(error.clone());
@@ -696,6 +696,7 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
     s.wait_in_place_raster_reads();
     say_opened_raster_losses(s);
     repair_and_report_opened_views(s, report_views);
+    say_opened_source_notes(s);
     Ok(())
 }
 
@@ -731,6 +732,32 @@ fn say_opened_raster_losses(s: &mut Session) {
         }
     }
     super::raster::say_losses(s, lost);
+}
+
+/// Drains each layer's queued read notes (including saved-source opening notes) as the project
+/// opens. Pending local opens in headless sessions have already landed in
+/// `wait_in_place_point_clouds` and `settle_saved_conversions`; a source still opening off the
+/// window is said by [`Session::notice_landed_rasters`] when it lands.
+fn say_opened_source_notes(s: &mut Session) {
+    let notes: Vec<_> = s
+        .project
+        .maps
+        .iter_mut()
+        .flat_map(|map| &mut map.layers)
+        .flat_map(|layer| {
+            let name = layer.name.clone();
+            layer
+                .source
+                .as_mut()
+                .map(|source| source.take_read_notes())
+                .unwrap_or_default()
+                .into_iter()
+                .map(move |note| note.prefixed(&name))
+        })
+        .collect();
+    for note in notes {
+        s.say(note);
+    }
 }
 
 fn repair_and_report_opened_views(s: &mut Session, report_views: bool) {
@@ -1068,7 +1095,7 @@ fn say_shared_dem_names(s: &mut Session) {
     }
 }
 
-/// Window sessions start assigned point cloud opens under the replacement generation.
+/// Window sessions start saved local point cloud opens under the replacement generation.
 pub(crate) fn defer_point_clouds(s: &Session) -> bool {
     cfg!(not(target_arch = "wasm32")) && !s.in_place_wait
 }
@@ -1076,7 +1103,7 @@ pub(crate) fn defer_point_clouds(s: &Session) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 fn point_cloud_needs_open(layer: &rustgis_map::Layer) -> bool {
     layer.source.as_ref().is_some_and(|src| {
-        src.reopens_assigned_point_cloud()
+        src.reopens_point_cloud()
             && !src.is_open()
             && !src.is_pending()
             && src.error.is_none()
@@ -1981,6 +2008,16 @@ pub fn layer_description_with_fields(layer: &rustgis_map::Layer, fields: Option<
 /// `localExtent` is its box in its own metres; so are the map's `center` and `extent` on its map.
 /// Project inventory; additive element addresses leave existing map-frame summaries intact.
 fn info(s: &mut Session, p: &Value) -> CmdResult {
+    info_with_archive_metadata(s, p, true)
+}
+
+/// Project metadata that is entirely in memory. Archive-internal source-layer names are omitted,
+/// so this cannot start an MBTiles or PMTiles metadata read.
+pub fn info_without_archive_metadata(s: &mut Session, p: &Value) -> CmdResult {
+    info_with_archive_metadata(s, p, false)
+}
+
+fn info_with_archive_metadata(s: &mut Session, p: &Value, archive_metadata: bool) -> CmdResult {
     let filter = ps(p, "nameFilter").map(|f| f.trim().to_lowercase()).filter(|f| !f.is_empty());
     let named = |name: &str| filter.as_deref().is_none_or(|f| name.to_lowercase().contains(f));
     let fields = super::b(p, "includeFields").unwrap_or(true);
@@ -2025,6 +2062,9 @@ fn info(s: &mut Session, p: &Value) -> CmdResult {
                 o.extend(extra);
                 o.insert("group".into(), json!(m.group_of(l.id).map(|g| g.name.as_str())));
                 o.insert("transparency".into(), json!(percent(l.transparency)));
+                if let Some(tone) = l.tone {
+                    o.insert("tone".into(), super::effects::tone_json(tone));
+                }
                 o.insert("source".into(), json!(source(l)));
                 // A definition query: what the map draws, beside the table's own `features` and `extent`.
                 if l.raster.is_none() && l.definition_query.as_deref().is_some_and(|q| !q.trim().is_empty()) {
@@ -2063,7 +2103,9 @@ fn info(s: &mut Session, p: &Value) -> CmdResult {
             json!({"name": lo.name, "width": lo.width, "height": lo.height, "mapFrames": frames, "elements": super::layout::element_list(lo)})
         })
         .collect();
-    Ok(json!({
+    let (tile_layers, skipped_archives) =
+        if archive_metadata { (super::tiles::list(s, true), 0) } else { super::tiles::list_without_archive_metadata(s, true) };
+    let out = json!({
         "name": s.project.name,
         "path": s.path.as_ref().map(|p| p.display().to_string()),
         "coordinateSystem": project_crs_json(&s.project),
@@ -2090,7 +2132,7 @@ fn info(s: &mut Session, p: &Value) -> CmdResult {
         // Web tile layers (XYZ, WMS, vector tiles, styles, archives), each drawn over the map layer
         // its `over` names, or under them all.
         // Their addresses lose keys and tokens: the AI Assistant sends this to its provider.
-        "tileLayers": super::tiles::list(s, true),
+        "tileLayers": tile_layers,
         "tables": s.project.tables.iter().filter(|t| named(&t.name)).map(|t| {
             let mut v = json!({"id": t.id, "name": t.name, "rows": t.features.len(), "fields": field_list(&t.fields)});
             if let Some(o) = v.as_object_mut() {
@@ -2104,7 +2146,15 @@ fn info(s: &mut Session, p: &Value) -> CmdResult {
             v
         }).collect::<Vec<_>>(),
         "layouts": layouts,
-    }))
+    });
+    if !archive_metadata && skipped_archives > 0 {
+        let noun = if skipped_archives == 1 { "tile archive" } else { "tile archives" };
+        s.notify(
+            format!("Source-layer names were not read for {skipped_archives} {noun}: archive metadata needs approval or access here."),
+            false,
+        );
+    }
+    Ok(out)
 }
 
 fn list(s: &mut Session, _: &Value) -> CmdResult {

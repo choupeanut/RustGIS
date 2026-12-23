@@ -120,6 +120,15 @@ impl Session {
             })
         })
     }
+    /// [`Session::run_prepared`], its error kept with what is known of it as
+    /// [`Session::run_detailed`] keeps it: for a plugin's command queued by the window.
+    pub fn run_prepared_detailed(&mut self, prepared: PreparedCommand) -> RunResult {
+        let (id, params) = match prepared.op.op() {
+            CommandOp::Plugin { cmd, params, .. } => (cmd.id.clone(), params.clone()),
+            _ => return Err("not a prepared plugin command".into()),
+        };
+        self.run_attempt(&id, &params, |s| s.run_prepared(prepared))
+    }
     /// Admits a file read before its picker, freezes a layer selector, and seals its owner.
     pub(crate) fn start_read(&mut self, command: &str, params: &Value) -> Result<crate::cmd::reads::ReadAhead, String> {
         if self.depth > 0 || !self.policy.nodes.is_empty() || self.policy.cursor.is_some() {
@@ -645,6 +654,23 @@ impl Session {
                         _ => "it adds the files and web addresses a GeoLibre project names",
                     }
                 ));
+            }
+            // Not a call the command refuses whatever the user answers. A connected agent isn't asked
+            // about an exclusion alone, but its script's card shows each one in it.
+            if scope.kind.model_written() {
+                plan.root.exclusions_asked()?;
+                // Only for the call itself: in a script, an earlier step can change which layer has the name.
+                if let CallKind::Command { id, params } = &call.kind
+                    && super::decide::users_word(id)
+                {
+                    crate::attention::exclusions::vector_layer(self, params)?;
+                }
+            }
+            // The user approves the words saved as theirs, so they must see all of them.
+            if scope.kind.model_written() && plan.root.masks_reason() {
+                let why = "the reason holds what looks like a password, key or web address query, which the approval card hides, so \
+                           the user couldn't see all of what is saved as theirs; give the reason without it";
+                return Err(why.into());
             }
             let review = plan.review(decision == Decision::Remember, full_access)?;
             #[cfg(not(target_arch = "wasm32"))]

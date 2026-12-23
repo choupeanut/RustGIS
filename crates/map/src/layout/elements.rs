@@ -515,7 +515,7 @@ pub enum ElementKind {
         mirror: bool,
         /// The value at the far end of its bars' room, so that charts given the same one share a
         /// scale; a bar past it runs to that end. None, or one not above 0 (not read), its bars'
-        /// own.
+        /// own. Drawn as a range (#5314), any number, the end of its scale ([`range_limits`]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max: Option<f64>,
         /// Its labels left out, their room given to the bars.
@@ -534,6 +534,24 @@ pub enum ElementKind {
         /// for one otherwise. Left out when off, so layouts saved before keep their bytes.
         #[serde(default, skip_serializing_if = "is_false")]
         percent: bool,
+        /// Drawn as a range (#5314), the field of each row's second value, at its diamond end: per
+        /// feature, or grouped its `statistic` over the group's features, as `field`'s. Grouped without
+        /// one, a range draws each group's least and greatest value of `field`. Read only by
+        /// a range; left out when none, so layouts saved before keep their bytes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        field2: Option<String>,
+        /// Drawn as a range, the colours of its first and second ends; none, [`CHART_RANGE_ENDS`].
+        /// Its line between them takes `bar_color`, [`CHART_RANGE_LINE`] without one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end_colors: Option<[Rgba; 2]>,
+        /// Drawn as a range, the names its key gives its first and second ends; none, or a blank
+        /// one, its field's ([`ElementKind::chart_end_names`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end_names: Option<[String; 2]>,
+        /// Drawn as a range, the start of its scale, any number ([`range_limits`]); none, its
+        /// smallest value rounded down.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min: Option<f64>,
     },
     /// A rectangle drawn on the page (a neatline or a backdrop). `width` is the outline's, in
     /// points (0: none).
@@ -576,6 +594,8 @@ pub enum ElementKind {
     },
     /// A raster's profile along a section line of a map frame, beside the frame (#2863 part 2).
     Profile(Profile),
+    /// The key of a layer drawn by two variables at once: a grid of its class colours (#5197).
+    Bivariate(BivariateKey),
 }
 
 pub(super) fn rows() -> usize {
@@ -986,6 +1006,7 @@ impl ElementKind {
             ElementKind::Ellipse { .. } => "ellipse",
             ElementKind::Line { .. } => "line",
             ElementKind::Profile(_) => "profile",
+            ElementKind::Bivariate(_) => "bivariate",
         }
     }
     pub fn label(&self) -> &'static str {
@@ -1003,6 +1024,7 @@ impl ElementKind {
             ElementKind::Ellipse { .. } => "Ellipse",
             ElementKind::Line { .. } => "Line",
             ElementKind::Profile(_) => "Profile",
+            ElementKind::Bivariate(_) => "Bivariate Key",
         }
     }
     /// Whether an element of this kind takes a background (#2257): all but a map frame, which
@@ -1035,9 +1057,9 @@ impl ElementKind {
         !matches!(self, ElementKind::MapFrame { .. } | ElementKind::Line { .. } | ElementKind::Profile(_))
     }
 
-    /// Whether an element of this kind takes an ink (#2257): a legend, colorbar, table, chart or
-    /// profile, whose text and lines are otherwise dark grey. The other kinds' colours are their own
-    /// options.
+    /// Whether an element of this kind takes an ink (#2257): a legend, colorbar, table, chart,
+    /// profile or bivariate key, whose text and lines are otherwise dark grey. The other kinds'
+    /// colours are their own options.
     pub fn takes_ink(&self) -> bool {
         matches!(
             self,
@@ -1046,24 +1068,31 @@ impl ElementKind {
                 | ElementKind::Table { .. }
                 | ElementKind::Chart { .. }
                 | ElementKind::Profile(_)
+                | ElementKind::Bivariate(_)
         )
     }
 
     /// Whether `key` given as null changes an element of this kind, giving it back its default:
-    /// an ink's `color`, a chart's `title` (the title it is given), `barColor`, `max` (its bars'
+    /// an ink's `color`, a chart's `title` (the title it is given), `barColor`, `endColors`, `endNames`, `min`, `max` (its bars'
     /// own scale) and `barOutline` (none), a legend's, scale bar's or table's `textSize` (#2581), a
     /// scale bar's `unitLabel` (its unit's abbreviation) and `divisionValue` (the fit, #3741), a
     /// text's, north arrow's, scale bar's or legend's `haloColor` (automatic) and `haloWidth`, a
     /// text's `outline` (none) and `fill` (solid, #3459), a table's `sort` (none), a north arrow's `svg` (its
     /// own drawing, the built-in arrow back), and a profile's
-    /// `fill` (none), `min` and `max` (its samples' own), and the weight, colour and size of each of
+    /// `fill` (none), `min` and `max` (its samples' own), a bivariate key's `xClasses` and `yClasses`
+    /// (the order its classes are found in, #5197), and the weight, colour and size of each of
     /// a legend's levels (#3676).
     pub fn null_resets(&self, key: &str) -> bool {
         (self.takes_ink() && key == "color")
-            || (matches!(self, ElementKind::Chart { .. }) && matches!(key, "title" | "barColor" | "max" | "barOutline"))
+            || (matches!(self, ElementKind::Chart { .. })
+                && matches!(key, "title" | "barColor" | "endColors" | "endNames" | "min" | "max" | "barOutline"))
             || (matches!(
                 self,
-                ElementKind::Legend { .. } | ElementKind::ScaleBar { .. } | ElementKind::Table { .. } | ElementKind::Colorbar { .. }
+                ElementKind::Legend { .. }
+                    | ElementKind::ScaleBar { .. }
+                    | ElementKind::Table { .. }
+                    | ElementKind::Colorbar { .. }
+                    | ElementKind::Bivariate(_)
             ) && key == "textSize")
             || (matches!(self, ElementKind::ScaleBar { .. }) && matches!(key, "unitLabel" | "divisionValue"))
             || (matches!(
@@ -1074,6 +1103,7 @@ impl ElementKind {
             || (matches!(self, ElementKind::Table { .. }) && key == "sort")
             || (matches!(self, ElementKind::NorthArrow { .. }) && key == "svg")
             || (self.is_profile() && matches!(key, "fill" | "min" | "max"))
+            || (matches!(self, ElementKind::Bivariate(_)) && matches!(key, "xClasses" | "yClasses"))
             || (matches!(self, ElementKind::Legend { .. })
                 && matches!(
                     key,
@@ -1096,7 +1126,8 @@ impl ElementKind {
             | ElementKind::Colorbar { color, .. }
             | ElementKind::Table { color, .. }
             | ElementKind::Chart { color, .. }
-            | ElementKind::Profile(Profile { color, .. }) => *color,
+            | ElementKind::Profile(Profile { color, .. })
+            | ElementKind::Bivariate(BivariateKey { color, .. }) => *color,
             _ => None,
         }
     }
@@ -1108,7 +1139,8 @@ impl ElementKind {
             | ElementKind::Colorbar { color, .. }
             | ElementKind::Table { color, .. }
             | ElementKind::Chart { color, .. }
-            | ElementKind::Profile(Profile { color, .. }) => Some(color),
+            | ElementKind::Profile(Profile { color, .. })
+            | ElementKind::Bivariate(BivariateKey { color, .. }) => Some(color),
             _ => None,
         }
     }
@@ -1194,7 +1226,8 @@ impl ElementKind {
             | ElementKind::Colorbar { frame, .. }
             | ElementKind::Table { frame, .. }
             | ElementKind::Chart { frame, .. }
-            | ElementKind::Profile(Profile { frame, .. }) => Some(*frame),
+            | ElementKind::Profile(Profile { frame, .. })
+            | ElementKind::Bivariate(BivariateKey { frame, .. }) => Some(*frame),
             _ => None,
         }
     }
@@ -1384,8 +1417,12 @@ impl ElementKind {
     /// gathered in a last [`CHART_OTHER`] bar, the statistic over their features (their sum,
     /// ungrouped), whatever the order.
     ///
+    /// Drawn as a range (#5314), a bar is a row with two values, its field's and its `field2`'s
+    /// ([`ChartData::ends`]), and a row with only one of them is left out and counted; grouped with
+    /// no second field, its group's least and greatest value ([`chart_spans_groups`]).
+    ///
     /// It holds a value and an index per feature with a number (16 bytes) ungrouped. Grouped, it
-    /// holds a 48-byte tally and an index per value, with the value's name once: at most the
+    /// holds a 48-byte tally (two as a range) and an index per value, with the value's name once: at most the
     /// group field's own text again when every feature has a value of its own; a number or a
     /// yes/no value also has its key and index. That is bounded (#4191): past [`tally_limit`] bytes
     /// for its values, their names, its stack's values and their pairs it reads no bars and says
@@ -1461,16 +1498,33 @@ impl ElementKind {
             Some(cap) => bytes > cap,
             None => bytes > TALLY_FLOOR && bytes > *planned.get_or_init(tally_limit),
         };
-        let ElementKind::Chart { field, label, group, statistic, order, bars, other, .. } = self else { return None };
+        let ElementKind::Chart { field, field2, label, group, statistic, order, bars, other, .. } = self else { return None };
         let fi = ds.field_index(field)?;
         let gi = match group {
             Some(g) => Some(ds.field_index(g)?),
             None => None,
         };
+        // Drawn as a range (#5314), each row's second value is its `field2`'s; a range has no Other
+        // row and no colours by classes, which its look doesn't draw.
+        // A second field the layer hasn't (deleted since, say) draws it as bars, which
+        // `field2_gone` says: its stack, title and look are then a bar chart's.
+        let form = self.chart_form_over(ds)?;
+        let field2_gone = self.chart_form() == Some(ChartForm::Range) && form == ChartForm::Bars;
+        let range = form == ChartForm::Range;
+        let f2 = field2.as_deref().filter(|_| range).and_then(|f| ds.field_index(f));
+        // Each group's least value, its greatest at the row's second end, whatever the statistic.
+        let spans = chart_spans_groups(form, group.as_deref(), field2.as_deref());
+        let statistic = if spans { &StatKind::Min } else { statistic };
+        let other = &(*other && !range);
+        let colour = colour.filter(|_| !range);
+        let second = |row: usize| f2.and_then(|f| ds.value(row, f).as_f64().filter(|v| v.is_finite()));
+        let (mut no_number2, mut one_end) = (0, 0);
+        // Grouped as a range, the tally of each group value's second field, in step with `groups`.
+        let mut seconds: Vec<Tally> = Vec::new();
         // Stacked only grouped by another field, summing or counting; a stack field the layer
         // hasn't (deleted since, say) leaves the bars whole, which `stack_gone` says.
-        let si = self.chart_stack().and_then(|st| ds.field_index(st));
-        let stack_gone = self.chart_stack().is_some() && si.is_none();
+        let si = self.chart_stack_in(form).and_then(|st| ds.field_index(st));
+        let stack_gone = self.chart_stack_in(form).is_some() && si.is_none();
         let number = |row: usize| ds.value(row, fi).as_f64().filter(|v| v.is_finite());
         let (mut no_number, mut out_of_range) = (0, 0);
         // Grouped, a tally per value of the group field, in the order the values first come, and
@@ -1518,6 +1572,16 @@ impl ElementKind {
                                 false
                             }
                         };
+                    if f2.is_some() {
+                        seconds.resize_with(groups.len(), Tally::default);
+                        if let Some(t) = seconds.get_mut(at) {
+                            t.records += 1;
+                            match second(row) {
+                                Some(n) => t.add(n, *statistic == StatKind::Mean),
+                                None => no_number2 += 1,
+                            }
+                        }
+                    }
                     if let Some(si) = si.filter(|_| counted) {
                         let pair = (at, stacks.slot(ds.value(row, si)));
                         // Another pair ends the run: its total and colour go to its pair's cell.
@@ -1540,7 +1604,7 @@ impl ElementKind {
                         }
                     }
                     // Past what memory gives the tally, no bars: the chart says so, never a cut tally.
-                    if too_big(tally_bytes(&index, &stacks, cells.len())) {
+                    if too_big(tally_bytes(&index, &stacks, cells.len()).saturating_add(seconds.len().saturating_mul(PER_TALLY))) {
                         return Some(ChartData { too_many_values: true, ..ChartData::default() });
                     }
                 }
@@ -1550,11 +1614,17 @@ impl ElementKind {
                 // A value whose features have no number has no bar: they are counted in `no_number`;
                 // one whose statistic is past a number's range, in `out_of_range`.
                 names = index.names();
+                // A range's row needs both values: one with only one is counted in `one_end`.
+                let none = Tally::default();
                 for (i, t) in groups.iter().enumerate() {
-                    match t.value(*statistic) {
-                        Some(v) => drawn.push((v, i)),
-                        None if t.numbers > 0 => out_of_range += 1,
-                        None => {}
+                    let t2 = seconds.get(i).unwrap_or(&none);
+                    let past = |t: &Tally| t.numbers > 0 && t.value(*statistic).is_none();
+                    match (t.value(*statistic), t2.value(*statistic)) {
+                        _ if past(t) || f2.is_some() && past(t2) => out_of_range += 1,
+                        (Some(v), _) if f2.is_none() => drawn.push((v, i)),
+                        (Some(v), Some(_)) => drawn.push((v, i)),
+                        (Some(_), None) | (None, Some(_)) if f2.is_some() => one_end += 1,
+                        _ => {}
                     }
                 }
                 *statistic
@@ -1567,9 +1637,11 @@ impl ElementKind {
                     if !is_kept(kept, row) {
                         continue;
                     }
-                    match number(row) {
-                        Some(n) => drawn.push((n, row)),
-                        None => no_number += 1,
+                    // A range's row needs both values: neither is no number, one alone `one_end`.
+                    match (number(row), f2.map(|_| second(row))) {
+                        (Some(n), None | Some(Some(_))) => drawn.push((n, row)),
+                        (None, None | Some(None)) => no_number += 1,
+                        _ => one_end += 1,
                     }
                 }
                 StatKind::Sum
@@ -1580,11 +1652,25 @@ impl ElementKind {
             Some(_) => names.get(i).and_then(|n| n.as_deref()).unwrap_or(CHART_BLANK).to_string(),
             None => li.map(|l| ds.value(i, l).to_string()).unwrap_or_default(),
         };
+        // A range's second value of the row of the group, or ungrouped of the feature, `i`.
+        let end = |i: usize| match gi {
+            Some(_) if spans => groups.get(i).and_then(|t| t.value(StatKind::Max)),
+            Some(_) => seconds.get(i).and_then(|t| t.value(stat)),
+            None => second(i),
+        };
         // Stable sorts: equal values keep the layer's order. A form drawing parts of a whole always
         // takes the largest first (#2860), so its limit keeps the largest.
-        let largest_first = self.chart_form().is_some_and(ChartForm::is_whole);
+        let largest_first = form.is_whole();
         match if largest_first { &ChartOrder::Descending } else { order } {
-            ChartOrder::Descending => drawn.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)),
+            // By halves, so a difference past a number's range is measured too; not below zero, it
+            // orders as its bits do.
+            ChartOrder::Difference if range => drawn.sort_by_cached_key(|(v, i)| {
+                let half = end(*i).map_or(0.0, |e| (e / 2.0 - v / 2.0).abs());
+                std::cmp::Reverse(half.to_bits())
+            }),
+            ChartOrder::Descending | ChartOrder::Difference => {
+                drawn.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal))
+            }
             ChartOrder::Ascending => drawn.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)),
             ChartOrder::Category => drawn.sort_by_cached_key(|(_, i)| name(*i).to_lowercase()),
             ChartOrder::Layer => {}
@@ -1691,9 +1777,14 @@ impl ElementKind {
                 .chain(gathered.map(|_| None))
                 .collect(),
         };
+        // A range's second values, read as its rows were kept: each one has both.
+        let ends: Vec<f64> = if range { drawn.iter().map(|(_, i)| end(*i).unwrap_or(f64::NAN)).collect() } else { Vec::new() };
         let mut out: Vec<(f64, String)> = drawn.into_iter().map(|(v, i)| (v, name(i))).collect();
         out.extend(gathered.map(|v| (v, CHART_OTHER.to_string())));
-        let title = self.chart_title().unwrap_or_default();
+        let title = match self {
+            ElementKind::Chart { title: Some(t), .. } => t.clone(),
+            _ => self.chart_given_title_in(form).unwrap_or_default(),
+        };
         // An Other bar is named, so it isn't taken for one feature's.
         let labelled = gi.is_some() || li.is_some() || gathered.is_some();
         Some(ChartData {
@@ -1718,6 +1809,11 @@ impl ElementKind {
             gathered_without_area,
             gathered_below_zero,
             gathered_negative,
+            ends,
+            end_names: if range { self.chart_end_names().unwrap_or_default() } else { Default::default() },
+            no_number2,
+            one_end,
+            field2_gone,
         })
     }
 
@@ -1733,12 +1829,51 @@ impl ElementKind {
     /// The title a chart is given when it has none of its own: its field, or the statistic of
     /// its field by the group; `None` for another kind.
     pub fn chart_given_title(&self) -> Option<String> {
-        let ElementKind::Chart { field, group, statistic, .. } = self else { return None };
+        self.chart_given_title_in(self.chart_form()?)
+    }
+
+    /// The title a chart drawn in `form` is given when it has none of its own: a range (#5314)
+    /// names both its fields; drawn as bars, with its second field gone, only its first.
+    pub fn chart_given_title_in(&self, form: ChartForm) -> Option<String> {
+        let ElementKind::Chart { field, field2, group, statistic, .. } = self else { return None };
+        if let Some(g) = group.as_deref().filter(|g| chart_spans_groups(form, Some(g), field2.as_deref())) {
+            return Some(format!("Minimum and maximum of {field} by {g}"));
+        }
+        let both;
+        let field = match field2.as_deref().filter(|_| form == ChartForm::Range) {
+            Some(f2) => {
+                both = format!("{field} and {f2}");
+                &both
+            }
+            None => field,
+        };
         Some(match (group, statistic) {
             (Some(g), StatKind::Count) => format!("Count by {g}"),
             (Some(g), s) => format!("{} of {field} by {g}", s.label()),
-            (None, _) => field.clone(),
+            (None, _) => field.to_string(),
         })
+    }
+
+    /// The names a range's key (#5314) gives its first and second ends: each one given, or its
+    /// own ([`Self::chart_given_end_names`]) where it is blank or none is; `None` for a chart with
+    /// none, or another kind.
+    pub fn chart_end_names(&self) -> Option<[String; 2]> {
+        let ElementKind::Chart { end_names, .. } = self else { return None };
+        let own = self.chart_given_end_names()?;
+        let Some([first, second]) = end_names else { return Some(own) };
+        let [a, b] = own;
+        let named = |given: &String, own: String| if given.trim().is_empty() { own } else { given.clone() };
+        Some([named(first, a), named(second, b)])
+    }
+
+    /// The names a range's ends have when given none: its two fields, or grouped without a second one,
+    /// [`CHART_SPAN_ENDS`]; `None` for a chart with neither, or another kind.
+    pub fn chart_given_end_names(&self) -> Option<[String; 2]> {
+        let ElementKind::Chart { field, field2, group, .. } = self else { return None };
+        match field2.as_deref().filter(|f| !f.trim().is_empty()) {
+            Some(f2) => Some([field.clone(), f2.to_string()]),
+            None => group.as_ref().map(|_| CHART_SPAN_ENDS.map(String::from)),
+        }
     }
 
     /// Whether a chart uses what a chart had none of before #2487's look options (columns,
@@ -1747,13 +1882,22 @@ impl ElementKind {
     /// is given, and save it again without them.
     pub fn chart_uses_look_options(&self) -> bool {
         // Only part 2's options: facing another chart is its own capability ([`Self::chart_uses_facing`]).
+        // A range's own line colour and ends are its capability too (#5314): its bar colour is read
+        // as stored.
+        let stored = match self {
+            ElementKind::Chart { bar_color, .. } => bar_color.unwrap_or(CHART_BAR),
+            _ => CHART_BAR,
+        };
         let part_two = |l: ChartLook| ChartLook {
             mirror: false,
             max: None,
+            min: None,
             hide_labels: false,
             bar_outline: None,
             form: ChartForm::Bars,
             percent: false,
+            bar_color: stored,
+            end_colors: CHART_RANGE_ENDS,
             ..l
         };
         matches!(self, ElementKind::Chart { title: Some(_), .. }) || self.chart_look().is_some_and(|l| part_two(l) != ChartLook::default())
@@ -1771,9 +1915,15 @@ impl ElementKind {
     /// (commands refuse it or let it go, saying so).
     /// A chart drawn in another form than bars stacks nothing: its form has no stretches.
     pub fn chart_stack(&self) -> Option<&str> {
+        self.chart_stack_in(self.chart_form()?)
+    }
+
+    /// The field a chart drawn in `form` stacks its bars by ([`Self::chart_stack`]): a range whose
+    /// second field is gone is drawn as bars, stacked (#5314).
+    pub fn chart_stack_in(&self, form: ChartForm) -> Option<&str> {
         match self {
             ElementKind::Chart { stack: Some(st), group, statistic, .. }
-                if chart_stack_refusal(group.as_deref(), *statistic, st).is_none() && self.chart_form() == Some(ChartForm::Bars) =>
+                if chart_stack_refusal(group.as_deref(), *statistic, st).is_none() && form == ChartForm::Bars =>
             {
                 Some(st)
             }
@@ -1787,11 +1937,42 @@ impl ElementKind {
         matches!(self, ElementKind::Chart { stack: Some(s), .. } if !s.trim().is_empty())
     }
 
+    /// The form a chart is drawn in over the features `ds` (#5314): [`Self::chart_form`], but bars
+    /// for a range whose `field2` isn't one of `ds`'s fields, as it is drawn and said
+    /// ([`ChartData::field2_gone`]); `None` for another kind.
+    pub fn chart_form_over(&self, ds: &rustgis_data::Dataset) -> Option<ChartForm> {
+        let form = self.chart_form()?;
+        let gone = matches!(self, ElementKind::Chart { field2: Some(f), .. }
+            if form == ChartForm::Range && !f.trim().is_empty() && ds.field_index(f).is_none());
+        Some(if gone { ChartForm::Bars } else { form })
+    }
+
+    /// The form a chart is drawn in with `data` read: bars when its second field is gone (#5314).
+    pub fn chart_drawn_form(&self, data: &ChartData) -> Option<ChartForm> {
+        if data.field2_gone && self.chart_form().is_some() { Some(ChartForm::Bars) } else { self.chart_form() }
+    }
+
+    /// The look a chart is drawn in with `data` read: a bar chart's, its own colours or the bars'
+    /// defaults, when its second field is gone (#5314).
+    pub fn chart_drawn_look(&self, data: &ChartData) -> Option<ChartLook> {
+        self.chart_look_in(self.chart_drawn_form(data)?)
+    }
+
     /// The form a chart is drawn in (#2860): its own when it can take it
     /// ([`chart_form_refusal`]), else bars; `None` for another kind.
     pub fn chart_form(&self) -> Option<ChartForm> {
-        let ElementKind::Chart { form, group, statistic, .. } = self else { return None };
-        Some(if chart_form_refusal(*form, group.as_deref(), *statistic).is_none() { *form } else { ChartForm::Bars })
+        let ElementKind::Chart { form, group, statistic, field2, .. } = self else { return None };
+        Some(if chart_form_refusal(*form, group.as_deref(), *statistic, field2.as_deref()).is_none() { *form } else { ChartForm::Bars })
+    }
+
+    /// Whether a chart is stored as a range or with a range's second field, end colours or names,
+    /// minimum or order by difference (#5314), which a chart had no way to before: an older reader
+    /// would draw its bars, and save it again without them. Kept on a chart drawn in another form, so
+    /// it still requires it.
+    pub fn chart_uses_range(&self) -> bool {
+        self.chart_uses_form(ChartForm::Range)
+            || matches!(self, ElementKind::Chart { field2, end_colors, end_names, min, order, .. }
+                if field2.is_some() || end_colors.is_some() || end_names.is_some() || min.is_some() || *order == ChartOrder::Difference)
     }
 
     /// Whether a chart is stored in `form`, which a chart had no way to be drawn in before #2860:
@@ -1803,7 +1984,11 @@ impl ElementKind {
 
     /// How a chart draws its bars; `None` for another kind.
     pub fn chart_look(&self) -> Option<ChartLook> {
-        let form = self.chart_form()?;
+        self.chart_look_in(self.chart_form()?)
+    }
+
+    /// How a chart drawn in `form` draws its bars ([`Self::chart_look`]).
+    pub fn chart_look_in(&self, form: ChartForm) -> Option<ChartLook> {
         let ElementKind::Chart {
             orientation,
             values,
@@ -1815,23 +2000,31 @@ impl ElementKind {
             hide_labels,
             bar_outline,
             percent,
+            end_colors,
+            min,
             ..
         } = self
         else {
             return None;
         };
+        // A range's line is light grey unless given a colour (#5314), and its scale runs between any
+        // two numbers, not from zero.
+        let range = form == ChartForm::Range;
+        let line = if range { CHART_RANGE_LINE } else { CHART_BAR };
         Some(ChartLook {
             orientation: *orientation,
             values: *values,
             decimals: *decimals,
-            bar_color: bar_color.unwrap_or(CHART_BAR),
+            bar_color: bar_color.unwrap_or(line),
             label_align: *label_align,
             mirror: *mirror,
-            max: chart_max(*max),
+            max: if range { max.filter(|m| m.is_finite()) } else { chart_max(*max) },
+            min: min.filter(|m| range && m.is_finite()),
             hide_labels: *hide_labels,
             bar_outline: chart_outline(*bar_outline),
             form,
             percent: *percent && form.is_whole(),
+            end_colors: end_colors.unwrap_or(CHART_RANGE_ENDS),
             // The page that draws it says what is under it.
             paper: ChartLook::default().paper,
         })
@@ -1840,7 +2033,8 @@ impl ElementKind {
     /// Whether a chart faces another: mirrored, given a maximum or with its labels hidden, which a
     /// chart had no way to before #2487 part 4: an older reader would draw it the usual way round,
     /// on its bars' own scale, labelled, and save it again without. A maximum not above 0 is let go
-    /// when the layout is read ([`Layout::clamp`]), so a stored one is always drawn to.
+    /// when the layout is read ([`Layout::clamp`]), so a stored one is always drawn to; but for one
+    /// of a chart with a second field, which its range draws to (#5314).
     pub fn chart_uses_facing(&self) -> bool {
         matches!(self, ElementKind::Chart { mirror, max, hide_labels, .. } if *mirror || *hide_labels || max.is_some())
     }

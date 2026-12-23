@@ -64,6 +64,7 @@ mod geocodeui;
 mod geolibreui;
 mod geometrycalc;
 mod georefcrs;
+mod georefmarks;
 mod globe_drape;
 mod graphicformat;
 mod holdwatch;
@@ -575,6 +576,9 @@ pub const SHORTCUT_FILE_MAX_BYTES: usize = keymap::MAX_PREF_BYTES + keymap::MAX_
 /// Starts the name of a file the web shell's tool file picker put in the inbox: it goes to the
 /// Tools pane's file parameter, not onto the map.
 pub const TOOL_FILE_PICK: &str = "\u{1}toolfile:";
+
+// The options of a GeoParquet export (`share.exportLayer`) that Export Features passes on.
+use rustgis_engine::cmd::share::PARQUET_KEYS;
 
 /// The preference the default raster style (`raster.setDefaultStyle`) is kept under.
 const RASTER_DEFAULTS_PREF: &str = "raster_default_style";
@@ -2135,8 +2139,9 @@ enum AppDispatch {
     Prepared(Box<rustgis_engine::policy::PreparedCommand>),
     InPlace(u64),
     Download(u64),
-    /// With the map (its identity) its layer is in, when that need not be the active one.
-    Read(Box<rustgis_engine::cmd::reads::Read>, Option<u64>),
+    /// With the map (its identity) its layer is in, when that need not be the active one, and,
+    /// for its failure, the file it adds and the layer (its live identity) it was asked for.
+    Read(Box<rustgis_engine::cmd::reads::Read>, Option<u64>, Option<String>, Option<u64>),
     ResolvedTiles {
         template: String,
         crossed_origin: bool,
@@ -3070,9 +3075,11 @@ impl RustGisApp {
                 }
             }
         }
-        // The GPU map backend: RUSTGIS_GPU forces it on, else the saved preference.
-        self.map.gpu_enabled = std::env::var_os("RUSTGIS_GPU").is_some()
-            || self.services.load_pref.as_ref().and_then(|load| load("ui.map.gpu")).as_deref() == Some("1");
+        // The GPU map backend: RUSTGIS_GPU forces it on, else the saved preference. Saved off, the
+        // user turned the GPU off; never saved, the map is on the CPU but the GPU isn't turned off.
+        let gpu = self.services.load_pref.as_ref().and_then(|load| load("ui.map.gpu"));
+        self.map.gpu_enabled = std::env::var_os("RUSTGIS_GPU").is_some() || gpu.as_deref() == Some("1");
+        self.map.gpu_turned_off = !self.map.gpu_enabled && gpu.as_deref() == Some("0");
         if let Some(m) = self.services.load_pref.as_ref().and_then(|load| load("ribbon_minimized")) {
             self.ui.ribbon_minimized = m == "true";
         }
@@ -5039,7 +5046,7 @@ impl RustGisApp {
     /// status-bar badge shows), for a shell's own badge ([`RustGisApp::chrome`]). Called each
     /// frame, as that badge is, so the list's Resolved group sees what was fixed.
     pub fn needs_attention_count(&mut self) -> usize {
-        self.ui.resolved_attention.observe(&self.session)
+        diagnosticlog::observe(self)
     }
 
     /// The badge's words for `count` rows that need attention.
@@ -5051,6 +5058,30 @@ impl RustGisApp {
     /// least `finger` points on a side, and no action that opens a pane the shell doesn't draw.
     pub fn needs_attention_sheet(&mut self, ui: &mut egui::Ui, finger: f32) {
         diagnosticlog::sheet(self, ui, finger);
+    }
+
+    /// Opens the reason form of the Exclude on the geometry row of the active map's layer named
+    /// `layer`, as its Exclude… does: for the phone's layout check.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn open_exclude_form(&mut self, layer: &str) {
+        // A project just opened clears the forms of the one before it as it is first seen.
+        self.ui.resolved_attention.observe(&self.session);
+        if let Some(layer) = self.session.map().layer_by_name(layer) {
+            self.ui.resolved_attention.excluding =
+                Some(diagnosticlog::Excluding::new(layer.instance_id(), diagnosticlog::ExcludeTarget::Row));
+        }
+    }
+
+    /// Whether an Exclude is asking for its reason: for the phone's layout check.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn exclude_form_open(&self) -> bool {
+        self.ui.resolved_attention.excluding.is_some()
+    }
+
+    /// Takes what the system's text field sent back for the reason of an Exclude in
+    /// [`Self::needs_attention_sheet`], and gives back the rest.
+    pub fn take_typed_reason(&mut self, typed: Vec<rustgis_engine::platform::Typed>) -> Vec<rustgis_engine::platform::Typed> {
+        diagnosticlog::take_typed(self, typed)
     }
 
     /// Whether this shell opens files by path (the desktop app; the web app picks them in the
@@ -5700,6 +5731,37 @@ impl RustGisApp {
         result
     }
 
+    /// Keeps a window (`ui.*`) command's own failure with its notice, as a command's is kept, so
+    /// its toast names it, and the layer its parameters name. Only for one with a name to say
+    /// (Command Search lists it), and only when no command it ran has said what failed already.
+    /// What it left isn't said: a window command can write files and run commands of its own.
+    fn keep_window_failure(&mut self, id: &str, params: &Value, error: &str, mark: u64) {
+        let Some(command) = uicmds::ui_command(id).filter(|command| command.label.is_some()) else { return };
+        if self.session.notices_since(mark).iter().any(|notice| notice.error && notice.failed().is_some()) {
+            return;
+        }
+        let map = self.session.map().instance_id();
+        let layer = params
+            .get("layer")
+            .filter(|layer| !layer.is_null())
+            .and_then(|_| self.session.layer_id(params).ok())
+            .and_then(|layer| self.session.map().layer(layer))
+            .map(|layer| layer.instance_id());
+        let on = self.session.started_on(self.session.opened, map, layer);
+        self.session.keep_failure_as(mark, command.id, error, on, None, rustgis_engine::data::cmd_error::Outcome::NotStated);
+    }
+
+    /// Runs `id` for a control that shows no answer (a map tool, the map's menu): a failure is
+    /// said once, as the dispatch said it, with what it left, and one refused before it ran too.
+    pub(crate) fn run_said(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        let mark = self.session.notice_mark();
+        let result = self.run(id, params);
+        if let Err(error) = &result {
+            self.command_failed(id, error, mark);
+        }
+        result
+    }
+
     /// Reports failures before engine dispatch as well as execution, without repeating its notice.
     fn command_failed(&mut self, id: &str, error: &str, notice_mark: u64) {
         let text = rustgis_engine::Session::redacted(error);
@@ -5717,8 +5779,18 @@ impl RustGisApp {
     /// Lands an admitted read through the same notices, recording and preferences as a command.
     /// `map` is the map (its identity) its layer is in when that need not be the active one (a Zoom
     /// Frame's frame map): its recorded step names the layer there.
-    fn run_read(&mut self, id: &str, params: Value, read: rustgis_engine::cmd::reads::Read, map: Option<u64>) -> Result<Value, String> {
-        self.run_with_prepared(id, params, AppDispatch::Read(Box::new(read), map))
+    /// `file` is the file it adds, as its failure names it (see [`diagnosticlog::added_file`]), and
+    /// `layer` the layer (its live identity) it was asked for.
+    fn run_read(
+        &mut self,
+        id: &str,
+        params: Value,
+        read: rustgis_engine::cmd::reads::Read,
+        map: Option<u64>,
+        file: Option<String>,
+        layer: Option<u64>,
+    ) -> Result<Value, String> {
+        self.run_with_prepared(id, params, AppDispatch::Read(Box::new(read), map, file, layer))
     }
 
     /// Keeps direct, prepared and resolved-service dispatch within the same UI lifecycle.
@@ -5730,7 +5802,7 @@ impl RustGisApp {
 
     fn run_with_prepared_inner(&mut self, id: &str, mut params: Value, dispatch: AppDispatch) -> Result<Value, String> {
         if id == "edit.addPoint"
-            && let AppDispatch::Read(read, _) = &dispatch
+            && let AppDispatch::Read(read, ..) = &dispatch
             && read.creates_point_layer()
             && let Some(params) = params.as_object_mut()
         {
@@ -5745,13 +5817,13 @@ impl RustGisApp {
             _ if self.ws.recording.is_none() => None,
             // A Zoom Frame's layer is in its frame's map, kept by its identity, which need not be
             // the active one (nor the open layout's) when it lands.
-            AppDispatch::Read(_, Some(map)) => {
+            AppDispatch::Read(_, Some(map), ..) => {
                 self.session.project.maps.iter().find(|m| m.instance_id() == *map).and_then(|m| Self::layer_named_in(m, &params))
             }
             // A read on a thread bound to its layer's id (`readjob`): the step names the layer, as
             // every step does, so it replays on that layer by name. One given no layer names the
             // layer it acts on, as a command run here does.
-            AppDispatch::Read(_, None) => self.layer_named(&params).or_else(|| self.layer_acted_on(id, &params)),
+            AppDispatch::Read(_, None, ..) => self.layer_named(&params).or_else(|| self.layer_acted_on(id, &params)),
             _ => self.layer_acted_on(id, &params),
         };
         // A step being edited is known by its place in the task: Undo or Redo of a move or a
@@ -5787,21 +5859,62 @@ impl RustGisApp {
         self.session.new_map_basemap = Some(self.theme_basemap());
         let before_url_keys: Option<(Option<Vec<u64>>, std::collections::HashSet<u64>)> =
             self.ws.recording.is_some().then(|| (self.session.track_url_requests(), self.session.queued_url_keys().into_iter().collect()));
+        // Work started in the background lands as the command asked for (a download as the
+        // command that asked for it, not the step that adds what came), its failure kept with
+        // what it left and what it was to add, as a command's run here is.
+        let asked = rustgis_engine::cmd::spec(id).map(|spec| spec.id);
+        let land = |app: &mut Self,
+                    asked: Option<&'static str>,
+                    file: Option<String>,
+                    layer: Option<u64>,
+                    f: &mut dyn FnMut(&mut Session) -> Result<Value, String>| {
+            match asked {
+                Some(asked) => app.session.land_detailed(id, &params, asked, file, layer, |s| f(s)).map_err(String::from),
+                None => f(&mut app.session),
+            }
+        };
         let mut r = match dispatch {
-            AppDispatch::Prepared(prepared) => self.session.run_prepared(*prepared),
-            AppDispatch::InPlace(id) => self.session.add_in_place_for(id, &params),
-            AppDispatch::Download(id) => self.session.complete_download(id, &params),
-            AppDispatch::Read(read, _) => rustgis_engine::cmd::reads::read_land(&mut self.session, *read),
+            AppDispatch::Prepared(prepared) => self.session.run_prepared_detailed(*prepared).map_err(String::from),
+            AppDispatch::InPlace(n) => {
+                // Asked before landing takes the claim: a STAC asset is said as Add STAC Asset.
+                let by = match self.session.download_asked(n) {
+                    Some((command, _)) => command,
+                    None => asked,
+                };
+                land(self, by, diagnosticlog::added_file(id, &params), None, &mut |s| s.add_in_place_for(n, &params))
+            }
+            AppDispatch::Download(n) => {
+                // A download no claim holds is the window's own Add Data From URL's.
+                let by = match self.session.download_asked(n) {
+                    Some((command, _)) => command,
+                    None => rustgis_engine::cmd::spec("layer.addUrl").map(|spec| spec.id),
+                };
+                land(self, by, diagnosticlog::added_file(id, &params), None, &mut |s| s.complete_download(n, &params))
+            }
+            AppDispatch::Read(read, _, file, layer) => {
+                let mut read = Some(*read);
+                land(self, asked, file, layer, &mut |s| match read.take() {
+                    Some(read) => rustgis_engine::cmd::reads::read_land(s, read),
+                    None => Err(tl!("This read was already started").to_string()),
+                })
+            }
             AppDispatch::ResolvedTiles { template, crossed_origin } => {
-                rustgis_engine::cmd::service::add_resolved_tiles(&mut self.session, &params, &template, crossed_origin)
+                land(self, asked, diagnosticlog::added_file(id, &params), None, &mut |s| {
+                    rustgis_engine::cmd::service::add_resolved_tiles(s, &params, &template, crossed_origin)
+                })
             }
             AppDispatch::Direct if id.starts_with("ui.") => {
                 let result = self.run_ui(id, &params);
                 // A relay can create a map directly in the session before the next frame.
                 self.session.new_map_basemap = Some(self.theme_basemap());
+                if let Err(error) = &result {
+                    self.keep_window_failure(id, &params, error, notice_mark);
+                }
                 result
             }
-            AppDispatch::Direct if id.starts_with(rustgis_engine::plugins::PREFIX) => self.session.run_leaving_downloads(id, &params),
+            AppDispatch::Direct if id.starts_with(rustgis_engine::plugins::PREFIX) => {
+                self.session.run_detailed_leaving_downloads(id, &params).map_err(String::from)
+            }
             // What the failure left and what it was about go with its notice, for its toast and
             // History entry; the error itself is its text, as from every other path.
             AppDispatch::Direct => self.session.run_detailed(id, &params).map_err(String::from),
@@ -6026,6 +6139,20 @@ impl RustGisApp {
                 .is_some_and(rustgis_engine::cmd::edit::accepts_coordinate_point)
         {
             return None;
+        }
+        // A tone (#5200) given a tile layer's `index` is that layer's, and with no layer active one
+        // given neither is the tile layer's picked in the Layers pane.
+        if id == "layer.tone" && params.get("layer").is_none_or(Value::is_null) {
+            if params.get("index").is_some_and(|i| !i.is_null()) {
+                return None;
+            }
+            let map = self.session.map();
+            if self.session.active_layer.is_none() {
+                let name = map.tiles.iter().find(|t| t.selected).map(|t| t.name.clone())?;
+                let rasters = map.layers.iter().filter(|l| l.is_raster()).map(|l| &l.name);
+                let shared = map.tiles.iter().map(|t| &t.name).chain(rasters).filter(|n| n.eq_ignore_ascii_case(&name)).count() > 1;
+                return Some((name, shared));
+            }
         }
         let spec = self.session.registry.get(id).filter(|c| c.mutates && params.get("layer").is_none_or(Value::is_null)).copied()?;
         if !spec.param_keys().is_some_and(|k| k.contains(&"layer")) {
@@ -7088,6 +7215,13 @@ impl RustGisApp {
             }
             "ui.map.gpu" => {
                 self.map.gpu_enabled = p.get("on").and_then(Value::as_bool).unwrap_or(!self.map.gpu_enabled);
+                self.map.gpu_turned_off = !self.map.gpu_enabled;
+                // Replace the flag and drop any retained placer so an upload from before this
+                // click cannot undo turning the GPU on, and a mesh marked failed on the old
+                // placer is tried again.
+                if self.map.gpu_enabled {
+                    self.map.reset_tilt_placement();
+                }
                 // `"remember": false` turns it on or off for this visit only (a `?gpu` link).
                 if p.get("remember").and_then(Value::as_bool) != Some(false) {
                     self.save_pref("ui.map.gpu", if self.map.gpu_enabled { "1" } else { "0" });
@@ -7478,7 +7612,7 @@ impl RustGisApp {
             }
             "ui.importShapefile" => {
                 let text = p.get("crs").and_then(Value::as_str).ok_or(tl!("Source coordinate system is required"))?;
-                rustgis_engine::data::raster::Crs::parse(text)?;
+                rustgis_engine::data::raster::Crs::parse_typed(text)?;
                 if let Some(open) = &self.services.open_async {
                     self.ui.pending_layout_picture = false;
                     self.ui.pending_picture = None;
@@ -8475,9 +8609,19 @@ impl RustGisApp {
                 // A Shapefile is downloaded as a zip containing all its component files.
                 let ext = p.get("format").and_then(Value::as_str).unwrap_or("geojson").to_ascii_lowercase();
                 rustgis_engine::cmd::share::gpkg_table(p, &ext)?;
+                rustgis_engine::cmd::share::parquet_layout(p, &ext)?;
+                if table {
+                    rustgis_engine::cmd::share::refuse_parquet_keys_for_table(p)?;
+                }
                 let name = self.export_file_name(id, if ext == "shp" { "zip" } else { &ext }, table, annotation_export)?;
                 let (command, target) = if table { ("share.exportTable", "table") } else { ("share.exportLayer", "layer") };
-                return self.run_offering(command, &name, json!({target: id}), None);
+                let mut args = json!({target: id});
+                for key in PARQUET_KEYS {
+                    if let Some(v) = p.get(key).filter(|v| !v.is_null()) {
+                        args[key] = v.clone();
+                    }
+                }
+                return self.run_offering(command, &name, args, None);
             }
             "ui.exportRaster" if self.services.download.is_some() => {
                 // The web app: encode once and download. A tile layer is fetched on a thread of
@@ -8605,6 +8749,10 @@ impl RustGisApp {
                 // Into a GeoPackage that exists: picked to open, as it is kept, not replaced.
                 // Checked as the command checks them, before a file is asked for; then passed on.
                 let gpkg = rustgis_engine::cmd::share::gpkg_table(p, &ext)?;
+                rustgis_engine::cmd::share::parquet_layout(p, &ext)?;
+                if table {
+                    rustgis_engine::cmd::share::refuse_parquet_keys_for_table(p)?;
+                }
                 let id = if table { self.export_table_target(p)? } else { self.export_target(p)? };
                 let name = self.export_file_name(id, &ext, table, annotation_export)?;
                 let opened = self.session.opened;
@@ -8631,7 +8779,13 @@ impl RustGisApp {
                     self.dialogs.export_request = Some(request);
                     (self.dialogs.opened, name, request)
                 });
-                let base = json!({"mode": p.get("mode").cloned(), "tableName": p.get("tableName").cloned()});
+                let base = json!({
+                    "mode": p.get("mode").cloned(),
+                    "tableName": p.get("tableName").cloned(),
+                    "geoparquet": p.get("geoparquet").cloned(),
+                    "covering": p.get("covering").cloned(),
+                    "spatialOrder": p.get("spatialOrder").cloned(),
+                });
                 if gpkg.mode != rustgis_engine::data::io::GpkgMode::NewFile {
                     let base = base.clone();
                     let owner = owner.clone();
@@ -8648,7 +8802,7 @@ impl RustGisApp {
                         }
                         let mut args = json!({"path": path});
                         args[target_key] = json!(id);
-                        for key in ["mode", "tableName"] {
+                        for key in ["mode", "tableName"].into_iter().chain(PARQUET_KEYS) {
                             if let Some(v) = base.get(key).filter(|v| !v.is_null()) {
                                 args[key] = v.clone();
                             }
@@ -8674,7 +8828,7 @@ impl RustGisApp {
                     let path = if typed { path } else { format!("{path}.{ext_for_path}") };
                     let mut args = json!({"path": path});
                     args[target_key] = json!(id);
-                    for key in ["mode", "tableName"] {
+                    for key in ["mode", "tableName"].into_iter().chain(PARQUET_KEYS) {
                         if let Some(v) = base.get(key).filter(|v| !v.is_null()) {
                             args[key] = v.clone();
                         }
@@ -9129,8 +9283,12 @@ impl RustGisApp {
                     // A Parquet table: read by range once the probe lands, with only the columns
                     // asked for (#3539).
                     let (table, tables) = (std::sync::Arc::downgrade(&slot), self.ui.probed_tables.clone());
-                    rustgis_engine::data::source::open_url(
+                    // A GeoParquet in the system given it, so one it declares that RustGIS refuses
+                    // doesn't stop it; a system that can't be read is left to the command to refuse.
+                    let crs = rustgis_engine::cmd::layer::given_parquet_crs(p, url).ok().flatten();
+                    rustgis_engine::data::source::open_url_in(
                         &address,
+                        crs,
                         Box::new(move |r| match r {
                             Ok(_) => tell(Ok(true)),
                             Err(e) if own_words(&e.to_string()).contains(parquet::TABLE_BY_ADDRESS) => {
@@ -9434,6 +9592,15 @@ impl RustGisApp {
                     }
                 }
                 Err(e) => {
+                    // Asked before the claim is given up below; an unclaimed probe is the window's
+                    // own Add Data From URL.
+                    let asked = match claim {
+                        Some(id) => self.session.download_asked(id),
+                        None => Some((
+                            rustgis_engine::cmd::spec("layer.addUrl").map(|spec| spec.id),
+                            self.session.started_on(self.session.opened, self.session.map().instance_id(), None),
+                        )),
+                    };
                     // A waiting command's error names the address, as the notice does: sanitized
                     // on its own first, so a key in its query doesn't take the reason with it.
                     let e = rustgis_engine::sources::message_with_address(&url, &e);
@@ -9442,7 +9609,9 @@ impl RustGisApp {
                         self.session.download_failed(id);
                     }
                     self.landed_in_dialog(&p, Err(&e));
-                    self.session.notify(e, true);
+                    let mark = self.session.notice_mark();
+                    self.session.notify(e.clone(), true);
+                    self.keep_download_failure(mark, asked, &url, &e);
                 }
             }
         }
@@ -9658,9 +9827,27 @@ impl RustGisApp {
         area: Option<rustgis_engine::geom::Extent>,
     ) -> Result<Value, String> {
         use rustgis_engine::data::source::remote;
-        let fields = rustgis_engine::cmd::layer::chosen_fields(&params)?;
-        // A GeoParquet's nested columns, read as fields of the features in a box.
-        let columns = rustgis_engine::cmd::layer::chosen_columns(&params)?.unwrap_or_default();
+        let session = &mut self.session;
+        let parsed = (|| {
+            let fields = rustgis_engine::cmd::layer::chosen_fields(&params)?;
+            // A GeoParquet's nested columns, read as fields of the features in a box.
+            let columns = rustgis_engine::cmd::layer::chosen_columns(&params)?.unwrap_or_default();
+            // A GeoParquet's coordinates read in the system given, whatever the file declares; a
+            // Parquet table has none, and ignores it (said when it lands).
+            let crs = match area {
+                Some(_) => rustgis_engine::cmd::layer::said_parquet_crs(session, &params, &url)?,
+                None => None,
+            };
+            Ok::<_, String>((fields, columns, crs))
+        })();
+        // Refused before it starts, the download claimed for it is ended, not left pending.
+        let (fields, columns, crs) = match parsed {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                self.session.download_failed(id);
+                return Err(e);
+            }
+        };
         // No "Reading" notice here: its probe gave one already.
         let slot: Slot<TableReadResult> = Slot::default();
         let land = slot.clone();
@@ -9690,6 +9877,7 @@ impl RustGisApp {
                         extent,
                         filter,
                         columns,
+                        crs,
                         Box::new(move |r| {
                             if anonymous {
                                 remote::forget_file(&fetched);
@@ -9771,6 +9959,9 @@ impl RustGisApp {
                     continue;
                 }
                 Ok(Some((dataset, report))) => {
+                    if !area {
+                        rustgis_engine::cmd::layer::parquet_table_crs_ignored(&mut self.session, &params, &url);
+                    }
                     let prev = self.ui.landing_download_recording.replace(owner);
                     self.add_landed_read(serviceui::Landed { id, url, params, origin }, dataset, report);
                     self.ui.landing_download_recording = prev;
@@ -9825,14 +10016,28 @@ impl RustGisApp {
     }
 
     /// Says why a download or a window's read failed, and answers the command waiting for it.
+    /// Its toast says it as the command that asked for the download: what it was to add, and that
+    /// nothing was added when that is all the command does.
     fn landed_failed(&mut self, id: u64, url: &str, p: &Value, e: String) {
+        // Asked before the claim is given up below.
+        let asked = self.session.download_asked(id);
         self.ui.recorded_downloads.remove(&id);
         self.session.request_failed(p, &e);
         self.session.download_failed(id);
         rustgis_engine::cmd::geolibre::discard_pending(&mut self.session, p);
         let why = rustgis_engine::sources::message_with_address(url, &e);
         self.landed_in_dialog(p, Err(&why));
-        self.session.notify(why, true);
+        let mark = self.session.notice_mark();
+        self.session.notify(why.clone(), true);
+        self.keep_download_failure(mark, asked, url, &why);
+    }
+
+    fn keep_download_failure(&mut self, mark: u64, asked: Option<(Option<&'static str>, rustgis_engine::StartedOn)>, url: &str, why: &str) {
+        if let Some((Some(command), on)) = asked {
+            let file = diagnosticlog::added_file("layer.addDownload", &json!({ "url": url }));
+            let outcome = diagnosticlog::pre_land_outcome(command);
+            self.session.keep_failure_as(mark, command, why, on, file, outcome);
+        }
     }
 
     /// Starts reading a window of a cloud-optimised GeoTIFF (`p`, a `ui.addUrl` with `"bbox"`) on a
@@ -11061,6 +11266,14 @@ impl RustGisApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
         dialogs::follow_point(self);
+        // With the File menu's backstage open no view is drawn: once the card has run out of
+        // memory, the map's GPU resources go now, not when the map is next shown. Every view
+        // looks itself (`mapview::show`, after the status bar): looked at here first, a click on
+        // the status bar's GPU switch in that frame would undo the switch to the CPU. The phone,
+        // which has no such switch, looks here too.
+        if self.ui.backstage || self.chrome.is_some() {
+            mapview::leave_gpu_if_out_of_memory(self);
+        }
         if self.ui.backstage {
             holdwatch::step(self, || tl_raw!("File menu"), |app| backstage::show(app, ui));
         } else if let Some(chrome) = self.chrome {
@@ -12234,6 +12447,8 @@ const DEFAULTS_TO_ACTIVE_LAYER: &[&str] = &[
     // Enabled only while No Fill is on, which the sample has on no layer.
     "layer.restoreFill",
     "layer.reloadData",
+    // Enabled with a tile layer on the map and no layer active.
+    "layer.tone",
     "report.new",
     "report.open",
     "share.webLayer",
@@ -12395,6 +12610,30 @@ mod record_tests {
         ] {
             assert_eq!(app.layer_acted_on("stac.search", &params).is_some(), names, "{params}");
         }
+    }
+
+    /// A tone's step (#5200) names the layer it changed: the active raster, the tile layer picked
+    /// in the Layers pane when none is active, and nothing beside an `index`, which it would be
+    /// refused with.
+    #[test]
+    fn a_tones_step_names_the_layer_it_changed() {
+        let mut app = RustGisApp::with_sample();
+        for name in ["Streets", "Imagery"] {
+            app.run(
+                "map.addTiles",
+                json!({"url": format!("https://example.org/{name}/{{z}}/{{x}}/{{y}}.png"), "name": name, "overlay": true}),
+            )
+            .unwrap();
+        }
+        let name = |app: &mut RustGisApp, params: serde_json::Value| app.layer_acted_on("layer.tone", &params).map(|(name, _)| name);
+        app.session.active_layer = None;
+        app.session.map_mut().tiles.iter_mut().for_each(|t| t.selected = t.name == "Streets");
+        assert_eq!(name(&mut app, json!({"brightness": 25})).as_deref(), Some("Streets"));
+        assert_eq!(name(&mut app, json!({"index": 0, "brightness": 25})), None);
+        let layer = app.session.map().layers.first().map(|l| (l.id, l.name.clone())).unwrap();
+        app.session.active_layer = Some(layer.0);
+        assert_eq!(name(&mut app, json!({"brightness": 25})), Some(layer.1));
+        assert_eq!(name(&mut app, json!({"index": 0, "brightness": 25})), None);
     }
 
     /// Every command with an optional `layer` either needs an active layer to be enabled, defaults
@@ -14075,6 +14314,123 @@ mod record_tests {
         assert!(late.session.map().layer_by_name("Roads").is_none());
     }
 
+    /// Add Data From URL failing as its download lands says it as Add Data From URL, naming the
+    /// file it was to add (never the address's query): a failed download says nothing was added,
+    /// and a download that can't be read says what its landing left, not its decoding step.
+    #[test]
+    fn a_download_failing_as_it_lands_says_what_it_was_to_add() {
+        let _turn = crate::fetching::turn();
+        use rustgis_engine::data::cmd_error::Outcome;
+        use rustgis_engine::render::rustgis_tiles::cache;
+        use std::io::{Read, Write};
+        let serve = |status: &'static str, body: &'static [u8]| {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let origin = format!("http://{}", server.local_addr().unwrap());
+            let reply = std::thread::spawn(move || {
+                let mut stream = crate::fetching::accept(&server).unwrap();
+                stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                let (mut request, mut chunk) = (Vec::new(), [0; 1024]);
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut chunk).unwrap() {
+                        0 => break,
+                        count => request.extend_from_slice(&chunk[..count]),
+                    }
+                }
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                stream.write_all(body).unwrap();
+            });
+            (origin, reply)
+        };
+        let fail = |status: &'static str, body: &'static [u8]| {
+            let (origin, reply) = serve(status, body);
+            let mut app = RustGisApp::with_sample();
+            let layers = app.session.map().layers.len();
+            let mark = app.session.notice_mark();
+            app.run("ui.addUrl", json!({"url": format!("{origin}/roads.geojson?token=hidden-757")})).unwrap();
+            cache::wait(std::time::Duration::from_secs(5));
+            app.poll_data_downloads();
+            reply.join().unwrap();
+            assert_eq!(app.session.map().layers.len(), layers);
+            let notice = app.session.notices_since(mark).iter().find(|n| n.failed().is_some()).cloned();
+            let notice = notice.unwrap_or_else(|| panic!("{:?}", app.session.notices_since(mark)));
+            let failed = notice.failed().cloned().unwrap();
+            let heading = crate::diagnosticlog::failure_heading(&app.session, notice.command().unwrap_or(""), &failed, "");
+            // Its History entry's run, by name: the landing step's, when one ran.
+            let record = app.session.diagnostics.records().into_iter().find(|record| Some(record.id) == notice.record()).unwrap();
+            let run = record.run.map(|run| crate::diagnosticlog::run_name(&app.session, &run, failed.asked).to_string());
+            (notice.command().map(str::to_string), heading, failed.outcome, notice.text, run)
+        };
+        let (command, heading, outcome, text, _) = fail("404 Not Found", b"");
+        assert_eq!((command.as_deref(), heading.as_str()), (Some("layer.addUrl"), "Couldn't add roads.geojson."));
+        assert_eq!(outcome, Outcome::NotAdded);
+        assert_eq!(crate::diagnosticlog::outcome_line(outcome), Some("Nothing was added."));
+        assert!(text.contains("404") && !text.contains("hidden-757"), "{text}");
+        let (command, heading, _, text, run) = fail("200 OK", b"{not json");
+        assert_eq!((command.as_deref(), heading.as_str()), (Some("layer.addUrl"), "Couldn't add roads.geojson."), "{text}");
+        let asked = rustgis_engine::cmd::spec("layer.addUrl").map(|spec| spec.label.to_string());
+        assert_eq!(run, asked, "History names the command asked for, not the step that lands it");
+
+        // A remote header probe (such as a `.tif` returning 404) also attributes its failure to
+        // `layer.addUrl` in History with `Outcome::NotAdded`.
+        let mut app = RustGisApp::with_sample();
+        let mark = app.session.notice_mark();
+        let probe: crate::Slot<Result<bool, String>> = std::sync::Arc::new(std::sync::Mutex::new(Some(Err("HTTP 404 Not Found".into()))));
+        app.ui.cog_probes.push((json!({"url": "https://example.invalid/elevation.tif?token=hidden-757"}), None, probe));
+        app.poll_data_downloads();
+        let notice = app.session.notices_since(mark).iter().find(|n| n.failed().is_some()).cloned().expect("probe failure notice");
+        let failed = notice.failed().cloned().unwrap();
+        assert_eq!(notice.command(), Some("layer.addUrl"));
+        assert_eq!(failed.asked, Some("layer.addUrl"));
+        assert_eq!(failed.file.as_deref(), Some("elevation.tif"));
+        assert_eq!(failed.outcome, Outcome::NotAdded);
+        assert!(notice.text.contains("404") && !notice.text.contains("hidden-757"), "{}", notice.text);
+        let record = app.session.diagnostics.records().into_iter().find(|r| Some(r.id) == notice.record()).unwrap();
+        assert_eq!(record.failed.as_ref().and_then(|f| f.asked), Some("layer.addUrl"));
+    }
+
+    /// A window command failing on its own is said once, named by its label; a plugin's command
+    /// failing is kept as a command's is, named by its label.
+    #[test]
+    fn window_and_plugin_command_failures_name_what_failed() {
+        use rustgis_engine::data::cmd_error::Outcome;
+        let mut app = RustGisApp::with_sample();
+        let failure = |app: &RustGisApp, mark| {
+            let errors: Vec<_> = app.session.notices_since(mark).iter().filter(|n| n.error).cloned().collect();
+            assert_eq!(errors.len(), 1, "said once: {errors:?}");
+            let failed = errors[0].failed().cloned().unwrap_or_else(|| panic!("{errors:?}"));
+            let command = errors[0].command().unwrap_or("").to_string();
+            (crate::diagnosticlog::failure_heading(&app.session, &command, &failed, &errors[0].text), command, failed)
+        };
+        let mark = app.session.notice_mark();
+        app.run("ui.shortcuts.import", json!({"text": "not a shortcut file", "confirm": true})).unwrap_err();
+        let (heading, command, failed) = failure(&app, mark);
+        assert_eq!((heading.as_str(), command.as_str()), ("Couldn't run Import Keyboard Shortcuts.", "ui.shortcuts.import"));
+        assert_eq!((failed.outcome, failed.subject), (Outcome::NotStated, None));
+
+        struct Unload(&'static str);
+        impl Drop for Unload {
+            fn drop(&mut self) {
+                rustgis_engine::plugins::unload(self.0);
+            }
+        }
+        let id = "ui-failing-plugin";
+        let cmd_id = rustgis_engine::plugins::command_id(id, "e");
+        let pkg = rustgis_engine::plugins::Package::from_zip(&rustgis_engine::plugins::testing::package(id, &[])).unwrap();
+        rustgis_engine::plugins::load(pkg, "test").unwrap();
+        let _unload = Unload(id);
+        let mark = app.session.notice_mark();
+        app.run(&cmd_id, serde_json::Value::Null).unwrap_err();
+        let (heading, _, _) = failure(&app, mark);
+        assert_eq!(heading, "Couldn't run Error.");
+
+        // Prepared dispatch (normal queued plugin clicks via `pluginstart::run_next`).
+        let prepared = app.session.prepare_command(&cmd_id, &serde_json::Value::Null).unwrap();
+        let mark = app.session.notice_mark();
+        app.run_prepared(&cmd_id, serde_json::Value::Null, prepared).unwrap_err();
+        let (heading, _, _) = failure(&app, mark);
+        assert_eq!(heading, "Couldn't run Error.");
+    }
+
     /// A `ui.addUrl` the app runs that fails is said once, by running it: after a probe found a
     /// file to download whole, and for a request a command queued.
     #[test]
@@ -15530,6 +15886,10 @@ mod download_service_tests {
             assert!(app.run("ui.exportTable", json!({"table": table, "format": format})).is_err(), "{table}.{format}");
             assert!(taken.lock().unwrap().is_empty(), "{table}.{format}");
         }
+        // A table is written as plain Parquet: the GeoParquet options are refused, not dropped.
+        let e = app.run("ui.exportTable", json!({"table": "Totals", "format": "parquet", "geoparquet": "2.0"})).unwrap_err();
+        assert!(e.contains("a table is written as plain Parquet"), "{e}");
+        assert!(taken.lock().unwrap().is_empty());
         // Contents other than those the dialog was opened on, and no table at all.
         let e = app.run("ui.exportTable", json!({"table": "Totals", "format": "csv", "instance": 0})).unwrap_err();
         assert!(e.contains("is gone"), "{e}");
