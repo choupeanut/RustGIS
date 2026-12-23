@@ -145,6 +145,18 @@ pub fn list(dir: &Path) -> Result<Listing> {
     Ok(Listing { entries, past_limit, items, internal })
 }
 
+/// What [`read`] says of the table `layer` names when it is one a network dataset keeps for
+/// itself, for a caller that reads it another way (GDAL).
+pub fn internal_table_note(dir: &Path, layer: &str) -> Option<crate::loss::Note> {
+    let name = dir.file_stem().and_then(|s| s.to_str()).unwrap_or("geodatabase");
+    let internal = list(dir).ok()?.internal;
+    internal.iter().find(|t| t.eq_ignore_ascii_case(layer)).map(|table| internal_note(name, table))
+}
+
+fn internal_note(name: &str, table: &str) -> crate::loss::Note {
+    crate::loss::Note::plain(format!("{name}: {} is an internal table of a network dataset", crate::loss::shown(table)))
+}
+
 /// Resolves a raster dataset in a geodatabase folder (`layer` by name, ignoring case, or by one of
 /// its `fras_*` storage tables, wherever it is in the catalog; the first raster when `None`) and
 /// returns its catalog name and the sorted `aXXXXXXXX.gdbtable` / `aXXXXXXXX.gdbtablx` file names
@@ -443,8 +455,9 @@ fn take_internal(tables: &mut Vec<OwnTable>, lookup: &Lookup) -> Vec<String> {
     internal
 }
 
-/// What [`list`] says of each item: the feature datasets of what is listed, `entries` as their
-/// definitions have them, then the network datasets and topologies (at most [`MAX_TABLES`]).
+/// What [`list`] says of each item: the feature datasets of what is listed, then those with
+/// nothing listed in them (at most [`MAX_TABLES`]), then `entries` as their definitions have them
+/// and the network datasets and topologies (at most [`MAX_TABLES`]).
 fn catalog_items(entries: &[LayerEntry], items: &[Item], lookup: &Lookup) -> Vec<CatalogItem> {
     let classes = entries.iter().filter_map(|e| {
         let item = lookup.table(&e.name)?;
@@ -473,6 +486,8 @@ fn catalog_items(entries: &[LayerEntry], items: &[Item], lookup: &Lookup) -> Vec
         .filter(|d| seen.insert(d.to_lowercase()))
         .map(|d| CatalogItem { name: d.clone(), kind: "featureDataset", dataset: None })
         .collect();
+    let empty = items.iter().filter(|i| i.root == "DEFeatureDataset" && seen.insert(i.name.to_lowercase()));
+    out.extend(empty.take(MAX_TABLES).map(|i| CatalogItem { name: i.name.clone(), kind: "featureDataset", dataset: None }));
     out.extend(listed);
     out
 }
@@ -596,10 +611,7 @@ pub fn read(name: &str, open: &dyn Fn(&str) -> Result<Option<Vec<u8>>>, layer: O
         match read_table_sharing(&table_name, &t, &x, wkid, measures.as_deref()) {
             Ok(Some((ds, mut report, sharing))) => {
                 if layer.is_some() && lookup.internal(&table_name) {
-                    report.messages.push(crate::loss::Note::plain(format!(
-                        "{name}: {} is an internal table of a network dataset",
-                        crate::loss::shown(&table_name)
-                    )));
+                    report.messages.push(internal_note(name, &table_name));
                 }
                 if name_unreadable > 0 {
                     report.messages.insert(0, encoding(&table_name, "its name", name_unreadable));

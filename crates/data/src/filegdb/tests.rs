@@ -2082,6 +2082,47 @@ fn network_internal_tables_are_hidden_only_beside_a_network() {
     }
 }
 
+/// A feature dataset `GDB_Items` defines is an item even with nothing listed in it, and one that
+/// has something is listed once (#4514).
+#[test]
+fn a_feature_dataset_with_nothing_listed_is_still_an_item() {
+    let row = |name: &'static str, path: &'static str, definition: &'static str| {
+        vec![V::Text(Some(name)), V::Text(Some(path)), V::Text(Some("")), V::Text(Some(definition))]
+    };
+    let items = [
+        row("Empty", "\\Empty", "<DEFeatureDataset/>"),
+        row("Transport", "\\Transport", "<typens:DEFeatureDataset/>"),
+        row("roads", "\\Transport\\roads", "<DETableInfo/>"),
+    ];
+    let fields = [F::Oid, F::Text("Name"), F::Text("Path"), F::Text("Type"), F::Text("Definition")];
+    let roads = table(0, &[F::Oid, F::Text("note")], &[vec![V::Text(Some("row"))]]);
+    let dir = tempfile::tempdir().unwrap();
+    for (file, bytes) in geodatabase(vec![("GDB_Items", table(0, &fields, &items)), ("roads", roads)]) {
+        std::fs::write(dir.path().join(file), bytes).unwrap();
+    }
+    let listed = list(dir.path()).unwrap();
+    let items: Vec<_> = listed.items.iter().map(|i| (i.name.as_str(), i.kind, i.dataset.as_deref())).collect();
+    assert_eq!(items, [("Transport", "featureDataset", None), ("Empty", "featureDataset", None), ("roads", "table", Some("Transport"))]);
+}
+
+/// A network's internal table read another way than [`read`] (through GDAL) is said as one (#4514).
+#[test]
+fn a_network_table_read_another_way_is_still_said() {
+    let text = || table(0, &[F::Oid, F::Text("note")], &[vec![V::Text(Some("row"))]]);
+    let network =
+        vec![V::Text(Some("Net")), V::Text(Some("\\Roads\\Net")), V::Text(Some(NETWORK_DATASET)), V::Text(Some("<DENetworkDataset/>"))];
+    let fields = [F::Oid, F::Text("Name"), F::Text("Path"), F::Text("Type"), F::Text("Definition")];
+    let dir = tempfile::tempdir().unwrap();
+    let gdb = dir.path().join("net.gdb");
+    std::fs::create_dir(&gdb).unwrap();
+    for (file, bytes) in geodatabase(vec![("GDB_Items", table(0, &fields, &[network])), ("N_1_Desc", text()), ("roads", text())]) {
+        std::fs::write(gdb.join(file), bytes).unwrap();
+    }
+    let note = internal_table_note(&gdb, "n_1_desc").map(|n| n.text);
+    assert_eq!(note.as_deref(), Some("net: N_1_Desc is an internal table of a network dataset"));
+    assert!(internal_table_note(&gdb, "roads").is_none());
+}
+
 /// The feature dataset of a class in a geodatabase GDAL writes (3.6 or later) is read from its
 /// item definitions.
 #[test]

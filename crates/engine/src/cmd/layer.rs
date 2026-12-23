@@ -2887,18 +2887,33 @@ fn catalog_item(item: &rustgis_data::filegdb::CatalogItem) -> Value {
 #[cfg(not(target_arch = "wasm32"))]
 type DatasetLayers = (String, usize, Vec<u32>);
 
-/// Notes the layers `result` added to the map in view as `dataset`'s, in the order added. A
-/// standalone table isn't a layer, and a layer of no dataset goes in no group.
+/// The layers `result` added, each with its map: those of its `"layers"` (or its `"layer"`) are on
+/// map `here`, and each of its `"onOtherMaps"` on the map it names (a local engineering drawing's
+/// layers and the others land apart, #1971). Layer ids are each map's.
 #[cfg(not(target_arch = "wasm32"))]
-fn note_dataset_layers(grouped: &mut Vec<DatasetLayers>, dataset: Option<&str>, map: usize, result: &Value) {
-    let Some(dataset) = dataset else { return };
-    let ids: Vec<u32> = match result.get("layers").and_then(Value::as_array) {
-        Some(ids) => ids.iter().filter_map(Value::as_u64).filter_map(|id| u32::try_from(id).ok()).collect(),
-        None => result.get("layer").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok()).into_iter().collect(),
+fn landed_layers(s: &Session, here: usize, result: &Value) -> Vec<(usize, u32)> {
+    let id = |v: &Value| v.as_u64().and_then(|id| u32::try_from(id).ok());
+    let in_view: Vec<&Value> = match result.get("layers").and_then(Value::as_array) {
+        Some(ids) => ids.iter().collect(),
+        None => result.get("layer").into_iter().collect(),
     };
-    match grouped.iter_mut().find(|(d, m, _)| d == dataset && *m == map) {
-        Some((_, _, all)) => all.extend(ids),
-        None => grouped.push((dataset.to_string(), map, ids)),
+    let elsewhere = result.get("onOtherMaps").and_then(Value::as_array).into_iter().flatten().filter_map(|other| {
+        let map = other.get("map")?.as_str()?;
+        Some((s.project.maps.iter().position(|m| m.name == map)?, id(other.get("layer")?)?))
+    });
+    in_view.into_iter().filter_map(id).map(|id| (here, id)).chain(elsewhere).collect()
+}
+
+/// Notes the layers `added` as `dataset`'s on the map of each, in the order added. A standalone
+/// table isn't a layer, and a layer of no dataset goes in no group.
+#[cfg(not(target_arch = "wasm32"))]
+fn note_dataset_layers(grouped: &mut Vec<DatasetLayers>, dataset: Option<&str>, added: &[(usize, u32)]) {
+    let Some(dataset) = dataset else { return };
+    for &(map, id) in added {
+        match grouped.iter_mut().find(|(d, m, _)| d == dataset && *m == map) {
+            Some((_, _, all)) => all.push(id),
+            None => grouped.push((dataset.to_string(), map, vec![id])),
+        }
     }
 }
 
@@ -2980,7 +2995,12 @@ pub(crate) fn add_geodatabase_with(
         Ok(read) => read,
         // A geodatabase file that isn't a regular file isn't for GDAL, whose open would wait on it.
         Err(e) if rustgis_data::source::gdal::available() && !rustgis_data::filegdb::refuses(&e) => {
-            return add_gdal(s, p, path).map_err(|g| gdal_fallback_error(path, &e, &g));
+            let out = add_gdal(s, p, path).map_err(|g| gdal_fallback_error(path, &e, &g))?;
+            // A network's internal table named by "layer" is said as such, however it was read.
+            if let Some(note) = layer.and_then(|l| rustgis_data::filegdb::internal_table_note(Path::new(path), l)) {
+                s.say(note);
+            }
+            return Ok(out);
         }
         Err(e) => return Err(e.with_context(path)),
     };
@@ -3019,6 +3039,8 @@ pub(crate) fn add_geodatabase_with(
     parts.reverse();
     parts.sort_by_key(|(_, reads)| reads.iter().map(|r| stack_rank(r.dataset.geometry_type)).min());
     let mut grouped: Vec<DatasetLayers> = Vec::new();
+    // Every layer added, with its map: the parts below can land on different ones.
+    let mut added: Vec<(usize, u32)> = Vec::new();
     // The tables read, then those it couldn't read (compressed, standalone raster fields), through
     // GDAL's vector route when installed; else, or if GDAL can't either, said. Raster datasets go
     // through GDAL 3.7+'s raster route (`OpenFileGDB`), or give one notice when unavailable.
@@ -3029,7 +3051,9 @@ pub(crate) fn add_geodatabase_with(
     for (home, reads) in parts {
         match add_reads(s, &params, path, reads, Vec::new(), None) {
             Ok(r) => {
-                note_dataset_layers(&mut grouped, home, s.project.active_map, &r);
+                let landed = landed_layers(s, s.project.active_map, &r);
+                note_dataset_layers(&mut grouped, home, &landed);
+                added.extend(landed);
                 results.push(r);
                 if let Some(o) = params.as_object_mut() {
                     o.remove("name");
@@ -3059,7 +3083,9 @@ pub(crate) fn add_geodatabase_with(
         let shown = rustgis_data::loss::shown(&table);
         match gdal.then(|| add_gdal(s, &q, path)) {
             Some(Ok(r)) => {
-                note_dataset_layers(&mut grouped, dataset_of(&table), s.project.active_map, &r);
+                let landed = landed_layers(s, s.project.active_map, &r);
+                note_dataset_layers(&mut grouped, dataset_of(&table), &landed);
+                added.extend(landed);
                 results.push(r);
             }
             Some(Err(g)) => failed.push(ErrorCode::with_context(&g, format!("{path}: {shown} not read: {why}; through GDAL"))),
@@ -3118,7 +3144,10 @@ pub(crate) fn add_geodatabase_with(
                     None => super::raster::add_gdal_path(s, &q, path),
                 };
                 match res {
-                    Ok(r) => results.push(r),
+                    Ok(r) => {
+                        added.extend(landed_layers(s, s.project.active_map, &r));
+                        results.push(r);
+                    }
                     Err(e) => {
                         if rustgis_data::progress::check().is_err() {
                             return Err(e);
@@ -3161,20 +3190,23 @@ pub(crate) fn add_geodatabase_with(
         s.notify_loss(rustgis_data::loss::LossCode::DroppedFeature, text.into());
     }
     let groups = group_feature_datasets(s, path, grouped);
-    // One result, as adding a single file gives it: every layer, the first, and the features.
-    let mut layers: Vec<Value> = Vec::new();
-    for r in &results {
-        if let Some(arr) = r.get("layers").and_then(Value::as_array) {
-            layers.extend(arr.iter().cloned());
-        } else if let Some(id) = r.get("layer") {
-            layers.push(id.clone());
-        }
-    }
+    // One result, as adding a single file gives it: every layer, the first, and the features. The
+    // ids are each map's: those on the map in view are `layers`, the rest named by map (#1971).
+    let here = s.project.active_map;
+    let layers: Vec<Value> = added.iter().filter(|(m, _)| *m == here).map(|(_, id)| json!(id)).collect();
+    let elsewhere: Vec<Value> = added
+        .iter()
+        .filter(|(m, _)| *m != here)
+        .map(|(m, id)| json!({"map": s.project.maps.get(*m).map(|m| m.name.as_str()), "layer": id}))
+        .collect();
     let tables: Vec<Value> = results.iter().filter_map(|r| r.get("tables").and_then(Value::as_array)).flatten().cloned().collect();
     let features = results.iter().filter_map(|r| r.get("features").and_then(Value::as_u64)).fold(0, u64::saturating_add);
     let mut out = json!({"layers": layers, "tables": tables, "features": features});
     if let (Some(o), Some(first)) = (out.as_object_mut(), layers.first()) {
         o.insert("layer".into(), first.clone());
+    }
+    if let (Some(o), false) = (out.as_object_mut(), elsewhere.is_empty()) {
+        o.insert("onOtherMaps".into(), Value::Array(elsewhere));
     }
     if let (Some(o), Some(first)) = (out.as_object_mut(), groups.first()) {
         o.insert("group".into(), json!(first));
@@ -15970,11 +16002,12 @@ mod geodatabase_tests {
                     row.extend(val.as_bytes());
                     finish_table(0, 2, &f, &[row])
                 }
-                TestGdbTable::Point(lon, lat) => {
+                TestGdbTable::Point(lon, lat) | TestGdbTable::LocalPoint(lon, lat) => {
+                    const LOCAL: &str = r#"LOCAL_CS["Site grid",UNIT["metre",1.0]]"#;
                     const WKT: &str = r#"GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]]"#;
                     push_name(&mut f, "SHAPE");
                     f.extend([7, 0, 7]);
-                    let w = utf16(WKT);
+                    let w = utf16(if matches!(kind, TestGdbTable::LocalPoint(..)) { LOCAL } else { WKT });
                     f.extend((w.len() as i16).to_le_bytes());
                     f.extend(w);
                     f.push(1);
@@ -16039,6 +16072,8 @@ mod geodatabase_tests {
         Blob(&'static str),
         Text(&'static str, &'static str),
         Point(f64, f64),
+        /// A point of a local engineering drawing, in metres.
+        LocalPoint(f64, f64),
         /// `GDB_Items`' rows: each item's name, path, type and definition.
         Items(&'static [[&'static str; 4]]),
     }
@@ -16131,9 +16166,63 @@ mod geodatabase_tests {
         s.set_packages_folder(Some(dir.0.join("Packages")));
         s.run("layer.addData", &json!({"path": package.display().to_string(), "layer": "p30/fd.gdb/N_1_Desc"})).unwrap();
         assert_eq!(s.project.tables.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["N_1_Desc"]);
-        // Added whole (no "layer" or "layers"), the package's geodatabase is grouped.
+        // Added whole (no "layer" or "layers", or "layer" naming the geodatabase itself), the
+        // package's geodatabase is grouped.
         s.run("layer.addData", &json!({"path": package.display().to_string()})).unwrap();
         assert_eq!(s.map().groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["Transport"]);
+        s.run("layer.addData", &json!({"path": package.display().to_string(), "layer": "p30/fd.gdb"})).unwrap();
+        assert_eq!(s.map().groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["Transport", "Transport"]);
+    }
+
+    /// Layer ids are each map's: when a geodatabase's feature datasets and root classes land on
+    /// maps of their own (a local engineering drawing beside classes with a place on the globe,
+    /// #1971), `layers` holds the ids on the map in view and `onOtherMaps` names the rest (#4514).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn filegdb_layers_landed_on_other_maps_are_named_by_map() {
+        use crate::Session;
+        use serde_json::json;
+        const ITEMS: &[[&str; 4]] = &[
+            ["Site", "\\Site", "", "<DEFeatureDataset/>"],
+            ["pipes", "\\Site\\pipes", "", "<DEFeatureClassInfo/>"],
+            ["roads", "\\roads", "", "<DEFeatureClassInfo/>"],
+            ["yard", "\\yard", "", "<DEFeatureClassInfo/>"],
+        ];
+        let dir = Dir(std::env::temp_dir().join(format!("rustgis-gdb-maps-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let gdb = dir.0.join("site.gdb");
+        write_test_gdb(
+            &gdb,
+            &[
+                ("GDB_Items", TestGdbTable::Items(ITEMS)),
+                ("roads", TestGdbTable::Point(8.5, 47.4)),
+                ("yard", TestGdbTable::LocalPoint(10.0, 20.0)),
+                ("pipes", TestGdbTable::LocalPoint(30.0, 40.0)),
+            ],
+        )
+        .unwrap();
+        let mut s = Session::new(crate::Project::default());
+        let out = s.run("layer.addData", &json!({"path": gdb.display().to_string()})).unwrap();
+        let name = |m: &rustgis_map::Map, id: &serde_json::Value| {
+            let id = u32::try_from(id.as_u64().unwrap()).unwrap();
+            m.layer(id).map(|l| l.name.clone()).unwrap_or_else(|| panic!("no layer {id} on '{}': {out}", m.name))
+        };
+        let mut names: Vec<String> = out["layers"].as_array().unwrap().iter().map(|id| name(s.map(), id)).collect();
+        for e in out["onOtherMaps"].as_array().unwrap_or_else(|| panic!("nothing on other maps: {out}")) {
+            let map = s.project.maps.iter().find(|m| e["map"] == m.name.as_str()).unwrap();
+            assert_ne!(map.name, s.map().name, "{out}");
+            names.push(name(map, &e["layer"]));
+        }
+        names.sort();
+        assert_eq!(names, ["pipes", "roads", "yard"], "{out}");
+        // The dataset's group is on the map its layer landed on.
+        let grouped: Vec<Vec<&str>> = s
+            .project
+            .maps
+            .iter()
+            .flat_map(|m| m.groups.iter().map(|g| g.children.iter().filter_map(|id| m.layer(*id).map(|l| l.name.as_str())).collect()))
+            .collect();
+        assert_eq!(grouped, [["pipes"]], "{out}");
     }
 
     /// A feature dataset's group past the map's limit, and a dataset name too long for a group,
