@@ -9634,6 +9634,32 @@ mod tests {
         assert_eq!(field(&h), "n5", "a settings menu stays open, and so does its filter");
     }
 
+    /// A held Escape clears the filter and no more: its repeats leave the menu open, without the
+    /// global shortcuts too (#5255).
+    #[test]
+    fn a_held_escape_only_clears_the_filter() {
+        let mut h = tab_harness(cities_sixty_fields(), feature_style_groups);
+        h.query_all_by_label_contains("Primary").next().unwrap().click();
+        h.run();
+        h.query_all_by_label_contains("Graduated Colors").next().unwrap().hover();
+        h.run_steps(3);
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search fields").click();
+        h.run_steps(3);
+        h.event(egui::Event::Text("n5".into()));
+        h.run_steps(3);
+        assert!(h.query_by_label("n00").is_none(), "the list is filtered");
+        for _ in 0..2 {
+            h.key_down(egui::Key::Escape);
+            h.run_steps(3);
+            assert!(h.query_by_label("n00").is_some(), "the text is cleared and the menu stays open");
+        }
+        h.key_up(egui::Key::Escape);
+        h.run_steps(3);
+        h.key_press(egui::Key::Escape);
+        h.run_steps(3);
+        assert!(h.query_by_label("n00").is_none(), "a new press closes the menu");
+    }
+
     /// Text no row contains says so, keeps the rows that always stay, and ✕ brings the list back;
     /// colour ramps are matched by name too (#5255).
     #[test]
