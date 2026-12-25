@@ -646,8 +646,7 @@ Use these ids in `gp.run`'s `tool` parameter (`gp.tools` lists the available too
   them when every feature in it does.
 - *Keeps those of the features it leaves unchanged*: Repair Geometry, Check Geometry, Clip, Erase
   and Bend Lines. A repaired, cut or bent feature has none, nor has one written without its
-  geometry, with a
-  notice.
+  geometry, with a notice.
 - *Interpolates them along the edge*: Points Along Lines, with a notice. Between a vertex with a
   height and one without, a point has none.
 - *Drops them*, with a notice: every other tool that makes features from its input's, such as
@@ -762,11 +761,13 @@ arcs. `bulge` is the arc's height as a share of the straight distance between th
 0.2, above 0 and at most 1), and `vertices` is how many each arc has, its ends among them (default
 24, from 3 to 1000). The arc is real geometry, so it exports and takes labels like any line. It is
 made in the layer's own system when that is a projected one the tool works in (see above), and
-otherwise in the plane of Web Mercator, where a line across the antimeridian is bent the short way,
-with longitudes continuing past ±180°. A line with more than two vertices is bent between its
+otherwise in the plane of Web Mercator. There, ends more than 180° of longitude apart are joined
+the short way round, across the antimeridian, even where the input line is drawn the other way, and
+the arc's longitudes continue past ±180°. A line with more than two vertices is bent between its
 ends, and the tool says how many were (`dropped.bent-vertices`). Copied as they are, with a count,
 are lines with no length between their ends (closed ones included), and lines with a missing or
-infinite end or whose arc would pass a pole. Each part of a multipart line is bent on its own.
+infinite end or whose arc would pass a pole or be too large to compute. Each part of a multipart
+line is bent on its own.
 
 ```text
 gp.run={"tool":"bendLines","params":{"input":"flows","bulge":0.2}}

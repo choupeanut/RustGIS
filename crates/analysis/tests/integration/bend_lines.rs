@@ -103,7 +103,7 @@ fn bend_lines_says_what_it_leaves_out_and_what_it_copies() {
         [
             "Bend Lines: 2 line(s) bent",
             "Bend Lines: 5 line(s) with no length between their ends copied as they are",
-            "Bend Lines: 2 line(s) copied as they are: an end is missing or infinite, or the arc would pass a pole",
+            "Bend Lines: 2 line(s) copied as they are: an end is missing or infinite, or the arc would pass a pole or be too large to compute",
         ]
     );
     let ds = dataset(r);
@@ -201,4 +201,42 @@ fn bend_lines_works_in_a_projected_layers_own_system() {
     assert_eq!(ds.crs, Some(Crs::Epsg(32616)));
     // Left of north is west, by half the length, measured flat.
     assert_eq!(parts(&ds, 0)[0], path(&[(500_000., 1_600_000.), (499_500., 1_600_500.), (500_000., 1_601_000.)]));
+}
+
+#[test]
+fn bend_lines_says_an_arc_too_large_to_compute_is_copied() {
+    let mut l = layer();
+    l.work = Crs::Epsg(32616);
+    add(&mut l, &[&[(-1e308, 0.), (1e308, 0.)]], "huge");
+    let r = bend(&l, json!({})).unwrap();
+    assert_eq!(r.messages[0], "Bend Lines: 0 line(s) bent");
+    assert!(r.messages[1].ends_with("or be too large to compute"), "{:?}", r.messages);
+    assert_eq!(dataset(r).features[0].geometry, l.ds.features[0].geometry);
+}
+
+#[test]
+fn bend_lines_drops_the_heights_of_a_feature_with_any_part_bent() {
+    let mut l = layer();
+    let parts_in = vec![path(&[(0., 0.), (1., 0.)]), path(&[(2., 2.), (2., 2.)])];
+    let zm = Zm::new(Some(vec![1.0, 2.0, 3.0, 4.0]), None).unwrap();
+    let shape = Shape::with_zm(Geometry::Line(parts_in.clone()), zm).unwrap();
+    l.ds.push_next_shape(Some(shape), vec![Value::Text("both".into())]);
+    let r = bend(&l, json!({})).unwrap();
+    assert_eq!(r.messages, ["Bend Lines: 1 line(s) bent", "Bend Lines: 1 line(s) with no length between their ends copied as they are"]);
+    let dropped: Vec<_> = r.losses.iter().map(|l| l.code).collect();
+    assert_eq!(dropped, [LossCode::DroppedZm]);
+    let ds = dataset(r);
+    assert!(ds.features.rows().all(|row| row.zm().is_none()));
+    let out = parts(&ds, 0);
+    assert_eq!((out[0].len(), &out[1]), (24, &parts_in[1]));
+}
+
+#[test]
+fn bend_lines_refuses_arcs_past_its_memory_budget() {
+    let mut l = layer();
+    // 300,000 arcs of 1,000 vertices, twice each, are over 9 GiB: past the budget's ceiling.
+    let many = vec![path(&[(0., 0.), (1., 0.)]); 300_000];
+    l.ds.push_next(Some(Geometry::Line(many)), vec![Value::Text("many".into())]);
+    let e = bend(&l, json!({"vertices": 1000})).unwrap_err();
+    assert!(e.contains("Bend Lines: the arcs would need about") && e.ends_with("use fewer vertices, or select fewer lines"), "{e}");
 }
