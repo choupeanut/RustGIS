@@ -112,8 +112,11 @@ fn bend_lines_says_what_it_leaves_out_and_what_it_copies() {
     for row in [1, 2, 3, 5] {
         assert_eq!(ds.features[row].geometry, l.ds.features[row].geometry, "row {row}");
     }
-    let bad = parts(&ds, 4);
-    assert!(bad[0].len() == 2 && bad[0][0].x.is_nan());
+    // By bits: its NaN is equal to nothing.
+    let bits = |parts: Vec<Vec<Coord>>| -> Vec<Vec<(u64, u64)>> {
+        parts.iter().map(|p| p.iter().map(|c| (c.x.to_bits(), c.y.to_bits())).collect()).collect()
+    };
+    assert_eq!(bits(parts(&ds, 4)), bits(parts(&l.ds, 4)));
     let multi = parts(&ds, 6);
     assert_eq!((multi.len(), multi[0].len()), (2, 24));
     assert_eq!(multi[1], path(&[(5., 5.), (5., 5.)]));

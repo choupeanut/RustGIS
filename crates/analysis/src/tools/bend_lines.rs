@@ -43,7 +43,7 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     let arc = arc_of(p)?;
     let width = ds.fields.len();
     let rows = rows(inp, p, "input", ds);
-    check_memory(ds, &rows, arc.vertices)?;
+    check_memory(ds, &rows, arc)?;
     let mut out = copy_schema(ds, out_name(p, format!("{}_Bent", ds.name)), GeometryType::Polyline);
     (out.crs, out.crs_incomplete, out.zm_dropped) = (ds.crs, ds.crs_incomplete, ds.zm_dropped);
     let mut total = Counts::default();
@@ -135,8 +135,8 @@ fn arc_of(p: &Json) -> Result<Arc, String> {
 }
 
 /// Refuses, before anything is built, an output past the memory it may take.
-fn check_memory(ds: &Dataset, rows: &[usize], vertices: usize) -> Result<(), String> {
-    let need = output_bytes(ds, rows, vertices)?;
+fn check_memory(ds: &Dataset, rows: &[usize], arc: Arc) -> Result<(), String> {
+    let need = output_bytes(ds, rows, arc)?;
     let limit = u64::try_from(max_buffer_bytes()).unwrap_or(u64::MAX);
     let why = if need > limit {
         format!("more than the {} MiB they may use", limit >> 20)
@@ -152,9 +152,9 @@ fn check_memory(ds: &Dataset, rows: &[usize], vertices: usize) -> Result<(), Str
 }
 
 /// The memory the output of `rows` takes, as estimated: a part that is bent takes its arc, and a
-/// copied one its own vertices. (A part found only while bending to pass a pole is counted as an
-/// arc.)
-fn output_bytes(ds: &Dataset, rows: &[usize], vertices: usize) -> Result<u64, String> {
+/// copied one its own vertices. (A short part of a feature without heights or measures is charged
+/// an arc unchecked, which is no less than its copy.)
+fn output_bytes(ds: &Dataset, rows: &[usize], arc: Arc) -> Result<u64, String> {
     let u = |x: usize| u64::try_from(x).unwrap_or(u64::MAX);
     let width = ds.fields.len();
     // Each part twice: in the output and in its drawing cache.
@@ -174,9 +174,16 @@ fn output_bytes(ds: &Dataset, rows: &[usize], vertices: usize) -> Result<u64, St
         }
         let mut bent = false;
         for line in lines {
-            let arc = ends(line).is_ok();
-            bent |= arc;
-            need = need.saturating_add(part(if arc { vertices } else { line.len() }));
+            let mut bends = ends(line).is_ok();
+            // Which of the two it is matters only when a copy would take more than the arc.
+            if bends && (line.len() > arc.vertices || f.zm().is_some()) {
+                if pace.stop(arc.vertices) {
+                    return Err(crate::control::Cancelled.into());
+                }
+                bends = curve(line, arc).is_ok_and(|(_, _, mut points)| points.all(|p| p.is_some()));
+            }
+            bent |= bends;
+            need = need.saturating_add(part(if bends { arc.vertices } else { line.len() }));
         }
         need = need.saturating_add(point_bytes(f.values().take(width), width));
         // Only a feature copied whole keeps its heights and measures.
@@ -262,12 +269,10 @@ fn ends(part: &[Coord]) -> Result<(Coord, Coord), Bent> {
     if a == b { Err(Bent::Flat) } else { Ok((a, b)) }
 }
 
-/// The arc from a part's first vertex to its last, which are its ends as they are.
-fn bend(part: &[Coord], arc: Arc) -> Result<Bent, String> {
-    let (a, b) = match ends(part) {
-        Ok(ends) => ends,
-        Err(copied) => return Ok(copied),
-    };
+/// The ends of a part's arc, and the vertices between them in the run's plane: `None` for one past
+/// a pole or too large to compute, which leaves the part copied.
+fn curve(part: &[Coord], arc: Arc) -> Result<(Coord, Coord, impl Iterator<Item = Option<Coord>>), Bent> {
+    let (a, b) = ends(part)?;
     // Left of travel on the ground: a system whose axes are swapped (x north, y east) mirrors its
     // plane.
     let [(xe, xn), (ye, yn)] = run_plane().axes;
@@ -277,16 +282,26 @@ fn bend(part: &[Coord], arc: Arc) -> Result<Bent, String> {
     // Where the analysis plane puts the poles.
     let pole = if plane() == crate::convert::Plane::Analysis { to_plane(Coord::new(0.0, 90.0)).y } else { f64::INFINITY };
     let last = arc.vertices.saturating_sub(1);
-    let mut line = Vec::new();
-    line.try_reserve_exact(arc.vertices).map_err(no_memory)?;
-    line.push(a);
-    for k in 1..last {
+    let points = (1..last).map(move |k| {
         let t = k as f64 / last as f64;
         let h = 4.0 * t * (1.0 - t) * lift;
         let p = Coord::new(from.x + t * dx - h * dy, from.y + t * dy + h * dx);
-        if !p.is_finite() || p.y.abs() > pole {
-            return Ok(Bent::Unbent);
-        }
+        (p.is_finite() && p.y.abs() <= pole).then_some(p)
+    });
+    Ok((a, b, points))
+}
+
+/// The arc from a part's first vertex to its last, which are its ends as they are.
+fn bend(part: &[Coord], arc: Arc) -> Result<Bent, String> {
+    let (a, b, points) = match curve(part, arc) {
+        Ok(curve) => curve,
+        Err(copied) => return Ok(copied),
+    };
+    let mut line = Vec::new();
+    line.try_reserve_exact(arc.vertices).map_err(no_memory)?;
+    line.push(a);
+    for p in points {
+        let Some(p) = p else { return Ok(Bent::Unbent) };
         line.push(from_plane(p));
     }
     line.push(b);
@@ -297,13 +312,14 @@ fn bend(part: &[Coord], arc: Arc) -> Result<Bent, String> {
 mod tests {
     use super::*;
     use crate::convert::{Plane, RunPlane, install};
+    use rustgis_data::Zm;
 
     #[test]
     fn a_bent_part_is_charged_the_arc_it_becomes_and_a_copied_one_its_vertices() {
         let need = |line: &[Coord]| {
             let mut ds = Dataset::new("input", GeometryType::Polyline, vec![]);
             ds.push_next(Some(Geometry::Line(vec![line.to_vec()])), vec![]);
-            output_bytes(&ds, &[0], 24).unwrap()
+            output_bytes(&ds, &[0], Arc { bulge: 0.2, vertices: 24 }).unwrap()
         };
         let mut detailed: Vec<Coord> = (0..10_000).map(|i| Coord::new(f64::from(i) * 1e-4, f64::from(i % 2) * 1e-4)).collect();
         let ends = [detailed[0], detailed[9_999]];
@@ -311,6 +327,28 @@ mod tests {
         // Closed, so copied: every vertex of it is in the output.
         detailed.push(detailed[0]);
         assert!(need(&detailed) > 10_000 * 2 * 16, "{}", need(&detailed));
+    }
+
+    #[test]
+    fn a_long_part_past_a_pole_is_charged_the_copy_it_becomes() {
+        // Its ends would do, but its arc at this bulge passes the pole.
+        let line: Vec<Coord> = (0..10_000).map(|i| Coord::new(-90.0 + 180.0 * f64::from(i) / 9999.0, 89.0)).collect();
+        let arc = Arc { bulge: 1.0, vertices: 24 };
+        assert!(matches!(bend(&line, arc), Ok(Bent::Unbent)));
+        let need = |heights: Option<Vec<f64>>| {
+            let geometry = Geometry::Line(vec![line.clone()]);
+            let shape = match heights {
+                Some(z) => Shape::with_zm(geometry, Zm::new(Some(z), None).unwrap()).unwrap(),
+                None => Shape::flat(geometry),
+            };
+            let mut ds = Dataset::new("input", GeometryType::Polyline, vec![]);
+            ds.push_next_shape(Some(shape), vec![]);
+            output_bytes(&ds, &[0], arc).unwrap()
+        };
+        let flat = need(None);
+        assert!(flat > 10_000 * 2 * 16, "{flat}");
+        let high = need(Some(vec![1.0; 10_000]));
+        assert!(high >= flat + 10_000 * 8, "{high} {flat}");
     }
 
     #[test]
