@@ -1597,8 +1597,14 @@ pub(crate) fn take_menu_search_escape(ctx: &egui::Context) -> bool {
 
 /// [`search_field`]'s Enter and Escape in a menu, taken so that neither reaches the menu, a dialog
 /// or the map behind. While an input method is composing, or on the frame it ends, they do nothing.
+/// Also keeps the focus on the box from an arrow that came as composing began.
 fn menu_search_keys(ui: &mut Ui, edit: &mut Response, text: &mut String, composing: bool) {
     let ime = composing || ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))));
+    if composing && edit.has_focus() {
+        // egui read this frame's ↑ or ↓ by the last frame's filter, before composing: drop the
+        // move before the menu takes it to a row.
+        ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+    }
     if edit.has_focus() {
         ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
     }

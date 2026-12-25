@@ -510,3 +510,23 @@ fn an_input_methods_escape_and_enter_leave_a_filtered_menu_open() {
     }
     assert!(h.query_by_label("n00").is_none(), "the text typed before composing is kept");
 }
+
+/// An arrow that comes in the frame an input method starts composing is the input method's too:
+/// the focus stays in the filter box (#5255).
+#[test]
+fn an_arrow_as_an_input_method_starts_composing_stays_in_the_filter_box() {
+    let preedit = |text: &str| egui::Event::Ime(egui::ImeEvent::Preedit { text: text.into(), active_range_chars: None });
+    for arrow in [egui::Key::ArrowDown, egui::Key::ArrowUp] {
+        let mut h = filtered_field_list();
+        let key =
+            |down| egui::Event::Key { key: arrow, physical_key: None, pressed: down, repeat: false, modifiers: egui::Modifiers::NONE };
+        h.input_mut().events.extend([preedit("9"), key(true), key(false)]);
+        h.run();
+        assert!(h.ctx.text_edit_focused(), "{arrow:?}: the box keeps the focus");
+        h.input_mut().events.push(preedit(""));
+        h.run();
+        h.key_press(arrow);
+        h.run();
+        assert!(!h.ctx.text_edit_focused(), "{arrow:?}: once composing ends, it goes to the rows");
+    }
+}
