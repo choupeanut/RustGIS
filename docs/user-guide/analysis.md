@@ -197,8 +197,11 @@ Dates in Taiwan's ROC calendar, written as seven digits (YYYMMDD), use `"format"
 dialog's **YYYMMDD (ROC calendar)**. The year is the Gregorian year minus 1911, so `1091123` is
 2020-11-23 and `0900611` is 2001-06-11. Only seven digits are read: `691125`, `109/11/23`, year
 `000` and a day that doesn't exist, such as `1140229`, don't match. A column of whole numbers has
-no Convert to Date: with editing on, add a text field, fill it with `to_string` in Calculate Field
-and convert that field.
+no Convert to Date: with editing on, add a text field, fill it in Calculate Field and convert that
+field. Plain `to_string(d)` works only when every number already has seven digits; if years before
+100 lost their leading zeros (such as `900611`), pad positive values below 1000000 with
+`if(d > 0 AND d < 1000000, right('0000000' || to_string(d), 7), to_string(d))` so shorter ROC dates
+are padded to seven digits without cutting longer numbers.
 
 Spreadsheet day numbers use `"format":"excel1900"` or `"format":"excel1904"`. The 1900
 system's day 1 is 1900-01-01; day 60 is invalid (1900-02-29 never existed); day 61 is
