@@ -385,15 +385,18 @@ fn read_in_place_now(path: &str, scaled: bool) -> Option<Raster> {
         let reader = in_place_reader().lock().unwrap_or_else(|e| e.into_inner()).clone()?;
         let still = remote::current_still();
         let (tx, rx) = std::sync::mpsc::channel();
-        reader(path, Box::new(move |r| tx.send(r).unwrap_or_default()));
+        // With what the reader's thread observed, for the session log (#5265).
+        reader(path, Box::new(move |r| tx.send((r, rustgis_data::provenance::current())).unwrap_or_default()));
         // Waited for as `wait_for_read` waits: given up as soon as the read is asked to stop (a
         // Cancel, a project replaced).
         let deadline = Instant::now() + rustgis_data::raster::IN_PLACE_WAIT;
         loop {
             remote::check_still(&still).ok()?;
             match rx.recv_timeout(std::time::Duration::from_millis(10)) {
-                Ok(r) => {
+                Ok((r, seen)) => {
                     return r.ok().map(|mut r| {
+                        // Only for pixels given: an error may be answered on this thread.
+                        rustgis_data::provenance::record(seen);
                         physical_units(&mut r, scaled);
                         r
                     });
