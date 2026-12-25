@@ -1,14 +1,12 @@
 //! Numbers written for a missing value, such as -99997, said when their file is added (#5518).
 //! A file doesn't say which numbers are codes, so none is changed: Set Values To Null does that.
 
+use crate::notice_text::NoticeText;
 use rustgis_data::{Dataset, ValueRef};
 use std::collections::BTreeMap;
 
 /// The fewest rows of a field that hold a number before it is taken for a code.
 const MIN_ROWS: usize = 3;
-
-/// The most pairs of a number and a field the notice names.
-const MAX_NAMED: usize = 5;
 
 /// The most characters of a field's name the notice gives.
 const MAX_FIELD_NAME: usize = 40;
@@ -30,15 +28,16 @@ fn code(value: ValueRef<'_>) -> Option<i64> {
     (nines == Some(true) && (last == 9 || (rest >= 999 && last != 0))).then_some(n)
 }
 
-/// What to say of the layer or table `name`: the codes [`MIN_ROWS`] or more rows of a numeric
-/// field hold, when every other number of the field is above a tenth of the code, so far from it.
-/// `None` when there are none.
+/// What to say of the layer or table `name`: each code [`MIN_ROWS`] or more rows of a numeric
+/// field hold, when every other number of the field that isn't itself written as a code is above
+/// a tenth of it, so far from it. `None` when there are none.
 ///
-/// It runs on the window thread, as the layer or table lands: one pass over each numeric column,
-/// which allocates nothing for a cell. A layer read in place holds no rows to look at.
-pub(super) fn note(name: &str, ds: &Dataset) -> Option<String> {
+/// It runs on the window thread, as the layer or table lands, without Cancel: the layers come from
+/// many readers, and this is the one place they all pass. It is one pass over each numeric column,
+/// which allocates nothing for a cell; 500,000 rows of 100 numeric fields, 50 million cells, took
+/// about a third of a second in an optimized build. A layer read in place holds no rows to look at.
+pub(super) fn note(name: &str, ds: &Dataset) -> Option<NoticeText> {
     let mut found = Vec::new();
-    let mut more = 0usize;
     for (fi, field) in ds.fields.iter().enumerate().filter(|(_, f)| f.ty.is_numeric()) {
         // Few numbers are written as codes, so this stays small whatever the column holds.
         let mut codes: BTreeMap<i64, usize> = BTreeMap::new();
@@ -55,22 +54,19 @@ pub(super) fn note(name: &str, ds: &Dataset) -> Option<String> {
             }
         }
         for (c, rows) in codes.into_iter().filter(|&(c, rows)| rows >= MIN_ROWS && lowest > c as f64 / 10.0) {
-            if found.len() < MAX_NAMED {
-                let shown: String = field.name.chars().take(MAX_FIELD_NAME).map(|c| if c.is_control() { '?' } else { c }).collect();
-                found.push(format!("{c} in '{shown}' ({rows} rows)"));
-            } else {
-                more += 1;
-            }
+            let shown: String = field.name.chars().take(MAX_FIELD_NAME).map(|c| if c.is_control() { '?' } else { c }).collect();
+            found.push(NoticeText::format(
+                "{code} in '{field}' ({rows} rows)",
+                [("code", c.to_string().into()), ("field", shown.into()), ("rows", rows.to_string().into())],
+            ));
         }
     }
-    if found.is_empty() {
-        return None;
-    }
-    let more = if more > 0 { format!(", and {more} more") } else { String::new() };
-    Some(format!(
-        "{name}: numbers that may stand for missing values count in means, sums and class breaks: {}{more}. Set Values To Null turns them into null",
-        found.join(", ")
-    ))
+    (!found.is_empty()).then(|| {
+        NoticeText::format(
+            "{name}: numbers that may stand for missing values count in means, sums and class breaks: {codes}. Set Values To Null turns them into null",
+            [("name", name.to_string().into()), ("codes", NoticeText::list_capped(found))],
+        )
+    })
 }
 
 #[cfg(test)]
@@ -100,9 +96,9 @@ mod tests {
         for _ in 0..3 {
             ds.push(None, vec![Value::Int(-99_997); 7]);
         }
-        let said = note("wide", &ds).unwrap();
+        let said = note("wide", &ds).unwrap().english();
         assert_eq!(said.matches("-99997 in 'f?").count(), 5, "{said}");
-        assert!(said.contains(", and 2 more. Set Values To Null"), "{said}");
+        assert!(said.contains("; 2 more. Set Values To Null"), "{said}");
         assert!(!said.contains(&"x".repeat(40)) && !said.contains('\n'), "{said}");
     }
 }

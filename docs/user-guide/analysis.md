@@ -1410,7 +1410,9 @@ get no notice. Without `statistics`, `field` gives that field's `COUNT`, `SUM`, 
 Numeric sentinels are real values to these statistics: for example, a FEMA vector field's
 `STATIC_BFE = -9999` is included in `MEAN`, `MIN` and `COUNT`, not treated as empty. Check the
 dataset's field definitions and exclude its sentinel first: set a **Definition Query** such as
-`STATIC_BFE IS NOT NULL AND STATIC_BFE <> -9999` before running Summary Statistics.
+`STATIC_BFE IS NOT NULL AND STATIC_BFE <> -9999` before running Summary Statistics. That leaves out
+the whole row. To leave out only the value, run **Set Values To Null** (`setValuesToNull`) with
+`"values": -9999` and `"fields": "STATIC_BFE"`, and run the statistics on its output.
 
 **Count records by month.** To count permits by issue month, start with `issue_date` as a Date/Date-time field or ISO text
 (`YYYY-MM-DD`, optionally followed by a time). Convert other date spellings, such as

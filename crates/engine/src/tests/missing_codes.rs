@@ -38,6 +38,31 @@ fn a_column_of_codes_is_said_and_set_to_null() {
     assert_eq!(column(&s, "cbs", "population"), kept, "the source table is as it was");
 }
 
+/// Each code of a column is named, beside another.
+#[test]
+fn two_codes_of_a_column_are_both_said() {
+    let mut s = Session::new(Project::default());
+    let said = add_csv(&mut s, "v\n1\n-99995\n-99997\n-99995\n-99997\n-99995\n-99997\n");
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains(": -99997 in 'v' (3 rows), -99995 in 'v' (3 rows). Set Values To Null"), "{said:?}");
+}
+
+/// A file of mixed geometry types lands as a layer for each, and each is looked at.
+#[test]
+fn every_layer_of_a_split_file_is_looked_at() {
+    let geometry = r#"{"type":"GeometryCollection","geometries":[{"type":"Point","coordinates":[1,2]},{"type":"Polygon","coordinates":[[[4,4],[5,4],[5,5],[4,4]]]}]}"#;
+    let feature = format!(r#"{{"type":"Feature","properties":{{"v":-99997}},"geometry":{geometry}}}"#);
+    let text = format!(r#"{{"type":"FeatureCollection","features":[{feature},{feature},{feature}]}}"#);
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    s.run("layer.addDataText", &json!({"fileName": "mixed.geojson", "text": text})).unwrap();
+    let said = codes(&s, mark);
+    assert_eq!(said.len(), 2, "{said:?}");
+    for name in ["mixed points: ", "mixed polygons: "] {
+        assert!(said.iter().any(|t| t.starts_with(name) && t.contains("-99997 in 'v' (3 rows)")), "{said:?}");
+    }
+}
+
 /// Too few rows, other values nearby, a number not written as a code is, or text: no notice.
 #[test]
 fn ordinary_numbers_say_nothing() {

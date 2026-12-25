@@ -13396,7 +13396,7 @@ pub(crate) fn add_read(
         let name = ds.name.clone();
         let id = s.project.add_table(ds);
         if let Some(text) = s.project.table(id).and_then(|t| super::missing_codes::note(&t.name, &t.dataset)) {
-            s.notify(text, false);
+            s.notify_text(text, false);
         }
         return Ok(json!({"table": name, "id": id}));
     }
@@ -13421,7 +13421,7 @@ pub(crate) fn add_read(
 fn say_missing_codes(s: &mut Session, id: Option<u32>) {
     let layer = id.and_then(|id| s.map().layer(id));
     if let Some(text) = layer.and_then(|l| super::missing_codes::note(&l.name, &l.dataset)) {
-        s.notify(text, false);
+        s.notify_text(text, false);
     }
 }
 
