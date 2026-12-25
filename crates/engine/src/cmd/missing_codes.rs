@@ -63,7 +63,7 @@ pub(super) fn note(name: &str, ds: &Dataset) -> Option<NoticeText> {
     }
     (!found.is_empty()).then(|| {
         NoticeText::format(
-            "{name}: numbers that may stand for missing values count in means, sums and class breaks: {codes}. Set Values To Null turns them into null",
+            "{name}: {codes} may stand for missing values, which count in means, sums and class breaks. Set Values To Null turns them into null",
             [("name", name.to_string().into()), ("codes", NoticeText::list_capped(found))],
         )
     })
@@ -98,7 +98,7 @@ mod tests {
         }
         let said = note("wide", &ds).unwrap().english();
         assert_eq!(said.matches("-99997 in 'f?").count(), 5, "{said}");
-        assert!(said.contains("; 2 more. Set Values To Null"), "{said}");
+        assert!(said.contains("; 2 more may stand for missing values"), "{said}");
         assert!(!said.contains(&"x".repeat(40)) && !said.contains('\n'), "{said}");
     }
 }

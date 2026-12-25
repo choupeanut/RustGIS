@@ -29,7 +29,7 @@ fn a_column_of_codes_is_said_and_set_to_null() {
     assert_eq!(
         add_csv(&mut s, CBS),
         [
-            "cbs: numbers that may stand for missing values count in means, sums and class breaks: -99997 in 'population' (3 rows). Set Values To Null turns them into null"
+            "cbs: -99997 in 'population' (3 rows) may stand for missing values, which count in means, sums and class breaks. Set Values To Null turns them into null"
         ]
     );
     s.run("gp.run", &json!({"tool": "setValuesToNull", "params": {"input": "cbs", "values": "-99997"}})).unwrap();
@@ -44,7 +44,7 @@ fn two_codes_of_a_column_are_both_said() {
     let mut s = Session::new(Project::default());
     let said = add_csv(&mut s, "v\n1\n-99995\n-99997\n-99995\n-99997\n-99995\n-99997\n");
     assert_eq!(said.len(), 1, "{said:?}");
-    assert!(said[0].contains(": -99997 in 'v' (3 rows), -99995 in 'v' (3 rows). Set Values To Null"), "{said:?}");
+    assert!(said[0].contains(": -99997 in 'v' (3 rows), -99995 in 'v' (3 rows) may stand for missing values"), "{said:?}");
 }
 
 /// A file of mixed geometry types lands as a layer for each, and each is looked at.
