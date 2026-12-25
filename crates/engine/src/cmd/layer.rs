@@ -12,6 +12,7 @@ use rustgis_map::{
 use serde_json::{Value, json};
 
 use super::{b, f, field_param, need_feature_layer, need_feature_layer_or_table, need_layer, ps, uint};
+use crate::notice_text::NoticeText;
 use crate::{CmdResult, CommandSpec as C, OnACopy, Session};
 
 /// The most characters a layer's name has (`layer.rename`, once trimmed): a longer one is refused,
@@ -35,6 +36,7 @@ pub fn commands() -> Vec<C> {
             r#"{"paths"?: [JPEG photo files], "folder"?: "a folder of photos (every JPEG in it)", "name"?: "the layer (default Photos; photos join it when it exists)"}"#,
         ),
         C::new("info.fileLayers", "List Layers in File", "Home › Add › Add Data", file_layers).inputs(file_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
+            .scoped_read(crate::ScopedRead::Package)
             .read_ahead("List Layers in File", true, file_layers_prepare)
             .view()
             .params(r#"{"path": "string; for a File Geodatabase (not in the browser), the answer's items lists its feature datasets, classes, tables, network datasets and topologies as its item definitions have them, each {name, kind, dataset, path} (a feature dataset, a network dataset and a topology aren't layers to add); an ArcGIS package is unpacked (as layer.addData) and its datasets listed by their paths inside it, a file holding several layers by each of them (p30/chile.gdb/roads), with the folder it was unpacked to; for a GeoParquet (not in the browser), the answer's columns lists the nested columns it doesn't read unless asked, each {path, kind}: lists, maps and structs, and a struct's own columns (kind list, map, struct or value), which layer.addData's columns takes", "crs"?: "EPSG:… (or ENGINEERING for a model in local metres) for a CityJSON model (.city.json, a .json, or in a zip) or a CityGML model (.gml, .xml, or in a zip): it replaces the system a model file names; in a zip, it is used for a model naming none RustGIS knows (as layer.addData)", "link"?: "bool: for a file Add Data can link instead of copying (GeoPackage, GeoParquet, FlatGeobuf, Shapefile, .geojson; desktop), also say how it would take it, as link: linked (what it does without stream; for a .geojson, by its size alone, so Add Data sends the answer, as layer.addData unasked also looks at its count) and copy (whether it can be read whole); it opens the tables, up to the first read in place, so only when asked"}"#),
@@ -458,6 +460,7 @@ pub fn commands() -> Vec<C> {
         .when(need_points)
         .params(r#"{"layer"?, "field": numeric field name|null (each point's marker turned by the angle in it, in degrees; null: not turned), "counterclockwise"?: bool (the angles run counterclockwise, as in mathematics; default clockwise, as on a compass)}"#),
         C::new("layer.sizeBy", "Size by Field", "Style › Drawing", size_by).roles(&[]).effects(crate::policy::Effects::NONE)
+            .scoped_read(crate::ScopedRead::Native)
             .read_ahead("Size by Field", true, |s, p, _| Ok(size_by_ahead(s, p).into()))
         .when(need_lines_or_points)
         .params(r#"{"layer"?, "field"?: numeric field name|null (point layers: each marker sized by its value, keeping its Unique Values or Graduated Colors class's colours; Proportional Symbols: their own field only, left out or as it is, to change their sizes and values; line layers: each line's width by its value, under a single symbol or those classes, as a stream network by its Strahler order; null: the classes' own sizes or widths; left out: the mapping's field, to change its other settings), "min"?: number (the value drawn smallest; default the field's smallest, or the mapping's), "max"?: number (the value drawn largest, above min; default the field's largest, or the mapping's), "minSize"?: points (1/96 inch; the smallest marker size or line width; default 4 for points, 0.5 for lines, or the mapping's; Proportional Symbols: their own), "maxSize"?: points (1/96 inch; the largest; default 24 for points, 6 for lines, or the mapping's; Proportional Symbols: their own; at most 400), "scaling"?: "area"|"radius" (area: the marker's area grows with the value, as Proportional Symbols; radius: its size or a line's width grows in a straight line, as MapLibre's; default area for points, radius for lines, or the mapping's)} (values past min or max take the end's size; a null or non-numeric value keeps its class's size or width)"#),
@@ -928,6 +931,7 @@ pub fn commands() -> Vec<C> {
         .key("Ctrl+T")
         .when(need_feature_layer),
         C::new("table.statistics", "Column Statistics", "Data › Table", super::table_stats::run)
+            .scoped_read(crate::ScopedRead::Native)
             .read_ahead("Column Statistics", false, |s, p, _| Ok(super::table_stats::stats_ahead(s, p).into()))
             .roles(&[])
             .effects(crate::policy::Effects::NONE)
@@ -14247,6 +14251,13 @@ fn references_follow_layer(s: &mut Session, old: &str, new: &str) {
 /// Removes the layers `ids` from the active map, and legends that left them out forget them, as
 /// `layer.remove` does. Paths that delete several layers at once go through here.
 pub(crate) fn drop_layers(s: &mut Session, ids: &[u32]) {
+    drop_layers_before_rename(s, ids, None);
+}
+
+/// Only the settings notice looks ahead to a batch output's final name. Mask
+/// cleanup must run before the rename, so it cannot bind to the new geometry.
+pub(super) fn drop_layers_before_rename(s: &mut Session, ids: &[u32], rename: Option<(u32, &str)>) {
+    let settings = settings_before_removal(s, ids, rename);
     let m = s.map_mut();
     let names: Vec<String> = m.layers.iter().filter(|l| ids.contains(&l.id)).map(|l| l.name.clone()).collect();
     let removed_masks = masks_before_removal(m, ids);
@@ -14257,20 +14268,111 @@ pub(crate) fn drop_layers(s: &mut Session, ids: &[u32]) {
     for old in outgoing_rasters {
         s.settle_replaced_raster(old, "removed before it landed");
     }
-    follow_removal(s, &names, &removed_masks);
+    follow_removal(s, &names, &removed_masks, settings);
 }
 
 /// What follows the removal of the layers called `names` from the active map.
-fn follow_removal(s: &mut Session, names: &[String], removed_masks: &RemovedMasks) {
+fn follow_removal(s: &mut Session, names: &[String], removed_masks: &RemovedMasks, settings: Option<NoticeText>) {
     terrain_follows_removal(s, names);
     square_labels_follow_removal(s, names);
     layouts_follow_removal(s, names);
     pages_follow_removal(s, names);
+    if let Some(notice) = settings {
+        s.notify_text(notice, false);
+    }
     masks_follow_removal(s, names, removed_masks);
     // A legend that left it out forgets it.
     for n in names {
         legends_follow_layer(s, n, None);
     }
+}
+
+/// Run before removing layers so the first match before and after removal can be compared.
+/// Count each setting once even if both ends of a relationship or a rule were removed.
+/// A report can still find the name on another map, so the notice describes retained names only.
+fn settings_before_removal(s: &Session, ids: &[u32], rename: Option<(u32, &str)>) -> Option<NoticeText> {
+    use rustgis_map::design::{Elevation, TopologyRule};
+    use std::collections::{BTreeSet, HashMap, HashSet};
+
+    // Batch cleanup runs per file. Skip the layer index when nothing can refer to it.
+    let editing = &s.map().editing;
+    if editing.relationships.is_empty()
+        && editing.topology.is_empty()
+        && !matches!(editing.settings.elevation, Elevation::Surface(_))
+        && s.project.reports.is_empty()
+        && s.project.models.is_empty()
+        && s.project.workspaces.is_empty()
+    {
+        return None;
+    }
+    let removed: HashSet<_> = ids.iter().copied().collect();
+    // Both the elevation surface and workspace images take the first match and need
+    // it to be a raster. A vector taking its place cannot supply the pixels.
+    let mut sources = HashMap::new();
+    for l in &s.map().layers {
+        let (_, next) = sources.entry(l.name.to_ascii_lowercase()).or_insert((l, None));
+        if next.is_none() && !removed.contains(&l.id) {
+            *next = Some(l);
+        }
+    }
+    if let Some((id, name)) = rename
+        && let Some((_, next)) = sources.get_mut(&name.to_ascii_lowercase())
+        && next.is_none()
+    {
+        *next = s.map().layer(id);
+    }
+    let mut named = BTreeSet::new();
+    let mut affects = |name: &str, raster: bool| {
+        let key = name.to_ascii_lowercase();
+        if let Some(&(l, next)) = sources.get(&key)
+            && (!raster || l.is_raster())
+            && next.is_none_or(|layer| raster && !layer.is_raster())
+        {
+            named.insert(l.name.as_str());
+            true
+        } else {
+            false
+        }
+    };
+    // Visit both names even when the first matched, to include both in the notice.
+    let relations = editing.relationships.iter().filter(|r| affects(&r.origin, false) | affects(&r.destination, false)).count();
+    let rules = editing
+        .topology
+        .iter()
+        .filter(|rule| {
+            let layer = affects(rule.layer(), false);
+            if let TopologyRule::MustBeCoveredBy { by, .. } = rule {
+                return affects(by, false) || layer;
+            }
+            layer
+        })
+        .count();
+    let surface = matches!(&editing.settings.elevation, Elevation::Surface(n) if affects(n, true));
+    let reports = s.project.reports.iter().filter(|r| affects(&r.layer, false)).count();
+    let inputs: usize = s.project.models.iter().map(|model| crate::model::count_layer_inputs(model, |name| affects(name, false))).sum();
+    let images = s.project.workspaces.iter().flat_map(|w| &w.images).filter(|name| affects(name, true)).count();
+    if named.is_empty() {
+        return None;
+    }
+    let counts = [
+        (relations, "{count} relationship", "{count} relationships"),
+        (rules, "{count} topology rule", "{count} topology rules"),
+        (usize::from(surface), "{count} elevation surface", "{count} elevation surfaces"),
+        (reports, "{count} report", "{count} reports"),
+        (inputs, "{count} model input", "{count} model inputs"),
+        (images, "{count} workspace image", "{count} workspace images"),
+    ];
+    let settings = NoticeText::list(
+        counts
+            .into_iter()
+            .filter(|(n, _, _)| *n > 0)
+            .map(|(n, one, many)| NoticeText::format(if n == 1 { one } else { many }, [("count", n.to_string().into())])),
+    );
+    let layers = NoticeText::list_capped(named.into_iter().map(|n| format!("'{n}'").into()).collect());
+    Some(NoticeText::format(
+        "These settings still refer to removed layers ({layers}) — {settings}.",
+        [("layers", layers), ("settings", settings)],
+    ))
 }
 
 /// Surviving layers whose resolved polygon or raster mask source is in the removed set.
@@ -14708,6 +14810,7 @@ fn terrain_follows_removal(s: &mut Session, names: &[String]) {
 
 fn remove(s: &mut Session, p: &Value) -> CmdResult {
     let ids = layer_ids(s, p)?;
+    let settings = settings_before_removal(s, &ids, None);
     let m = s.map_mut();
     // The layer that takes the place of the topmost one removed becomes the active layer.
     let at = ids.iter().filter_map(|id| m.layer_index(*id)).min().ok_or("no such layer")?;
@@ -14722,7 +14825,7 @@ fn remove(s: &mut Session, p: &Value) -> CmdResult {
         s.settle_replaced_raster(old, "removed before it landed");
     }
     s.set_layer_selection(next.into_iter().collect(), next);
-    follow_removal(s, &names, &removed_masks);
+    follow_removal(s, &names, &removed_masks, settings);
     Ok(Value::Null)
 }
 

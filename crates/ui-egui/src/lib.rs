@@ -1740,6 +1740,8 @@ pub struct UiState {
     pub(crate) recorded_url_requests: std::collections::HashMap<u64, u64>,
     /// Inherited recording owner (`Option<u64>`) while draining a queued `UrlRequest` in `logic()`.
     pub(crate) starting_recording_gen: Option<Option<u64>>,
+    /// The recording the layer read now landing was asked in (`readjob`): its step goes to no other.
+    pub(crate) landing_read_recording: Option<Option<u64>>,
     /// Recording owner (`Option<u64>`) of the tracked `window_reads`/`table_reads` entry currently
     /// landing via `add_download`, checked by `record_step` (#5114).
     pub(crate) landing_download_recording: Option<Option<u64>>,
@@ -2052,6 +2054,7 @@ impl Default for UiState {
             recorded_downloads: std::collections::HashMap::new(),
             recorded_url_requests: std::collections::HashMap::new(),
             starting_recording_gen: None,
+            landing_read_recording: None,
             landing_download_recording: None,
             reads_opened: 0,
             window_reads: Vec::new(),
@@ -2324,6 +2327,8 @@ pub struct RustGisApp {
     /// Add Data and Load All Features read on a thread of their own (the desktop app; see
     /// [`readjob`]). Off, as for tests and the examples, they read as the command runs.
     pub reads_off_frame: bool,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    probe_background_dispatch: bool,
     /// What another shell draws around the map in place of the ribbon, the panes and the status
     /// bar (the touch interface, `rustgis-ui-touch`). `None` is the desktop interface. Dialogs
     /// and the Project menu's page are drawn either way.
@@ -2780,6 +2785,8 @@ impl RustGisApp {
             #[cfg(any(target_arch = "wasm32", test))]
             surface_reads: surfaceui::State::default(),
             reads_off_frame: false,
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            probe_background_dispatch: false,
             chrome: None,
             touch: None,
             last_run: rustgis_engine::problem_report::LastRun::NotReported,
@@ -5306,6 +5313,7 @@ impl RustGisApp {
         self.ws.task_step = 0;
         // A recording's steps name the old project's layers: it ends here, and says so.
         if let Some(steps) = self.ws.recording.take() {
+            self.report_skipped_renewals();
             let n = steps.len().to_string();
             let text =
                 crate::i18n::fmt("Recording stopped: another project opened, and its {n} steps were for the previous one.", &[("n", &n)]);
@@ -5482,6 +5490,11 @@ impl RustGisApp {
             }
             if id == "layer.repairSource" {
                 return readjob::run(self, "layer.repairSource", params);
+            }
+            // Loading a whole layer and keeping field-package rows both grow with the data.
+            if let Some(command) = ["layer.loadAll", "offline.keepRows"].into_iter().find(|command| *command == id) {
+                let params = if params.is_null() { json!({}) } else { params };
+                return readjob::run(self, command, params);
             }
             // Earth Engine computes for minutes at a time (#5550).
             if id == "ee.add" {
@@ -5697,7 +5710,17 @@ impl RustGisApp {
         if reading_a_project(self) && rustgis_engine::cmd::spec(id).is_some_and(changes_project) {
             return Err(self.refused_while_opening(id));
         }
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        if self.probe_background_dispatch {
+            return Ok(Value::Null);
+        }
         self.run_with_prepared(id, params, AppDispatch::Direct)
+    }
+
+    /// Lets the dispatch test observe the starter reached without preparing or running a job.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    fn probed_background_start(&self, command: &str) -> Option<Result<Value, String>> {
+        self.probe_background_dispatch.then(|| Ok(json!(command)))
     }
 
     /// Generic browser Identify uses the popup's asynchronous pixel reader, just as Explore does.
@@ -5711,6 +5734,10 @@ impl RustGisApp {
     }
 
     fn identify_in_popup(&mut self, params: &Value) -> Result<Value, String> {
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        if let Some(answer) = self.probed_background_start("identify") {
+            return answer;
+        }
         let mark = self.session.notice_mark();
         let ahead = rustgis_engine::cmd::reads::read_ahead(&mut self.session, "identify", params).inspect_err(|error| {
             // The last click's answer isn't this one's: it closes, as Explore's does.
@@ -5748,6 +5775,10 @@ impl RustGisApp {
         params: Value,
         start: impl FnOnce(&mut Self, &'static str, Value) -> rustgis_engine::CmdResult,
     ) -> rustgis_engine::CmdResult {
+        #[cfg(test)]
+        if let Some(answer) = self.probed_background_start(command) {
+            return answer;
+        }
         let mark = self.session.begin_background_start(command, &params);
         let result = start(self, command, params);
         if let Err(error) = &result {
@@ -6097,8 +6128,11 @@ impl RustGisApp {
                 }
                 self.record_step(id, &replay, active);
             } else if id == "ee.renew" && self.ws.recording.is_some() {
-                let replay = r.as_ref().map_or_else(|_| params.clone(), |answer| self.recorded_ee_renew_params(&params, answer));
-                self.record_step(id, &replay, active);
+                if let Ok(answer) = &r
+                    && let Some(replay) = self.recorded_ee_renew_params(&params, answer)
+                {
+                    self.record_step(id, &replay, active);
+                }
             } else {
                 self.record_step(id, &params, active);
             }
@@ -6116,36 +6150,53 @@ impl RustGisApp {
         r
     }
 
-    /// Parameters recorded for `ee.renew`: when none of `name`, `index` or `id` was given, names
-    /// the tile layer that was renewed (by its catalog `id` when it has one, else its `name`), so
-    /// replaying the task renews that layer rather than whichever is selected then.
-    fn recorded_ee_renew_params(&mut self, params: &Value, answer: &Value) -> Value {
-        if ["name", "index", "id"].iter().any(|key| params.get(*key).is_some_and(|v| !v.is_null())) {
-            return params.clone();
+    /// The first skip was reported immediately so the user could rename the layer and retry.
+    /// Count further skips only when the recording really ends, including on project replacement.
+    fn report_skipped_renewals(&mut self) {
+        let n = std::mem::take(&mut self.ws.recording_skipped_renewals);
+        if n > 1 {
+            self.session.notify(
+                crate::i18n::fmt(
+                    "Recording skipped {n} Earth Engine renewals because the requested layers could not be identified uniquely.",
+                    &[("n", &n.to_string())],
+                ),
+                false,
+            );
         }
-        let mut replay = if params.is_null() { json!({}) } else { params.clone() };
-        let Some(object) = replay.as_object_mut() else {
-            return replay;
-        };
-        let index = answer.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok());
-        let tile = index.and_then(|i| self.session.map().tiles.get(i));
-        if let Some(tile) = tile
-            && !tile.id.is_empty()
+    }
+
+    /// Record the layer that actually received the map. Even an explicit index can be
+    /// stale after a reorder while Earth Engine was making the map.
+    fn recorded_ee_renew_params(&mut self, params: &Value, answer: &Value) -> Option<Value> {
+        let tiles = &self.session.map().tiles;
+        let index = usize::try_from(answer.get("index")?.as_u64()?).ok()?;
+        let tile = tiles.get(index)?;
+        // Keep a positional request positional, even when another layer has the same name.
+        if params
+            .get("index")
+            .is_some_and(|v| v.is_number() || v.as_str().is_some_and(|n| n.trim().parse::<f64>().is_ok_and(f64::is_finite)))
         {
-            object.insert("id".into(), json!(tile.id));
-        } else if let Some(name) = answer.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()) {
-            let shared = self.session.map().tiles.iter().filter(|t| t.name.eq_ignore_ascii_case(name)).count() > 1;
-            if shared && !self.ws.recording_shared_said.contains(&name.to_string()) {
-                let text = crate::i18n::fmt(
-                    "Two layers are named {name}: the step names it, so it replays on the first of them. Rename one to tell them apart.",
-                    &[("name", name)],
-                );
-                self.session.notify(text, false);
-                self.ws.recording_shared_said.push(name.to_string());
-            }
-            object.insert("name".into(), json!(name));
+            return Some(json!({"index": index}));
         }
-        replay
+        // Follow the engine's name-before-ID precedence. Only an implicit selection may
+        // switch between ID and name: a saved task can run in a different project.
+        let by_name = params.get("name").is_some_and(Value::is_string);
+        let by_id = !by_name && params.get("id").is_some_and(Value::is_string);
+        if !by_name && !tile.id.is_empty() && tiles.iter().filter(|t| t.id == tile.id).count() == 1 {
+            return Some(json!({"id": tile.id}));
+        }
+        let name = &tile.name;
+        if !by_id && !name.is_empty() && name.trim() == name && tiles.iter().filter(|t| t.name.eq_ignore_ascii_case(name)).count() == 1 {
+            return Some(json!({"name": name}));
+        }
+        self.ws.recording_skipped_renewals = self.ws.recording_skipped_renewals.saturating_add(1);
+        if self.ws.recording_skipped_renewals == 1 {
+            self.session.notify(
+                tl!("Renewal wasn't recorded because the layer could not be identified uniquely. Renew it by a unique name or index."),
+                false,
+            );
+        }
+        None
     }
 
     /// The name of the active layer, when command `id` would act on it for want of a `layer`
@@ -6339,8 +6390,10 @@ impl RustGisApp {
     }
 
     /// Active recording generation (`ws.recording_gen`), or `None` when not recording.
-    fn current_recording_gen(&self) -> Option<u64> {
-        self.ws.recording.is_some().then_some(self.ws.recording_gen)
+    /// `None` too while a read asked for outside this recording lands: its step isn't the recording's.
+    pub(crate) fn current_recording_gen(&self) -> Option<u64> {
+        let active = self.ws.recording.is_some().then_some(self.ws.recording_gen);
+        active.filter(|_| self.ui.landing_read_recording.is_none_or(|asked_in| asked_in == active))
     }
 
     /// Whether `id` with `params` will append a step to an active task recording when it succeeds.
@@ -6427,7 +6480,7 @@ impl RustGisApp {
     /// made. Keep the skip rules aligned with `records_command` (desktop Stop Recording guard).
     /// `active` is the active layer's name from [`Self::layer_acted_on`], read before it ran.
     fn record_step(&mut self, id: &str, params: &Value, active: Option<(String, bool)>) {
-        if self.ws.recording.is_none() {
+        if self.current_recording_gen().is_none() {
             return;
         }
         // A tool run in the background is applied by `gp.finish`, whose run id means nothing to a
@@ -8202,6 +8255,10 @@ impl RustGisApp {
             // Record Task: starts recording, or stops and makes the task (named `name`, else
             // "Recorded Task"). Says whether it is recording and how many steps it has.
             "ui.taskRecord" => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.ws.recording.is_none() && crate::readjob::earth_engine_pending(self) {
+                    return Err(tl!("Wait for the Earth Engine request to finish before starting a recording.").into());
+                }
                 if self.ws.recording.is_some() {
                     #[cfg(not(target_arch = "wasm32"))]
                     let running = crate::exportjob::recorded_running_name(self)
@@ -8223,6 +8280,7 @@ impl RustGisApp {
                         self.ws.recording_full = false;
                         self.ws.recording_undo_said = false;
                         self.ws.recording_shared_said.clear();
+                        self.ws.recording_skipped_renewals = 0;
                         self.ws.recording_key_said = false;
                         self.ws.recording_paste_said = false;
                         self.ws.recording_feature_paste_said = false;
@@ -8230,6 +8288,7 @@ impl RustGisApp {
                         return Ok(json!({"recording": true, "steps": 0}));
                     }
                     Some(steps) if steps.is_empty() => {
+                        self.report_skipped_renewals();
                         self.session.notify(tl!("Nothing was recorded, so no task was made."), false);
                         return Ok(json!({"recording": false, "steps": 0}));
                     }
@@ -8245,6 +8304,7 @@ impl RustGisApp {
                                 return Err(e);
                             }
                         };
+                        self.report_skipped_renewals();
                         if let Some(task) = r.get("task").and_then(Value::as_str) {
                             self.ws.task = task.to_string();
                             self.ws.task_step = 0;
@@ -12540,7 +12600,7 @@ const DEFAULTS_TO_ACTIVE_LAYER: &[&str] = &[
 #[cfg(test)]
 mod record_tests {
     use super::{DEFAULTS_TO_ACTIVE_LAYER, RustGisApp};
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     /// A step never keeps a handle to what this session read or worked out (`ran`): replayed
     /// later, the handle finds nothing. Every registered command that takes one either drops it
@@ -12645,8 +12705,7 @@ mod record_tests {
         assert_eq!(layers, [Some(&json!(dem.1)), None]);
     }
 
-    /// Recording a parameterless `ee.renew` step pins the renewed tile layer (by catalog id when
-    /// it has one, else by name), while explicit targets stay unchanged.
+    /// Only a renewal without an explicit index needs a unique catalog ID or name.
     #[test]
     fn an_ee_renew_step_names_the_tile_it_renewed() {
         let mut app = RustGisApp::with_sample();
@@ -12669,15 +12728,29 @@ mod record_tests {
         app.session.map_mut().tiles = vec![first, second, duplicate];
         app.ws.recording = Some(Vec::new());
 
-        let with_id = app.recorded_ee_renew_params(&json!({}), &json!({"index": 0, "name": "SRTM"}));
-        assert_eq!(with_id, json!({"id": "cat-srtm"}));
-
-        let by_name = app.recorded_ee_renew_params(&serde_json::Value::Null, &json!({"index": 1, "name": "NDVI"}));
-        assert_eq!(by_name, json!({"name": "NDVI"}));
-        assert!(app.session.notices.iter().any(|n| n.text.contains("Two layers are named NDVI")), "{:?}", app.session.notices);
-
-        let explicit = app.recorded_ee_renew_params(&json!({"index": 1}), &json!({"index": 1, "name": "NDVI"}));
-        assert_eq!(explicit, json!({"index": 1}));
+        let first = json!({"index": 0});
+        assert_eq!(app.recorded_ee_renew_params(&Value::Null, &first), Some(json!({"id": "cat-srtm"})));
+        let named = json!({"name": "SRTM"});
+        let catalog = json!({"id": "cat-srtm"});
+        assert_eq!(app.recorded_ee_renew_params(&named, &first), Some(named.clone()));
+        assert_eq!(app.recorded_ee_renew_params(&json!({"name": "srtm", "id": "other"}), &first), Some(named));
+        assert_eq!(app.recorded_ee_renew_params(&catalog, &first), Some(catalog.clone()));
+        app.session.map_mut().tiles[1].id = "cat-srtm".into();
+        assert_eq!(app.recorded_ee_renew_params(&Value::Null, &first), Some(json!({"name": "SRTM"})));
+        let moved = json!({"index": 1});
+        assert_eq!(app.recorded_ee_renew_params(&first, &first), Some(first.clone()));
+        assert_eq!(app.recorded_ee_renew_params(&first, &moved), Some(moved.clone()));
+        // A requested ID that became ambiguous while the request ran must not turn into a name.
+        assert_eq!(app.recorded_ee_renew_params(&catalog, &first), None);
+        // One warning across all layers, but all four skipped steps count.
+        for _ in 0..2 {
+            assert_eq!(app.recorded_ee_renew_params(&Value::Null, &json!({"index": 1})), None);
+        }
+        assert_eq!(app.recorded_ee_renew_params(&Value::Null, &json!({"index": 2})), None);
+        assert_eq!(app.session.notices.iter().filter(|n| n.text.contains("Renewal wasn't recorded")).count(), 1);
+        app.run_by_user("ui.taskRecord", Value::Null).unwrap();
+        assert_eq!(app.session.notices.iter().filter(|n| n.text.contains("skipped 4 Earth Engine renewals")).count(), 1);
+        assert_eq!(app.ws.recording_skipped_renewals, 0);
     }
 
     /// A data cube's trend or summary records the active layer only when nothing else names its
