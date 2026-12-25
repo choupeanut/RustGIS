@@ -9141,6 +9141,7 @@ impl RustGisApp {
                         });
                     };
                     self.dialogs.renamed_instance = Some(instance);
+                    self.dialogs.a = name.clone();
                     self.dialogs.text = name;
                 }
             }
