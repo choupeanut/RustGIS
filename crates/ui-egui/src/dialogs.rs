@@ -419,7 +419,7 @@ impl Dialogs {
         if !self.field_map.as_ref().is_some_and(|owner| owner.holds(s)) {
             return Err(tl!("The active project or map changed; reopen the dialog for the intended group.").into());
         }
-        let gone = || tl!("The group is no longer in the map; reopen the dialog for the intended group.").into();
+        let gone = || tl!("The group was removed from the map; reopen the dialog for the intended group.").into();
         self.group_in_view(s, which).ok_or_else(gone)
     }
 
@@ -5225,7 +5225,7 @@ mod tests {
             ("renameGroup", "active project or map changed", duplicate_map),
             ("renameServiceGroup", "active project or map changed", duplicate_map),
             // Undo gives the group's id to the next group made.
-            ("renameGroup", "no longer in the map", |h| {
+            ("renameGroup", "removed from the map", |h| {
                 let id = h.state().session.map().groups.last().unwrap().id;
                 h.state_mut().run("edit.undo", json!({})).unwrap();
                 h.run_steps(2);
