@@ -44,8 +44,12 @@ impl MapOwner {
 
     /// Whether `s` still has that project open with that map in view (a moved map is the same one).
     pub(crate) fn holds(&self, s: &Session) -> bool {
-        let map = s.map();
-        self.in_project(s) && self.map.0 == map.instance_id() && self.map.1 == map.name
+        self.in_view(s) && self.map.1 == s.map().name
+    }
+
+    /// Whether `s` still has that project open with that map in view, renamed or not.
+    pub(crate) fn in_view(&self, s: &Session) -> bool {
+        self.in_project(s) && self.map.0 == s.map().instance_id()
     }
 }
 
@@ -73,6 +77,8 @@ pub struct Dialogs {
     /// The map or layout Rename Map or Rename Layout was opened on, by its live instance id, which
     /// another project's "Map" or "Layout" doesn't have.
     pub(crate) renamed_instance: Option<u64>,
+    /// The map's group identities as Rename Group or Rename Service Group opened.
+    pub(crate) opened_groups: std::collections::BTreeMap<u32, u64>,
     pub geometry: Option<crate::geometrycalc::Form>,
     /// Layout Wizard: what it has asked so far (#2850).
     pub publication: Option<crate::publicationwizard::Draft>,
@@ -394,7 +400,9 @@ impl Dialogs {
         let Some((id, instance)) = self.field_layer else {
             return Ok(p);
         };
-        if !self.field_map.as_ref().is_some_and(|owner| owner.holds(s)) {
+        // Rename Layer outlasts a rename of its map; the other dialogs don't.
+        let renaming = self.open == Some("renameLayer");
+        if !self.field_map.as_ref().is_some_and(|owner| if renaming { owner.in_view(s) } else { owner.holds(s) }) {
             return Err(tl!("The active project or map changed; reopen the dialog for the intended layer.").into());
         }
         if s.map().layer(id).is_none_or(|l| l.instance_id() != instance) {
@@ -410,13 +418,14 @@ impl Dialogs {
         let id = self.layer.parse().ok()?;
         let map = s.map();
         let has = if which == "renameGroup" { map.group(id).is_some() } else { map.service_groups.iter().any(|g| g.id == id) };
-        has.then_some(id)
+        // Not another group that has the id now.
+        (has && map.group_instances().get(&id) == self.opened_groups.get(&id)).then_some(id)
     }
 
     /// The group Rename Group or Rename Service Group acts on; refused once its map or the group
     /// is gone, so another one with its id isn't renamed.
     fn on_group(&self, s: &Session, which: &str) -> Result<u32, String> {
-        if !self.field_map.as_ref().is_some_and(|owner| owner.holds(s)) {
+        if !self.field_map.as_ref().is_some_and(|owner| owner.in_view(s)) {
             return Err(tl!("The active project or map changed; reopen the dialog for the intended group.").into());
         }
         let gone = || tl!("The group was removed from the map; reopen the dialog for the intended group.").into();
@@ -569,7 +578,10 @@ impl Dialogs {
             }
             "renameLayer" => self.text = active.map(|l| l.name.clone()).unwrap_or_default(),
             // The Layers pane puts the group's id in `layer` next; it is an id of this map's.
-            "renameGroup" | "renameServiceGroup" => self.field_map = Some(MapOwner::of(s)),
+            "renameGroup" | "renameServiceGroup" => {
+                self.field_map = Some(MapOwner::of(s));
+                self.opened_groups.clone_from(s.map().group_instances());
+            }
             // A file name can't hold a folder separator, which a project name may.
             "saveProject" => self.text = format!("{}.rgis", s.project.name.replace(['/', '\\'], "-")),
             "exportLayer" => {
@@ -680,14 +692,6 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
     record_focus_at_pass_start(ctx);
     crate::crsexplorer::show_for(app, ctx, explorer_center(app.session.map()));
     let Some(which) = app.dialogs.open else { return };
-    // Undo gives a removed group's id to the next one made: once the group is gone from its map,
-    // the Rename dialog lets go of it.
-    if matches!(which, "renameGroup" | "renameServiceGroup")
-        && app.dialogs.field_map.as_ref().is_some_and(|owner| owner.holds(&app.session))
-        && app.dialogs.group_in_view(&app.session, which).is_none()
-    {
-        app.dialogs.layer.clear();
-    }
     if which == "calculateGeometry" {
         crate::geometrycalc::show(app, ctx);
         return;
@@ -1304,23 +1308,27 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
             }
             "saveProject" => close = save_project(app, ui),
             // `a` is the map's or layout's name as the dialog opened; an empty or unchanged name
-            // just closes.
+            // just closes, while the map or layout is still there.
             "renameMap" | "renameLayout" => {
                 name_box(app, ui, tl!("Name"));
                 close = buttons(app, ui, "Rename", |app| {
                     let new = app.dialogs.text.trim().to_string();
-                    if new.is_empty() || new == app.dialogs.a {
-                        return Ok(());
-                    }
+                    let kept = new.is_empty() || new == app.dialogs.a;
                     let (project, opened_on) = (&app.session.project, app.dialogs.renamed_instance);
                     let r = if which == "renameMap" {
                         let gone = tl!("The map is no longer in the project; reopen the dialog for the intended map.");
                         let map = project.maps.iter().find(|m| Some(m.instance_id()) == opened_on).ok_or(gone)?;
+                        if kept {
+                            return Ok(());
+                        }
                         let name = map.name.clone();
                         app.run("map.rename", json!({"map": name, "name": new}))
                     } else {
                         let gone = tl!("The layout is no longer in the project; reopen the dialog for the intended layout.");
                         let at = project.layouts.iter().position(|l| Some(l.instance_id()) == opened_on).ok_or(gone)?;
+                        if kept {
+                            return Ok(());
+                        }
                         app.run("layout.rename", json!({"layout": at, "newName": new}))
                     };
                     r.map(|_| ())
@@ -5184,6 +5192,29 @@ mod tests {
         }
     }
 
+    /// Renaming the map while a layer's or group's Rename dialog is open leaves it the same map.
+    #[test]
+    fn rename_layer_and_group_outlast_a_map_rename() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        for which in ["renameLayer", "renameGroup", "renameServiceGroup"] {
+            let mut app = RustGisApp::with_sample();
+            app.run("layer.select", json!({"layer": "Cities"})).unwrap();
+            let old = open_rename_for_tests(&mut app, which);
+            app.dialogs.text = "Trail".into();
+            let mut h = app_harness(app);
+            h.run_steps(3);
+            let map = h.state().session.map().name.clone();
+            h.state_mut().run("map.rename", json!({"map": map, "name": "Elsewhere"})).unwrap();
+            h.run_steps(2);
+            h.get_by_role_and_label(Role::Button, "Rename").click();
+            h.run_steps(2);
+            assert_eq!(h.state().dialogs.open, None, "{which}: {:?}", h.state().dialogs.error);
+            let names = every_name(&h.state().session);
+            assert!(names.iter().any(|n| n == "Trail") && !names.contains(&old), "{which}: {names:?}");
+        }
+    }
+
     /// The name of every layout, map, layer, group and service group in the project.
     fn every_name(s: &Session) -> Vec<String> {
         let mut names: Vec<String> = s.project.layouts.iter().map(|l| l.name.clone()).collect();
@@ -5227,13 +5258,16 @@ mod tests {
             // Undo gives the group's id to the next group made.
             ("renameGroup", "removed from the map", |h| {
                 let id = h.state().session.map().groups.last().unwrap().id;
+                // No draw in between: the dialog never sees the group gone.
                 h.state_mut().run("edit.undo", json!({})).unwrap();
-                h.run_steps(2);
                 h.state_mut().run("group.add", json!({"name": "Land"})).unwrap();
                 assert_eq!(h.state().session.map().groups.last().unwrap().id, id);
             }),
         ];
-        for (which, why, meanwhile) in cases {
+        // Rename Map and Rename Layout close on the name they opened with, but not once their
+        // target is gone.
+        let unchanged = cases.iter().filter(|c| matches!(c.0, "renameMap" | "renameLayout")).map(|c| (*c, false));
+        for ((which, why, meanwhile), retype) in cases.iter().map(|c| (*c, true)).chain(unchanged) {
             let mut app = RustGisApp::with_sample();
             if which == "renameMap" {
                 app.session.run("project.new", &json!({})).unwrap();
@@ -5241,7 +5275,9 @@ mod tests {
                 app.run("layer.select", json!({"layer": "Cities"})).unwrap();
             }
             open_rename_for_tests(&mut app, which);
-            app.dialogs.text = "Trail".into();
+            if retype {
+                app.dialogs.text = "Trail".into();
+            }
             let mut h = app_harness(app);
             h.run_steps(3);
             meanwhile(&mut h);
