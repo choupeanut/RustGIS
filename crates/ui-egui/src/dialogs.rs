@@ -412,24 +412,27 @@ impl Dialogs {
         Ok(p)
     }
 
-    /// The group (`which` is `renameGroup`) or service group a Rename dialog was opened on, while
-    /// the map in view has it.
-    fn group_in_view(&self, s: &Session, which: &str) -> Option<u32> {
+    /// The group (`!is_service`) or service group a Rename dialog was opened on, while the map in
+    /// view has it.
+    fn group_in_view(&self, s: &Session, is_service: bool) -> Option<u32> {
         let id = self.layer.parse().ok()?;
         let map = s.map();
-        let has = if which == "renameGroup" { map.group(id).is_some() } else { map.service_groups.iter().any(|g| g.id == id) };
+        let has = if is_service { map.service_groups.iter().any(|g| g.id == id) } else { map.group(id).is_some() };
         // Not another group that has the id now.
         (has && map.group_instances().get(&id) == self.opened_groups.get(&id)).then_some(id)
     }
 
     /// The group Rename Group or Rename Service Group acts on; refused once its map or the group
-    /// is gone, so another one with its id isn't renamed.
-    fn on_group(&self, s: &Session, which: &str) -> Result<u32, String> {
+    /// is gone, or when opened without a group, so another one with its id isn't renamed.
+    fn on_group(&self, s: &Session, is_service: bool) -> Result<u32, String> {
+        if self.layer.parse::<u32>().is_err() {
+            return Err(tl!("No group was chosen; reopen the dialog from the Layers pane.").into());
+        }
         if !self.field_map.as_ref().is_some_and(|owner| owner.in_view(s)) {
             return Err(tl!("The active project or map changed; reopen the dialog for the intended group.").into());
         }
         let gone = || tl!("The group was removed from the map; reopen the dialog for the intended group.").into();
-        self.group_in_view(s, which).ok_or_else(gone)
+        self.group_in_view(s, is_service).ok_or_else(gone)
     }
 
     /// Opens a dialog on the current selection, capturing the target of CRS changes.
@@ -577,8 +580,9 @@ impl Dialogs {
                 self.a = active.and_then(|l| calculation_fields(&l.dataset).last()).map(|f| f.name.clone()).unwrap_or_default()
             }
             "renameLayer" => self.text = active.map(|l| l.name.clone()).unwrap_or_default(),
-            // The Layers pane puts the group's id in `layer` next; it is an id of this map's.
+            // Not the active layer's name: the Layers pane puts the group's id in `layer` next.
             "renameGroup" | "renameServiceGroup" => {
+                self.layer.clear();
                 self.field_map = Some(MapOwner::of(s));
                 self.opened_groups.clone_from(s.map().group_instances());
             }
@@ -1307,26 +1311,25 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                 });
             }
             "saveProject" => close = save_project(app, ui),
-            // `a` is the map's or layout's name as the dialog opened; an empty or unchanged name
-            // just closes, while the map or layout is still there.
+            // An empty or unchanged name just closes, while the map or layout is still there.
             "renameMap" | "renameLayout" => {
                 name_box(app, ui, tl!("Name"));
                 close = buttons(app, ui, "Rename", |app| {
                     let new = app.dialogs.text.trim().to_string();
-                    let kept = new.is_empty() || new == app.dialogs.a;
                     let (project, opened_on) = (&app.session.project, app.dialogs.renamed_instance);
                     let r = if which == "renameMap" {
                         let gone = tl!("The map is no longer in the project; reopen the dialog for the intended map.");
                         let map = project.maps.iter().find(|m| Some(m.instance_id()) == opened_on).ok_or(gone)?;
-                        if kept {
+                        if new.is_empty() || new == map.name {
                             return Ok(());
                         }
                         let name = map.name.clone();
                         app.run("map.rename", json!({"map": name, "name": new}))
                     } else {
                         let gone = tl!("The layout is no longer in the project; reopen the dialog for the intended layout.");
-                        let at = project.layouts.iter().position(|l| Some(l.instance_id()) == opened_on).ok_or(gone)?;
-                        if kept {
+                        let (at, layout) =
+                            project.layouts.iter().enumerate().find(|(_, l)| Some(l.instance_id()) == opened_on).ok_or(gone)?;
+                        if new.is_empty() || new == layout.name {
                             return Ok(());
                         }
                         app.run("layout.rename", json!({"layout": at, "newName": new}))
@@ -1335,10 +1338,11 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                 });
             }
             "renameServiceGroup" | "renameGroup" => {
+                let is_service = which == "renameServiceGroup";
                 name_box(app, ui, tl!("Name"));
                 close = buttons(app, ui, "Rename", |app| {
-                    let group = app.dialogs.on_group(&app.session, which)?;
-                    let command = if which == "renameGroup" { "group.set" } else { "service.group" };
+                    let group = app.dialogs.on_group(&app.session, is_service)?;
+                    let command = if is_service { "service.group" } else { "group.set" };
                     app.run(command, json!({"group": group, "name": app.dialogs.text})).map(|_| ())
                 });
             }
@@ -5290,6 +5294,53 @@ mod tests {
             assert_eq!(h.state().dialogs.open, Some(which), "{which}: {why}");
             assert_eq!(every_name(&h.state().session), before, "{which}: {why}");
         }
+    }
+
+    /// If the map or layout was renamed while its Rename dialog was open, submitting the original
+    /// name renames it back instead of treating the name as unchanged.
+    #[test]
+    fn rename_map_and_layout_compare_with_current_name() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        for which in ["renameMap", "renameLayout"] {
+            let mut app = RustGisApp::with_sample();
+            let old = open_rename_for_tests(&mut app, which);
+            let mut h = app_harness(app);
+            h.run_steps(3);
+            if which == "renameMap" {
+                h.state_mut().run("map.rename", json!({"map": old, "name": "Elsewhere"})).unwrap();
+            } else {
+                h.state_mut().run("layout.rename", json!({"layout": old, "newName": "Elsewhere"})).unwrap();
+            }
+            h.run_steps(2);
+            h.get_by_role_and_label(Role::Button, "Rename").click();
+            h.run_steps(2);
+            assert_eq!(h.state().dialogs.open, None, "{which}: {:?}", h.state().dialogs.error);
+            assert_eq!(renamed_for_tests(h.state(), which), old, "{which}");
+        }
+    }
+
+    /// Opening `renameGroup` directly via `ui.dialog` without choosing a group refuses instead of
+    /// parsing a numeric active layer name as a group id.
+    #[test]
+    fn rename_group_without_target_does_not_parse_layer_name() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let mut app = RustGisApp::with_sample();
+        app.run("group.add", json!({"name": "Water", "layers": ["Rivers"]})).unwrap();
+        let group_id = app.session.map().groups.last().unwrap().id;
+        app.run("layer.select", json!({"layer": "Cities"})).unwrap();
+        app.run("layer.rename", json!({"name": group_id.to_string()})).unwrap();
+        app.run("ui.dialog", json!({"name": "renameGroup"})).unwrap();
+        app.dialogs.text = "Hijacked".into();
+        let mut h = app_harness(app);
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::Button, "Rename").click();
+        h.run_steps(2);
+        let error = h.state().dialogs.error.clone().unwrap_or_default();
+        assert!(error.contains("No group was chosen"), "{error:?}");
+        assert_eq!(h.state().dialogs.open, Some("renameGroup"));
+        assert_eq!(h.state().session.map().group(group_id).unwrap().name, "Water");
     }
 
     /// A Rename dialog opens with the name selected, as Save Project As does: typing replaces it,
