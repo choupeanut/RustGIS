@@ -76,6 +76,17 @@ table is in use the arrow keys don't pan, turn or tilt the map or nudge a layout
 scroll the map or layout and they do again. While you type in a cell or in **Filter rows…**, the
 keys are the text box's. A shortcut you give an arrow key or Enter still runs its command.
 
+While you type in a cell, **Tab** keeps the value and opens the next cell to the right, and
+**Shift+Tab** the next one to the left, with its value selected so that typing replaces it. They go
+by the columns as shown, passing over **Feature ID**, pictures and a column whose name is also
+another's. At the end of the row the editor closes and the outline stays on the cell. If the value
+can't be saved (letters in a number column, say), it says why and the editor stays where it is until
+you correct it or press Escape. A row the value moves in a sorted table is scrolled to; one the
+filter now hides ends the editing. On the desktop, a standalone table's values are saved in the
+background: one typed while the last is still being saved isn't written, it says so, and Tab leaves
+the editor on its cell with it, to press Tab or Enter again once the save has finished. A value
+refused only as it is saved (by a data rule, say) is said after the editor has moved on.
+
 **Detach**, at the end of the table's toolbar, moves the table to a window of its own, for a
 second monitor: a system window on the desktop, a window inside the app in the browser. There it
 fills the window rather than a strip under the map, with the same layer or table, sorting, filter,
@@ -1662,21 +1673,38 @@ instead.
 
 **Hot Spot Analysis (Getis-Ord Gi\*)** (`getisOrdGiStar`) finds where high or low values of a
 numeric field cluster among the points of a point layer. For each point it adds up the point's
-value and those of its nearest `neighbors` other points (8 by default), and compares that sum with
-the sum of that many values drawn at random from the whole layer (Ord and Getis, 1995, with equal
-weights). The output is a copy of the analyzed rows (all of them, or only the selected ones), in
+value and those of the points it is compared with, and compares that sum with the sum of that many
+values drawn at random from the whole layer (Ord and Getis, 1995, with equal weights). With
+**Neighborhood** set to *Nearest points* (the default) those are its nearest `neighbors` other
+points (8 by default); with *Distance band*, every other point within **Distance**, in **Distance
+Units** (kilometers by default), one exactly that far included. The output is a copy of the analyzed rows (all of them, or only the selected ones), in
 the same order, with four new fields: `gi_z`, the z-score (positive where high values cluster); `gi_p`, its two-sided p-value;
 `gi_bin`, from -3 (cold, 99% confidence) to 3 (hot, 99% confidence), 0 where nothing stands out;
 and `gi_neighbors`, the number of other points compared. A bin is 3, 2 or 1 for a p-value up to
 0.01, 0.05 or 0.10. With **Correct for Multiple Testing (FDR)** on (the default), the bins use
 Benjamini-Hochberg-adjusted p-values over all the points analyzed; `gi_p` is always the unadjusted
-one. A layer needs at least two more points than `neighbors`, and a field that is the same for
-every point can't be analyzed. With a selection, only the selected points are analyzed, and the output holds just those.
+one. A layer needs at least two more points than `neighbors` (three points for a distance band),
+and a field that is the same for every point can't be analyzed. With a selection, only the selected points are analyzed, and the output holds just those.
+
+With a distance band, `gi_neighbors` differs from point to point. A point with no other point in
+its band has no one to be compared with, and a point with every point in its band has a statistic
+that is 0/0: each is kept with empty `gi_z`, `gi_p` and `gi_bin` (its `gi_neighbors` says how many
+were in its band) and counted in the notice below, and the multiple-testing adjustment covers only
+the points that have a score. If no point has one, the run stops and says so: use a distance that
+reaches some points but not all. In a script, on the command line or in the browser, a band so wide
+that the lookups of all the points add up to more than the computer takes (each point reaching
+about as many points as there are) is refused with that advice; the desktop app runs it from the
+Tools pane with progress and Cancel instead. Either way, a distance near the spacing of the points
+works better than one near the extent of the layer. Nothing is kept for each point's band, so a
+wide band costs time, not memory.
 
 Of equally distant neighbors the first in the layer is taken. On a longitude/latitude layer
 neighbors are ranked by an approximate flat distance, with east-west differences scaled by the
 cosine of each point's latitude, which the run's message says; the points of a layer in a local
-projected system (a UTM zone, a national grid) are ranked in its own plane. Web Mercator and the
+projected system (a UTM zone, a national grid) are ranked in its own plane. A distance band is
+measured the same way: flat in the layer's own unit in a projected system (feet are converted),
+and on longitude/latitude from a degree of latitude of 111.195 km and the same cosine, so a point
+near the edge of a band can fall on either side of it. Web Mercator and the
 other world projections are worked on in longitude/latitude.
 
 On a longitude/latitude layer, points spanning more than 180 degrees of longitude are refused:
@@ -2234,7 +2262,7 @@ click them on the map:
 | Geostatistical Wizard | An IDW surface from feature values, using 12 nearest neighbours by default |
 | Network Analysis | The shortest (or cheapest, by a cost field) route over a line layer |
 | Neighborhood Explorer | What lies within a distance of a point, with sums of numeric fields |
-| Simulation | Random points in polygons (a fixed number, or from a field × rate), spread in the layer's own coordinates when it is held in a projected system, else in longitude/latitude (then held in the project's coordinate system when it has one, other than a geocentric one; a polygon with a place that can't be given in longitude/latitude gets no points, and a notice counts them). The same notice counts a feature that points are asked for in and that has no geometry, or is a point or line. A polygon gets at most 100,000 points, and at most 200 random tries for each point; with a fixed number, all the polygons also share 50 million tries, used in row order. So a polygon that fills little of its extent, such as a thin one or one whose parts lie far apart, can get fewer points than asked for (in the sample's Countries, Fiji, with parts on both sides of 180°, gets 46 of the default 100), and so can any polygon after the shared tries are used up. A notice counts these polygons, and those whose field asks for more than 100,000, as the loss [`dropped.over-limit`](loss-codes.md#dropped.over-limit). A fixed number above 100,000 is capped there, with a plain notice |
+| Simulation | Random points in polygons (a fixed number, or from a field × rate), spread in the layer's own coordinates when it is held in a projected system, else in longitude/latitude (then held in the project's coordinate system when it has one, other than a geocentric one; a polygon with a place that can't be given in longitude/latitude gets no points, and a notice counts them). The same notice counts a feature that points are asked for in and that has no geometry, or is a point or line. A polygon gets at most 100,000 points, and at most 200 random tries for each point; with a fixed number, all the polygons also share 50 million tries, used in row order. So a polygon that fills little of its extent, such as a thin one or one whose parts lie far apart, can get fewer points than asked for (in the sample's Countries, Fiji, with parts on both sides of 180°, gets 46 of the default 100), and so can any polygon after the shared tries are used up. A notice counts these polygons, and those whose field asks for more than 100,000, as the loss [`dropped.over-limit`](loss-codes.md#dropped.over-limit). A fixed number above 100,000 is capped there, with a plain notice. On the desktop the points are made in the background with progress and **Cancel**; when another project or map is opened, or the project's coordinate system or the layer (its name, rows, fields, selection, definition query or coordinate system) changes meanwhile, none are added and the run says to ask again, as it does when a datum grid arrives between the conversion of the polygons to longitude/latitude and that of the points back |
 | Data Engineering | Counts, nulls, distinct values, min, max and mean of every field |
 | Exploratory Analysis | Histograms and correlations of numeric fields |
 | Embeddings | The features most like the selected one, by their numeric attributes |
@@ -2497,7 +2525,7 @@ too, so a file that opened earlier in the session can be refused later.
 | `threadScratchBytes`: working memory a tool's threads take together, beyond one thread's | 256 MiB | a sixteenth of memory, on top of the quarter | 4 GiB |
 | `undoBytes`: estimated Undo and Redo step records, allocation keys, copied payloads such as embedded pictures, and the feature and raster data the steps alone retain | 256 MiB | the bytes themselves | 4 GiB |
 | `projectBytes`: the largest project file saved or opened (see [Projects](workspace.md#projects)) | 512 MiB | 3 bytes for each byte of the file (about 1.3 GiB for every 16 GB) | 4 GiB |
-| `fileBytes`: the largest file read into memory whole (CityGML, CityJSON, zips, DXF, GeoJSON not read in place, and the like; KML, KMZ, LandXML, RSS, Atom and GeoRSS stay at 256 MiB, as does every file on a phone; see [Data formats](data-formats.md)) | 256 MiB | 8 bytes for each byte of the file (about 512 MiB for every 16 GiB) | 4 GiB |
+| `fileBytes`: the largest file read into memory whole (CityGML, CityJSON, zips, DXF and the like; LandXML, RSS, Atom and GeoRSS stay at 256 MiB, as does every file on a phone; a GeoJSON FeatureCollection, KML or KMZ past it is read from its file within the whole-read budget instead; see [Data formats](data-formats.md)) | 256 MiB | 8 bytes for each byte of the file (about 512 MiB for every 16 GiB) | 4 GiB |
 
 RustGIS keeps up to 200 Undo and Redo steps combined, within the `undoBytes` memory budget.
 To stay within these limits, RustGIS drops the oldest Undo steps first, then the farthest Redo steps.
@@ -2553,8 +2581,8 @@ project (New, Open, the sample, a template, or the same one again), from the app
 assistant or an agent, starts the pane blank: the script, its results, the count and the Details
 window go with the old project, and the find bar closes, forgetting what was in it. A script that
 opens a project itself stays, with its results, as the new project's Run #1. On the desktop, a
-script's tools, models and batches, with selections, layer renames and definition queries, the
-environment, the projection and spectral zones between them, are worked out
+script's tools, models, batches, routes and simulations, with selections, layer renames and
+definition queries, the environment, the projection and spectral zones between them, are worked out
 in the background first, so the map and the rest of the window stay in use: the status bar shows
 **Run Script** and **Cancel**, and the results say **Running…** until the run is added. From the
 first line of any other kind (an edit, Add Data, a save, an export, a style or a zoom, a plugin
