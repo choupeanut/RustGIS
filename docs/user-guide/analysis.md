@@ -595,6 +595,7 @@ Use these ids in `gp.run`'s `tool` parameter (`gp.tools` lists the available too
 | Minimum Bounding Geometry | `convexHull` | Data Management › Features |
 | Feature To Point | `featureToPoint` | Data Management › Features |
 | Merge | `merge` | Data Management › General |
+| Set Values To Null | `setValuesToNull` | Data Management › General |
 | Feature Vertices To Points | `featureVerticesToPoints` | Data Management › Features |
 | Points Along Lines | `pointsAlongLines` | Data Management › Features |
 | Polygon To Line | `polygonToLine` | Data Management › Features |
@@ -633,12 +634,13 @@ Use these ids in `gp.run`'s `tool` parameter (`gp.tools` lists the available too
 **Heights and measures.** What a tool does with the Z and M values of the features it reads
 (`gp.tools` gives it as `heights`):
 
-- *Keeps them*: Export Features, Join Field, Calculate Geometry Attributes, Near, Spatial Join (the
-  target's), Summarize Within (the polygons'), Zonal Statistics, Hot Spot Analysis, Polygon To Line,
-  Split Line At Vertices, Feature Vertices To Points, Simplify and Unsplit Line. Simplify keeps
-  those of the vertices it keeps, and chooses them by x and y alone, so a rise or dip along a
-  straight stretch can go. A line Unsplit Line makes has heights when every line in it had them;
-  where two ends that meet have different ones, it keeps the first line's, with a notice.
+- *Keeps them*: Export Features, Set Values To Null, Join Field, Calculate Geometry Attributes,
+  Near, Spatial Join (the target's), Summarize Within (the polygons'), Zonal Statistics, Hot Spot
+  Analysis, Polygon To Line, Split Line At Vertices, Feature Vertices To Points, Simplify and
+  Unsplit Line. Simplify keeps those of the vertices it keeps, and chooses them by x and y alone,
+  so a rise or dip along a straight stretch can go. A line Unsplit Line makes has heights when
+  every line in it had them; where two ends that meet have different ones, it keeps the first
+  line's, with a notice.
 - *Keeps them where every input has them*: Merge. When a layer merged has none, those of the others
   are dropped, with a notice. Minimum Bounding Geometry gives a hull the values of the vertices it
   runs through (where several are at one place, the first's), and the one hull of a whole layer has
@@ -1333,6 +1335,18 @@ into a `target` table or layer based on matching key values:
 
 ```text
 gp.run={"tool":"joinField","params":{"target":"parcels","targetField":"owner_id","joinTable":"owners","fields":["name","phone"],"duplicates":"First"}}
+```
+
+**Set Values To Null** (`setValuesToNull`) copies a layer or standalone table with the numbers that
+stand for a missing value, such as -99997, made null, so means, sums and class breaks leave them out.
+`values` gives them: a number, text with numbers separated by commas (`"-99997, -99995"`) or a list,
+up to 100. `fields` names the numeric fields to change (a name or a list); without it, every numeric
+field changes. With a selection, the output holds the selected features. The message says how many
+values became null in each field. The input stays as it was. For one column of a layer you want to
+change in place, use Calculate Field with `nullif(population, -99997)`.
+
+```text
+gp.run={"tool":"setValuesToNull","params":{"input":"areas","values":"-99997, -99995"}}
 ```
 
 **Summary Statistics** (`summaryStatistics`) makes a standalone table of statistics: one row for

@@ -350,6 +350,7 @@ const OWN_SYSTEM_TOOLS: &[&str] = &[
     "joinField",
     "selectByAttributes",
     "exportFeatures",
+    "setValuesToNull",
     "polygonToLine",
     "splitLineAtVertices",
     "featureEnvelopeToPolygon",

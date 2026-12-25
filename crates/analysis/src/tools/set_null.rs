@@ -1,0 +1,263 @@
+//! Set Values To Null: a copy of a layer or table with the numbers that stand for a missing value,
+//! such as -99997, made null in its numeric fields (#5518).
+
+use super::*;
+use rustgis_data::error::ErrorCode;
+
+const TOOL: &str = "Set Values To Null";
+
+/// The most numbers one run makes null: every cell read is compared with each.
+const MAX_VALUES: usize = 100;
+
+/// The most fields the message names.
+const MAX_NAMED: usize = 5;
+
+/// A number to make null. A whole one a double holds exactly is an `Int`, so it is compared with
+/// a whole-number field digit for digit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Code {
+    Int(i64),
+    Float(f64),
+}
+
+impl Code {
+    fn of(f: f64) -> Option<Code> {
+        if !f.is_finite() {
+            return None;
+        }
+        Some(if f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_992.0 { Code::Int(f as i64) } else { Code::Float(f) })
+    }
+
+    fn parse(text: &str) -> Option<Code> {
+        text.parse::<i64>().ok().map(Code::Int).or_else(|| text.parse::<f64>().ok().and_then(Code::of))
+    }
+
+    fn matches(self, value: ValueRef<'_>) -> bool {
+        match (self, value) {
+            (Code::Int(c), ValueRef::Int(n)) => c == n,
+            (Code::Int(c), ValueRef::Float(f)) => f.fract() == 0.0 && f as i128 == i128::from(c),
+            (Code::Float(c), ValueRef::Float(f)) => c == f,
+            _ => false,
+        }
+    }
+}
+
+fn invalid(what: String) -> String {
+    ErrorCode::InvalidParameter.message(format!("{TOOL}: {what}"))
+}
+
+/// The numbers of the `values` parameter: a number, text of numbers separated by commas, or a list
+/// of those.
+fn codes(v: Option<&Json>) -> Result<Vec<Code>, String> {
+    let wrong = || invalid("'Values' must be a number or a list of numbers".into());
+    let items = match v {
+        Some(Json::Array(items)) => items.as_slice(),
+        Some(one) => std::slice::from_ref(one),
+        None => return Err(wrong()),
+    };
+    let mut out = Vec::new();
+    let mut keep = |code: Code| {
+        if out.len() == MAX_VALUES {
+            return Err(invalid(format!("'Values' takes at most {MAX_VALUES} numbers")));
+        }
+        out.push(code);
+        Ok(())
+    };
+    for item in items {
+        match item {
+            Json::Number(n) => keep(n.as_i64().map(Code::Int).or_else(|| n.as_f64().and_then(Code::of)).ok_or_else(wrong)?)?,
+            Json::String(text) => {
+                for part in text.split(',').map(str::trim).filter(|part| !part.is_empty()) {
+                    let code = Code::parse(part).ok_or_else(|| {
+                        let shown: String = part.chars().take(40).map(|c| if c.is_control() { '?' } else { c }).collect();
+                        invalid(format!("'{shown}' in 'Values' isn't a number"))
+                    })?;
+                    keep(code)?;
+                }
+            }
+            _ => return Err(wrong()),
+        }
+    }
+    if out.is_empty() {
+        return Err(invalid("'Values' holds no number".into()));
+    }
+    Ok(out)
+}
+
+pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
+    let ds = input(inp, p, "input")?;
+    let codes = codes(p.get("values"))?;
+    let mut fields = key_fields(ds, p.get("fields"), "Field")?;
+    if let Some(f) = fields.iter().filter_map(|&i| ds.fields.get(i)).find(|f| !f.ty.is_numeric()) {
+        return Err(invalid(format!("'{}' isn't a numeric field", f.name)));
+    }
+    if fields.is_empty() {
+        fields = ds.fields.iter().enumerate().filter(|(_, f)| f.ty.is_numeric()).map(|(i, _)| i).collect();
+    }
+    if fields.is_empty() {
+        return Err(invalid(format!("'{}' has no numeric field", ds.name)));
+    }
+    let rs = rows(inp, p, "input", ds);
+    let mut out = copy_schema(ds, out_name(p, format!("{}_SetNull", ds.name)), ds.geometry_type);
+    (out.crs, out.crs_incomplete, out.zm_dropped) = (ds.crs, ds.crs_incomplete, ds.zm_dropped);
+    out.polygon_on_left = ds.polygon_on_left;
+    // Shares the input's storage where it keeps every row of a part, and changing a column copies
+    // only that column's parts.
+    crate::control::begin(rs.len());
+    out.features = ds.features.subset(&rs, counted_step).map_err(copy_stopped(TOOL, rs.len()))?;
+    crate::control::finish();
+    out.features.fit_values(out.fields.len());
+
+    crate::control::begin(rs.len().saturating_mul(fields.len()));
+    let mut read = 0usize;
+    let mut total = 0usize;
+    let mut changed = Vec::new();
+    let mut more = 0usize;
+    let mut hits = Vec::new();
+    for fi in fields {
+        hits.clear();
+        for (row, value) in out.features.column(fi).enumerate() {
+            if read.is_multiple_of(4096) {
+                crate::control::reached(read);
+                crate::control::check()?;
+            }
+            read = read.saturating_add(1);
+            if codes.iter().any(|c| c.matches(value)) {
+                hits.push(row);
+            }
+        }
+        if hits.is_empty() {
+            continue;
+        }
+        for (i, &row) in hits.iter().enumerate() {
+            if i.is_multiple_of(4096) {
+                crate::control::check()?;
+            }
+            out.features.set_value(row, fi, Value::Null);
+        }
+        out.features.pack_column(fi);
+        total = total.saturating_add(hits.len());
+        match ds.fields.get(fi) {
+            Some(f) if changed.len() < MAX_NAMED => changed.push(format!("'{}' {}", f.name, hits.len())),
+            _ => more += 1,
+        }
+    }
+    crate::control::finish();
+
+    let message = if total == 0 {
+        format!("{TOOL}: no value in the numeric fields is one of those given")
+    } else {
+        let values = if total == 1 { "value" } else { "values" };
+        let more = if more > 0 { format!(", and {more} more") } else { String::new() };
+        format!("{TOOL}: made {total} {values} null ({}{more})", changed.join(", "))
+    };
+    let output = if out.geometry_type == GeometryType::None { Output::Table(out) } else { Output::Layer(out) };
+    Ok(ToolResult { findings: None, losses: Vec::new(), output, messages: vec![message] })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustgis_data::{Shape, ZmDrops};
+    use serde_json::json;
+
+    struct One(Dataset, Vec<usize>);
+    impl Inputs for One {
+        fn dataset(&self, name: &str) -> Option<&Dataset> {
+            (name == self.0.name).then_some(&self.0)
+        }
+        fn selection(&self, _: &str) -> &[usize] {
+            &self.1
+        }
+    }
+
+    /// A table of a text field, a whole-number one and a decimal one.
+    fn table() -> Dataset {
+        let fields = [("t", FieldType::Text), ("n", FieldType::Integer), ("x", FieldType::Double)];
+        let mut ds = Dataset::new("d", GeometryType::None, fields.map(|(name, ty)| Field::new(name, ty)).to_vec());
+        for (n, x) in [(-99_997, -99_997.0), (5, 0.5), (-99_995, -9999.5), (9_007_199_254_740_993, -1.0)] {
+            ds.push(None, vec![Value::Text("-99997".into()), Value::Int(n), Value::Float(x)]);
+        }
+        ds
+    }
+
+    fn nulled(params: Json) -> Result<(Dataset, Vec<String>), String> {
+        let mut p = params;
+        p["input"] = json!("d");
+        let r = crate::run("setValuesToNull", &One(table(), Vec::new()), &p)?;
+        match r.output {
+            Output::Table(ds) => Ok((ds, r.messages)),
+            _ => panic!("a table gives a table"),
+        }
+    }
+
+    fn column(ds: &Dataset, field: usize) -> Vec<Value> {
+        ds.features.column(field).map(|v| v.to_value()).collect()
+    }
+
+    #[test]
+    fn the_numbers_given_are_null_in_every_numeric_field() {
+        let (out, said) = nulled(json!({"values": "-99997, -99995,-9999.5"})).unwrap();
+        assert_eq!(out.name, "d_SetNull");
+        assert_eq!(column(&out, 0), vec![Value::Text("-99997".into()); 4], "text isn't a numeric field");
+        assert_eq!(column(&out, 1), [Value::Null, Value::Int(5), Value::Null, Value::Int(9_007_199_254_740_993)]);
+        assert_eq!(column(&out, 2), [Value::Null, Value::Float(0.5), Value::Null, Value::Float(-1.0)]);
+        assert_eq!(said, ["Set Values To Null: made 4 values null ('n' 2, 'x' 2)"]);
+    }
+
+    #[test]
+    fn numbers_and_lists_are_read_and_a_named_field_alone_changes() {
+        for values in [json!(-99997), json!([-99997]), json!(["-99997"]), json!("-99997.0")] {
+            let (out, said) = nulled(json!({"values": values, "fields": "x"})).unwrap();
+            assert_eq!(column(&out, 1), column(&table(), 1), "{values}");
+            assert_eq!(column(&out, 2)[0], Value::Null, "{values}");
+            assert_eq!(said, ["Set Values To Null: made 1 value null ('x' 1)"], "{values}");
+        }
+        // A whole number past what a double holds is compared digit for digit.
+        let (out, said) = nulled(json!({"values": "9007199254740992"})).unwrap();
+        assert_eq!(column(&out, 1), column(&table(), 1));
+        assert_eq!(said, ["Set Values To Null: no value in the numeric fields is one of those given"]);
+    }
+
+    #[test]
+    fn bad_parameters_are_refused() {
+        let not_a_number = "Set Values To Null: 'abc' in 'Values' isn't a number";
+        for (params, error) in [
+            (json!({"values": ""}), "'Values' is required"),
+            (json!({"values": " , "}), "'Values' holds no number"),
+            (json!({"values": []}), "'Values' holds no number"),
+            (json!({"values": "1,abc"}), not_a_number),
+            (json!({"values": "1e400"}), "'1e400' in 'Values' isn't a number"),
+            (json!({"values": "NaN"}), "'NaN' in 'Values' isn't a number"),
+            (json!({"values": true}), "'Values' must be a number or a list of numbers"),
+            (json!({"values": {}}), "'Values' must be a number or a list of numbers"),
+            (json!({"values": [[1]]}), "'Values' must be a number or a list of numbers"),
+            (json!({"values": vec![1; MAX_VALUES + 1]}), "'Values' takes at most 100 numbers"),
+            (json!({"values": 1, "fields": "t"}), "Set Values To Null: 't' isn't a numeric field"),
+            (json!({"values": 1, "fields": "nope"}), "no field named 'nope'"),
+            (json!({"values": 1, "fields": 5}), "Field must be a field name or a list of them"),
+        ] {
+            let e = nulled(params.clone()).unwrap_err();
+            assert!(e.contains(error), "{params}: {e}");
+        }
+        let text = Dataset::new("d", GeometryType::None, vec![Field::new("t", FieldType::Text)]);
+        let e = crate::run("setValuesToNull", &One(text, Vec::new()), &json!({"input": "d", "values": 1})).unwrap_err();
+        assert!(e.contains("'d' has no numeric field"), "{e}");
+    }
+
+    #[test]
+    fn a_layer_keeps_its_geometry_and_heights_and_only_the_selected_rows() {
+        let mut ds = Dataset::new("d", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+        for i in 0..3 {
+            ds.push(Some(Geometry::Point(Coord::new(10.0 + f64::from(i), 45.0))), vec![Value::Int(-99_997)]);
+        }
+        let geometry = ds.features.geometry(2).unwrap().clone();
+        let zm = Zm::new(Some(vec![100.0]), None).unwrap();
+        ds.features.set_shape(2, Some(Shape::with_zm(geometry, zm).unwrap()), &mut ZmDrops::default());
+        let r = crate::run("setValuesToNull", &One(ds, vec![2]), &json!({"input": "d", "values": -99997})).unwrap();
+        assert!(r.losses.is_empty(), "{:?}", r.losses);
+        let Output::Layer(out) = r.output else { panic!("a layer gives a layer") };
+        assert_eq!(column(&out, 0), [Value::Null]);
+        assert_eq!(out.features.row(0).unwrap().zm().and_then(Zm::z), Some([100.0].as_slice()));
+    }
+}
