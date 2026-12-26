@@ -1189,8 +1189,10 @@ fn date(
         if resp.lost_focus() {
             app.ui.plugin_panel.date_text.remove(id);
             let typed = text.trim();
-            // As in a form's box, Escape discards what was typed.
-            if !ui.input(|i| i.key_pressed(egui::Key::Escape)) && typed != stored {
+            // In the panel's system window, Escape discards what was typed, as in a form's box.
+            // In the main window, the pane and a window inside the app send it.
+            let escaped = ui.ctx().viewport_id() != egui::ViewportId::ROOT && ui.input(|i| i.key_pressed(egui::Key::Escape));
+            if !escaped && typed != stored {
                 if typed.is_empty() {
                     picked = Some(Value::Null);
                 } else if parse(typed).is_some() {

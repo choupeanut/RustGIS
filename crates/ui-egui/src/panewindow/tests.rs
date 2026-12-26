@@ -995,6 +995,73 @@ mod plugin_panel {
     }
 
     #[test]
+    fn escape_in_a_date_box_outside_a_system_window_sends_the_date_as_before() {
+        let _turn = crate::fetching::turn();
+        let items = json!([{"kind": "date", "id": "d", "label": "Day"}]);
+        for (id, system, out) in
+            [("ui-window-esc-docked", true, false), ("ui-window-esc-browser", false, false), ("ui-window-esc-in-app", false, true)]
+        {
+            // Bound as it starts, Escape is taken by the main window before the panel is drawn;
+            // unbound, the box sees it.
+            for bound in [true, false] {
+                let mut h = with_items(id, items.clone(), system);
+                if !bound {
+                    let escape = json!({"keys": "Escape", "command": "tool.set", "params": {"tool": "explore"}, "remove": true});
+                    run(&mut h, "ui.shortcuts.set", escape);
+                }
+                if out {
+                    detach(&mut h, true);
+                }
+                type_in_pane(&mut h, "2024-03-05");
+                h.key_press(egui::Key::Escape);
+                steps(&mut h);
+                assert_eq!(h.state().session.plugin_panels[id].chosen("d"), Some("2024-03-05"), "{id}, bound: {bound}");
+                plugins::unload(id);
+            }
+        }
+    }
+
+    #[test]
+    fn closing_the_panel_ends_its_pick_at_once_and_attaching_keeps_it() {
+        let _turn = crate::fetching::turn();
+        let at = rustgis_engine::geom::Coord { x: 10.0, y: 20.0 };
+        for (id, system, out) in
+            [("ui-window-close-docked", true, false), ("ui-window-close-system", true, true), ("ui-window-close-in-app", false, true)]
+        {
+            for (command, params) in
+                [("ui.pane.plugin", json!({"close": true})), ("ui.pane.window", json!({"pane": "Plugin", "close": true}))]
+            {
+                let mut h = opened(id, &plugins::testing::pick_manifest(id));
+                h.ctx.set_embed_viewports(!system);
+                if out {
+                    detach(&mut h, true);
+                }
+                h.state_mut().ui.plugin_panel.set_picking_for_tests(id, "spot");
+                steps(&mut h);
+                // No frame between the close and the click: the window is still to go.
+                h.state_mut().run(command, params).unwrap();
+                assert!(!crate::pluginpanel::map_click(h.state_mut(), at), "{id} {command}: the click is not the pick's");
+                steps(&mut h);
+                assert!(h.state().session.plugin_panels[id].picked("spot").is_none(), "{id} {command}");
+                assert!(!h.state().ui.pane_out(RightPane::Plugin), "{id} {command}");
+                plugins::unload(id);
+            }
+            if out {
+                let mut h = opened(id, &plugins::testing::pick_manifest(id));
+                h.ctx.set_embed_viewports(!system);
+                detach(&mut h, true);
+                h.state_mut().ui.plugin_panel.set_picking_for_tests(id, "spot");
+                detach(&mut h, false);
+                assert!(h.state().ui.plugin_panel.is_picking_for_tests(), "{id}: attached, the pick still waits");
+                assert!(crate::pluginpanel::map_click(h.state_mut(), at), "{id}");
+                steps(&mut h);
+                assert!(h.state().session.plugin_panels[id].picked("spot").is_some(), "{id}");
+                plugins::unload(id);
+            }
+        }
+    }
+
+    #[test]
     fn a_plugins_title_makes_a_window_title_the_system_takes() {
         let _turn = crate::fetching::turn();
         let long = format!("Long\u{0}{}", "x".repeat(plugins::panel::MAX_TITLE * 2));

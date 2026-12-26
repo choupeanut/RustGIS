@@ -233,6 +233,10 @@ pub(crate) fn close(app: &mut RustGisApp, pane: RightPane) -> bool {
         app.ui.right = app.ui.right_open.iter().copied().find(|p| !app.ui.pane_out(*p));
     }
     for_pane!(i, detach::attach, app);
+    // Out until the panes' windows are drawn: the closed panel's pick takes no click meanwhile.
+    if out && pane == RightPane::Plugin {
+        crate::pluginpanel::cancel_pick(app);
+    }
     out
 }
 
