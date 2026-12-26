@@ -364,8 +364,8 @@ also keeps its own active layer.
 - **Handshake and idle limits.** Attached clients that send nothing for 300 seconds are closed.
   `rustgis-cli mcp --attach` sends an empty line every 60 seconds, which the relay ignores, so a
   pause between calls doesn't end its connection. If the relay closes before a call is answered,
-  the call gets error `-32003`; it isn't sent again. A reply write that takes longer than
-  10 seconds closes the connection.
+  or its reply is over 64 MiB or not UTF-8, the call (each call of a batch) gets error `-32003`;
+  it isn't sent again. A reply write that takes longer than 10 seconds closes the connection.
 - **Connection caps.** At most 16 open connections, and at most 4 that have not attached. A
   connection beyond either cap is dropped without a reply.
 - **Queue cap.** Up to 64 ordinary messages wait for the app's frame; messages held for

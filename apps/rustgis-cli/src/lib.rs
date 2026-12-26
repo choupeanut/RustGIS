@@ -1011,17 +1011,36 @@ fn attach(port: u16, allow_access: bool, token_file: Option<&str>, timeout: Opti
     }
     eprintln!("rustgis-cli: MCP server ready (the open RustGIS app at 127.0.0.1:{port})");
     let keepalive = rustgis_assistant::relay::IDLE_TIMEOUT / 5;
-    bridge(stream, &mut std::io::stdin().lock(), &mut std::io::stdout().lock(), keepalive)
+    bridge(stream, &mut std::io::stdin().lock(), &mut std::io::stdout().lock(), keepalive, rustgis_assistant::framing::MAX_LINE)
+}
+
+/// The error for each call in `line` that will get no reply, in the shape `line` was sent: an
+/// array for a batch. The calls aren't sent again: the app may have run them.
+fn unknown_outcome(line: &str, message: &str) -> Value {
+    let error = |call: &Value| {
+        let id = call.get("id").cloned().unwrap_or(Value::Null);
+        json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32003, "message": message}})
+    };
+    let sent = serde_json::from_str::<Value>(line).unwrap_or(Value::Null);
+    if let Value::Array(batch) = &sent {
+        let calls = batch.iter().filter(|m| m.is_object() && rustgis_assistant::mcp::expects_reply(&m.to_string()));
+        let errors: Vec<Value> = calls.map(error).collect();
+        if !errors.is_empty() {
+            return Value::Array(errors);
+        }
+    }
+    error(&sent)
 }
 
 /// Passes `input`'s messages to the relay on `stream`, already attached, and its replies to
 /// `output`, until `input` ends. The relay closes a client silent for its idle limit and ignores
-/// empty lines, so one is sent every `keepalive` (#4967).
+/// empty lines, so one is sent every `keepalive` (#4967). A reply is read within `max_reply` bytes.
 fn bridge(
     stream: std::net::TcpStream,
     input: &mut impl std::io::BufRead,
     output: &mut impl Write,
     keepalive: std::time::Duration,
+    max_reply: u64,
 ) -> Result<(), String> {
     let mut replies = std::io::BufReader::new(stream.try_clone().map_err(|e| format!("opening the app's replies: {e}"))?);
     let stream = Arc::new(Mutex::new(stream));
@@ -1056,29 +1075,35 @@ fn bridge(
             writeln!(stream, "{line}").and_then(|()| stream.flush())
         };
         let expects = rustgis_assistant::mcp::expects_reply(&line);
+        // What ended the call: the reason for stderr, and whether the relay sent a reply that
+        // can't be passed on.
         let reply = match sent {
             Ok(()) if !expects => continue,
-            Ok(()) => match rustgis_assistant::framing::read_message(&mut replies, rustgis_assistant::framing::Oversize::Stop) {
-                Ok(Some(reply)) => Ok(reply),
-                Ok(None) => Err("the RustGIS app closed the relay".to_string()),
-                Err(why @ rustgis_assistant::framing::Error::Io(_)) => Err(format!("the app's reply: {why}")),
-                // The relay is still there: it is the reply that can't be passed on.
-                Err(why) => return Err(format!("the app's reply: {why}")),
-            },
-            Err(e) => Err(format!("sending to the app: {e}")),
+            Ok(()) => {
+                match rustgis_assistant::framing::read_message_max(&mut replies, max_reply, rustgis_assistant::framing::Oversize::Stop) {
+                    // A reply the relay closed in the middle of is read as a line too.
+                    Ok(Some(reply)) if serde_json::from_str::<&serde_json::value::RawValue>(&reply).is_ok() => Ok(reply),
+                    Ok(_) => Err(("the RustGIS app closed the relay".to_string(), None)),
+                    Err(why @ rustgis_assistant::framing::Error::Io(_)) => Err((format!("the app's reply: {why}"), None)),
+                    Err(why) => Err((format!("the app's reply: {why}"), Some(why))),
+                }
+            }
+            Err(e) => Err((format!("sending to the app: {e}"), None)),
         };
         let reply = match reply {
             Ok(reply) => reply,
-            Err(why) => {
-                // The call isn't sent again: the app may have run it.
+            Err((ended, unusable)) => {
                 if expects {
-                    let id = serde_json::from_str::<Value>(&line).ok().and_then(|m| m.get("id").cloned()).unwrap_or(Value::Null);
-                    let message = "the RustGIS app closed the relay before answering; the call may or may not have run. \
-                                   Check that agent access is on in RustGIS, then reconnect";
-                    let e = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32003, "message": message}});
+                    let message = match unusable {
+                        Some(why) => format!("the RustGIS app's reply can't be passed on ({why}); the call may or may not have run"),
+                        None => "the RustGIS app closed the relay before answering; the call may or may not have run. \
+                                 Check that agent access is on in RustGIS, then reconnect"
+                            .to_string(),
+                    };
+                    let e = unknown_outcome(&line, &message);
                     let _ = writeln!(output, "{e}").and_then(|()| output.flush());
                 }
-                return Err(why);
+                return Err(ended);
             }
         };
         writeln!(output, "{reply}").and_then(|()| output.flush()).map_err(|e| format!("writing to standard output: {e}"))?;
@@ -1769,8 +1794,10 @@ fn explain_words(args: &[String]) -> Result<Vec<&str>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustgis_assistant::relay::{Relay, read_token};
+    use rustgis_assistant::framing::MAX_LINE;
+    use rustgis_assistant::relay::{Relay, read_token, read_token_file};
     use std::io::{BufRead, BufReader, Read};
+    use std::net::{Shutdown, TcpListener, TcpStream};
     use std::sync::mpsc::{Receiver, Sender, channel};
     use std::time::{Duration, Instant};
 
@@ -1803,6 +1830,13 @@ mod tests {
         }
     }
 
+    fn attach_to(relay: &Relay, token: &str) -> TcpStream {
+        let mut stream = TcpStream::connect(("127.0.0.1", relay.port())).unwrap();
+        let hello = json!({"jsonrpc": "2.0", "method": "rustgis/attach", "params": {"access": false, "token": token}});
+        writeln!(stream, "{hello}").unwrap();
+        stream
+    }
+
     /// A bridge attached to a real relay, running on a thread of its own.
     struct Bridge {
         relay: Relay,
@@ -1815,16 +1849,19 @@ mod tests {
     impl Bridge {
         fn start(idle: Duration, keepalive: Duration) -> Bridge {
             let relay = Relay::start(0).unwrap();
-            relay.set_idle_timeout(idle);
-            let mut stream = std::net::TcpStream::connect(("127.0.0.1", relay.port())).unwrap();
             let token = read_token(relay.port()).unwrap();
-            let hello = json!({"jsonrpc": "2.0", "method": "rustgis/attach", "params": {"access": false, "token": token}});
-            writeln!(stream, "{hello}").unwrap();
+            Bridge::attached(relay, &token, idle, keepalive)
+        }
+
+        fn attached(relay: Relay, token: &str, idle: Duration, keepalive: Duration) -> Bridge {
+            relay.set_idle_timeout(idle);
+            let stream = attach_to(&relay, token);
             let (send, lines) = channel();
             let (writes, got) = channel();
             let ended = std::thread::Builder::new()
                 .spawn(move || {
-                    bridge(stream, &mut BufReader::new(Input(lines, Default::default())), &mut Output(writes), keepalive)
+                    let mut input = BufReader::new(Input(lines, Default::default()));
+                    bridge(stream, &mut input, &mut Output(writes), keepalive, MAX_LINE)
                         .inspect_err(|why| eprintln!("the bridge ended: {why}"))
                 })
                 .unwrap();
@@ -1870,6 +1907,111 @@ mod tests {
         let reply = b.ping(3);
         assert_eq!((&reply["id"], &reply["error"]["code"]), (&json!(3), &json!(-32003)), "{reply}");
         assert!(b.ended.join().unwrap().is_err());
+    }
+
+    /// How a call's connection fails: one for each way the bridge can be left without its reply.
+    #[derive(Clone, Copy, Debug)]
+    enum Failure {
+        Send,
+        Read,
+        Closed,
+        CutShort,
+        TooLong,
+        NotUtf8,
+    }
+
+    const FAILURES: [Failure; 6] = [Failure::Send, Failure::Read, Failure::Closed, Failure::CutShort, Failure::TooLong, Failure::NotUtf8];
+
+    /// Bridges `call` to a stand-in relay that fails it: how the bridge ended, what it wrote, and
+    /// every line the relay got that wasn't empty.
+    fn fail(call: &str, how: Failure) -> (Result<(), String>, String, Vec<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        match how {
+            Failure::Send => stream.shutdown(Shutdown::Write).unwrap(),
+            Failure::Read => stream.set_read_timeout(Some(Duration::from_millis(100))).unwrap(),
+            _ => {}
+        }
+        let (peer, _) = listener.accept().unwrap();
+        let relay = std::thread::Builder::new()
+            .spawn(move || {
+                let mut lines = BufReader::new(peer.try_clone().unwrap());
+                let mut got = String::new();
+                lines.read_line(&mut got).unwrap();
+                let mut peer = peer;
+                let answer: &[u8] = match how {
+                    Failure::CutShort => b"{\"jsonrpc\":\"2.0\",\"id\":",
+                    Failure::TooLong => &[b'a'; 100],
+                    Failure::NotUtf8 => b"\xff\n",
+                    _ => b"",
+                };
+                let _ = peer.write_all(answer);
+                if !matches!(how, Failure::Read) {
+                    let _ = peer.shutdown(Shutdown::Write);
+                }
+                let _ = lines.read_to_string(&mut got);
+                got.lines().filter(|l| !l.is_empty()).map(str::to_string).collect()
+            })
+            .unwrap();
+        let mut input = std::io::Cursor::new(format!("{call}\n"));
+        let mut output = Vec::new();
+        let ended = bridge(stream, &mut input, &mut output, Duration::from_secs(60), 64);
+        (ended, String::from_utf8(output).unwrap(), relay.join().unwrap())
+    }
+
+    /// #4967: however the reply is lost, each call gets one answer by its own id, in the shape it
+    /// was sent, and isn't sent again.
+    #[test]
+    fn bridge_answers_every_call_it_cannot_pass_a_reply_for() {
+        let single = r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#;
+        let batch = concat!(
+            r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/initialized"},"#,
+            r#"{"jsonrpc":"2.0","id":"b","method":"tools/call"}]"#
+        );
+        for how in FAILURES {
+            for (call, ids) in [(single, vec![json!(3)]), (batch, vec![json!(1), json!("b")])] {
+                let (ended, output, got) = fail(call, how);
+                assert!(ended.is_err(), "{how:?}: {ended:?}");
+                assert_eq!(output.lines().count(), 1, "{how:?}: {output}");
+                let reply: Value = serde_json::from_str(&output).unwrap_or_else(|e| panic!("{how:?}: {e}: {output}"));
+                assert_eq!(reply.is_array(), call.starts_with('['), "{how:?}: {reply}");
+                let errors = reply.as_array().cloned().unwrap_or_else(|| vec![reply.clone()]);
+                assert_eq!(errors.iter().map(|e| e["id"].clone()).collect::<Vec<_>>(), ids, "{how:?}: {reply}");
+                assert!(errors.iter().all(|e| e["error"]["code"] == -32003), "{how:?}: {reply}");
+                let sent = if matches!(how, Failure::Send) { Vec::new() } else { vec![call.to_string()] };
+                assert_eq!(got, sent, "{how:?}");
+            }
+        }
+    }
+
+    /// A batch of notifications awaits nothing, so a failed send writes nothing.
+    #[test]
+    fn bridge_answers_no_notification_it_cannot_send() {
+        let (ended, output, _) = fail(r#"[{"jsonrpc":"2.0","method":"notifications/initialized"}]"#, Failure::Send);
+        assert!(ended.is_err());
+        assert_eq!(output, "");
+    }
+
+    /// #4967: revoking a run's grant ends its bridge, and attaching again doesn't bring it back.
+    #[test]
+    fn bridge_is_refused_once_its_grant_is_revoked() {
+        let relay = Relay::start(0).unwrap();
+        let grant = relay.grant(false).unwrap();
+        let token = read_token_file(grant.token_file()).unwrap();
+        let mut b = Bridge::attached(relay, &token, Duration::from_secs(60), Duration::from_secs(60));
+        assert!(b.ping(1)["result"].is_object());
+        let file = grant.token_file().to_path_buf();
+        drop(grant);
+        assert!(!file.exists());
+        assert_eq!(b.ping(2)["error"]["code"], -32003);
+        assert!(b.ended.join().unwrap().is_err());
+
+        let mut input = std::io::Cursor::new(format!("{}\n", json!({"jsonrpc": "2.0", "id": 3, "method": "ping"})));
+        let mut output = Vec::new();
+        let ended = bridge(attach_to(&b.relay, &token), &mut input, &mut output, Duration::from_secs(60), MAX_LINE);
+        assert!(ended.is_err());
+        assert_eq!(serde_json::from_slice::<Value>(&output).unwrap()["error"]["code"], -32003);
+        assert_eq!(b.relay.poll(&mut b.session), 0, "nothing of the refused client is queued");
     }
 
     #[test]
