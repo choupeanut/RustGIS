@@ -42,12 +42,16 @@ impl Code {
         if let Ok(n) = text.parse::<i64>() {
             return Some(Code::integer(n));
         }
-        let code = Code::of(text.parse::<f64>().ok()?)?;
-        // A whole number spelled any way matches as the plain one does.
-        match whole_number(text) {
-            Some(n) => Some(Code::integer(n)),
-            None => Some(Code { whole: None, ..code }),
-        }
+        let f = text.parse::<f64>().ok()?;
+        let code = Code::of(f)?;
+        let Some(digits) = whole_digits(text) else {
+            return Some(Code { whole: None, ..code });
+        };
+        // However a whole number is spelled, a decimal cell holds it only when the cell's double,
+        // written out in full, has the same digits.
+        let sign = if text.starts_with('-') { "-" } else { "" };
+        let whole = format!("{sign}{digits}").parse().ok();
+        Some(Code { whole, double: (format!("{:.0}", f.abs()) == digits).then_some(f) })
     }
 
     fn matches(self, value: ValueRef<'_>) -> bool {
@@ -59,32 +63,27 @@ impl Code {
     }
 }
 
-/// The `i64` that a decimal or exponent spelling stands for, digit for digit; None when it isn't
-/// whole or doesn't fit. `text` has already parsed as a finite double. Takes time in proportion to
-/// its length, whatever the exponent says.
-fn whole_number(text: &str) -> Option<i64> {
+/// The digits, without sign or leading zeros, of the whole number that a decimal or exponent
+/// spelling stands for; None when it isn't whole. `text` has already parsed as a finite double, so
+/// a whole number has at most 309 of them. Takes time in proportion to its length, whatever the
+/// exponent says.
+fn whole_digits(text: &str) -> Option<String> {
     let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
     let (mantissa, exponent) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "0"));
     let (before, after) = mantissa.split_once('.').unwrap_or((mantissa, ""));
     let digits = || before.bytes().chain(after.bytes());
     let count = before.len().checked_add(after.len())?;
-    let Some(zeros) = digits().rev().position(|d| d != b'0') else { return Some(0) };
+    let Some(zeros) = digits().rev().position(|d| d != b'0') else { return Some("0".into()) };
     // The power of ten on the digits up to the last one that isn't 0: below 0, it isn't whole.
     let power = exponent.parse::<i64>().ok()?.checked_sub(i64::try_from(after.len()).ok()?)?.checked_add(i64::try_from(zeros).ok()?)?;
-    if power < 0 {
+    let power = usize::try_from(power).ok()?;
+    let significant = digits().take(count.checked_sub(zeros)?).skip_while(|&d| d == b'0');
+    let mut whole: String = significant.map(char::from).take(310).collect();
+    if whole.len().checked_add(power)? > 309 {
         return None;
     }
-    let negative = text.starts_with('-');
-    let mut n = 0i64;
-    for d in digits().take(count.checked_sub(zeros)?) {
-        let d = i64::from(d.checked_sub(b'0')?);
-        n = n.checked_mul(10)?.checked_add(if negative { -d } else { d })?;
-    }
-    // `n` isn't 0, so this overflows, and returns, within 19 turns.
-    for _ in 0..power {
-        n = n.checked_mul(10)?;
-    }
-    Some(n)
+    whole.extend(std::iter::repeat_n('0', power));
+    Some(whole)
 }
 
 fn invalid(what: String) -> String {
@@ -110,7 +109,15 @@ fn codes(v: Option<&Json>) -> Result<Vec<Code>, String> {
     };
     for item in items {
         match item {
-            Json::Number(n) => keep(n.as_i64().map(Code::integer).or_else(|| n.as_f64().and_then(Code::of)).ok_or_else(wrong)?)?,
+            Json::Number(n) => {
+                // An integer past `i64` is read from its digits, not rounded to a double first.
+                let code = match (n.as_i64(), n.as_u64()) {
+                    (Some(i), _) => Some(Code::integer(i)),
+                    (None, Some(u)) => Code::parse(&u.to_string()),
+                    (None, None) => n.as_f64().and_then(Code::of),
+                };
+                keep(code.ok_or_else(wrong)?)?;
+            }
             Json::String(text) => {
                 for part in text.split(',').map(str::trim).filter(|part| !part.is_empty()) {
                     let code = Code::parse(part).ok_or_else(|| {
@@ -280,6 +287,44 @@ mod tests {
             let r = crate::run("setValuesToNull", &ds, &json!({"input": "d", "values": values})).unwrap();
             let Output::Table(out) = r.output else { panic!("a table gives a table") };
             assert_eq!(column(&out, 0), [Value::Null, Value::Int(10_000_000_000_000_001)], "{values}");
+        }
+    }
+
+    #[test]
+    fn a_whole_number_past_i64_matches_only_the_decimal_cell_that_holds_it() {
+        const TWO_63: f64 = 9_223_372_036_854_775_808.0;
+        const TWO_64: f64 = 18_446_744_073_709_551_616.0;
+        let mut ds = Dataset::new("d", GeometryType::None, vec![Field::new("x", FieldType::Double)]);
+        for x in [TWO_63, TWO_64, -TWO_64] {
+            ds.push(None, vec![Value::Float(x)]);
+        }
+        let ds = One(ds, Vec::new());
+        let left = |values: Json| {
+            let r = crate::run("setValuesToNull", &ds, &json!({"input": "d", "values": values})).unwrap();
+            let Output::Table(out) = r.output else { panic!("a table gives a table") };
+            column(&out, 0)
+        };
+        let all = [Value::Float(TWO_63), Value::Float(TWO_64), Value::Float(-TWO_64)];
+        for values in [
+            json!("9223372036854775809"),
+            json!("18446744073709551615"),
+            json!("18446744073709551615.0"),
+            json!("-18446744073709551615"),
+            json!(9_223_372_036_854_775_809_u64),
+            json!(u64::MAX),
+        ] {
+            assert_eq!(left(values.clone()), all, "{values}");
+        }
+        for (values, row) in [
+            (json!("9223372036854775808"), 0),
+            (json!(9_223_372_036_854_775_808_u64), 0),
+            (json!("18446744073709551616"), 1),
+            (json!("1.8446744073709551616e19"), 1),
+            (json!("-18446744073709551616"), 2),
+        ] {
+            let mut expected = all.clone();
+            expected[row] = Value::Null;
+            assert_eq!(left(values.clone()), expected, "{values}");
         }
     }
 
