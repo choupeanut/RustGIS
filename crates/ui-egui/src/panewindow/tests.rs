@@ -524,7 +524,7 @@ mod colour_drags {
     type Rgba = rustgis_engine::map::Rgba;
 
     /// The app as it draws a frame, with system windows, `app` in it.
-    fn app_harness(app: RustGisApp) -> Harness<'static, RustGisApp> {
+    pub(super) fn app_harness(app: RustGisApp) -> Harness<'static, RustGisApp> {
         WINDOWS.take();
         system_windows();
         let h = Harness::builder().with_size(egui::vec2(1400.0, 860.0)).build_ui_state(
@@ -541,7 +541,7 @@ mod colour_drags {
 
     /// The widgets window `id` showed screen readers in its last pass that `pick` takes, with their
     /// middles, in the tree's order.
-    fn widgets_in(id: ViewportId, pick: impl Fn(&egui::accesskit::Node) -> bool) -> Vec<(egui::accesskit::NodeId, Pos2)> {
+    pub(super) fn widgets_in(id: ViewportId, pick: impl Fn(&egui::accesskit::Node) -> bool) -> Vec<(egui::accesskit::NodeId, Pos2)> {
         WINDOWS.with_borrow(|w| {
             let Some(tree) = w.access.get(&id) else { return Vec::new() };
             let middle = |b: egui::accesskit::Rect| Pos2::new((b.x0 + b.x1) as f32 / 2.0, (b.y0 + b.y1) as f32 / 2.0);
@@ -549,17 +549,17 @@ mod colour_drags {
         })
     }
 
-    fn role(role: egui::accesskit::Role) -> impl Fn(&egui::accesskit::Node) -> bool {
+    pub(super) fn role(role: egui::accesskit::Role) -> impl Fn(&egui::accesskit::Node) -> bool {
         move |n| n.role() == role
     }
 
     /// A frame of the app, with `events` given to window `id`.
-    fn step_with(h: &mut Harness<'static, RustGisApp>, id: ViewportId, events: Vec<egui::Event>) {
+    pub(super) fn step_with(h: &mut Harness<'static, RustGisApp>, id: ViewportId, events: Vec<egui::Event>) {
         WINDOWS.with_borrow_mut(|w| w.events.entry(id).or_default().extend(events));
         h.step();
     }
 
-    fn button(at: Pos2, pressed: bool) -> egui::Event {
+    pub(super) fn button(at: Pos2, pressed: bool) -> egui::Event {
         egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }
     }
 
@@ -734,5 +734,216 @@ mod colour_drags {
         assert_eq!(h.state().session.undo_depth(), steps + 1, "let go, the drag is one undo step");
         h.state_mut().run("edit.undo", Value::Null).unwrap();
         assert_eq!(colour(&h), before);
+    }
+}
+
+/// A plugin's panel in its window (#5475), under `cfg(test)` as [`colour_drags`] is.
+#[cfg(test)]
+mod plugin_panel {
+    use egui::accesskit::Role;
+    use rustgis_engine::plugins;
+
+    use super::colour_drags::{app_harness, button, step_with, widgets_in};
+    use super::*;
+
+    /// The plugin panel's system window.
+    fn window() -> ViewportId {
+        ViewportId::from_hash_of(("detached_window", "pane.Plugin"))
+    }
+
+    /// The app with plugin `id`'s panel (`manifest`) open in the right pane.
+    fn opened(id: &str, manifest: &str) -> Harness<'static, RustGisApp> {
+        let zip = plugins::testing::zip_of(&[("plugin.json", manifest.as_bytes()), ("plugin.wasm", &plugins::testing::wasm())]);
+        plugins::load(plugins::Package::from_zip(&zip).unwrap(), "test").unwrap();
+        let mut h = app_harness(RustGisApp::with_sample());
+        run(&mut h, "ui.pane.plugin", json!({"id": id}));
+        h
+    }
+
+    fn detach(h: &mut Harness<'static, RustGisApp>, out: bool) {
+        run(h, "ui.pane.window", json!({"pane": "Plugin", "detached": out}));
+    }
+
+    fn drawn_has(id: ViewportId, text: &str) -> bool {
+        drawn_in(id).iter().any(|t| t.contains(text))
+    }
+
+    /// Clicks the widget labelled with `text` in the panel's window.
+    fn click_in_window(h: &mut Harness<'static, RustGisApp>, text: &str) {
+        let found = widgets_in(window(), |n| n.label().is_some_and(|l| l.contains(text)));
+        let Some(&(_, at)) = found.first() else { panic!("{text} in the panel's window: {:?}", drawn_in(window())) };
+        step_with(h, window(), vec![egui::Event::PointerMoved(at), button(at, true)]);
+        // The release is the click: what it asks of the windows is on that frame.
+        step_with(h, window(), vec![button(at, false)]);
+        let asked: Vec<_> = h.output().viewport_output.iter().flat_map(|(to, v)| v.commands.iter().map(|c| (*to, c.clone()))).collect();
+        WINDOWS.with_borrow_mut(|w| w.asked.extend(asked));
+        steps(h);
+    }
+
+    fn asked_focus(of: ViewportId) -> bool {
+        WINDOWS.with_borrow(|w| w.asked.iter().any(|(to, c)| *to == of && *c == ViewportCommand::Focus))
+    }
+
+    /// A click on the main map, at its middle; where the pick's marker is then drawn.
+    fn click_map(h: &mut Harness<'static, RustGisApp>) -> Pos2 {
+        let at = h.state().map.view_rect.expect("a map").0.center();
+        h.event(egui::Event::PointerMoved(at));
+        h.event(button(at, true));
+        h.step();
+        h.event(button(at, false));
+        steps(h);
+        at
+    }
+
+    /// Whether the main window draws a pick's marker (its white ring) at `at`.
+    fn marker_at(h: &Harness<'static, RustGisApp>, at: Pos2) -> bool {
+        fn ring(s: &egui::Shape, at: Pos2) -> bool {
+            match s {
+                egui::Shape::Circle(c) => c.stroke.color == egui::Color32::WHITE && c.stroke.width == 1.5 && c.center.distance(at) < 2.0,
+                egui::Shape::Vec(all) => all.iter().any(|s| ring(s, at)),
+                _ => false,
+            }
+        }
+        h.output().shapes.iter().any(|s| ring(&s.shape, at))
+    }
+
+    #[test]
+    fn a_plugins_panel_goes_to_its_window_and_comes_back_to_its_tab() {
+        let _turn = crate::fetching::turn();
+        let id = "ui-window";
+        let mut m: Value = serde_json::from_str(&plugins::testing::panel_manifest(id)).unwrap();
+        m["commands"].as_array_mut().unwrap().push(json!({"id": "u", "label": "Show Panel"}));
+        let mut h = opened(id, &m.to_string());
+        detach(&mut h, true);
+        assert!(h.state().ui.pane_out(RightPane::Plugin));
+        assert!(!h.state().ui.right_open.contains(&RightPane::Plugin), "its tab closed");
+        assert!(drawn_has(window(), "Historical Imagery"), "{:?}", drawn_in(window()));
+        assert!(drawn_has(window(), "Release 13192"), "the same panel, with its state");
+        // Asked for again, by its id or by a command of its that asks for it: the window comes
+        // forward with the panel as it was, and no tab opens.
+        h.state_mut().session.plugin_panels.get_mut(id).unwrap().values.insert("release".into(), json!(3));
+        for by_command in [false, true] {
+            WINDOWS.with_borrow_mut(|w| w.asked.clear());
+            if by_command {
+                let u = plugins::command_id(id, "u");
+                h.state_mut().run_by_user(&u, json!({})).unwrap();
+                steps(&mut h);
+                assert!(!asked_focus(window()), "in view already: left where it is");
+            } else {
+                run(&mut h, "ui.pane.plugin", json!({"id": id}));
+                assert!(asked_focus(window()));
+            }
+            assert!(h.state().ui.pane_out(RightPane::Plugin));
+            assert!(!h.state().ui.right_open.contains(&RightPane::Plugin));
+            assert_eq!(h.state().session.plugin_panels[id].slider("release"), 3, "not filled again");
+        }
+        let mark = h.state().session.notice_mark();
+        crate::pluginpanel::not_opened_after_waiting(h.state_mut(), &plugins::command_id(id, "u"), &Ok(json!({"panel": {"open": true}})));
+        assert!(h.state().session.notices_since(mark).is_empty(), "in view: nothing to say");
+        detach(&mut h, false);
+        assert!(!h.state().ui.pane_out(RightPane::Plugin));
+        assert_eq!(h.state().ui.right, Some(RightPane::Plugin));
+        assert!(drawn_in_main(&h).iter().any(|t| t.contains("Release 13192")));
+        plugins::unload(id);
+    }
+
+    #[test]
+    fn a_pick_from_the_panels_window_takes_its_place_from_the_main_map() {
+        let _turn = crate::fetching::turn();
+        let id = "ui-window-pick";
+        let mut h = opened(id, &plugins::testing::pick_manifest(id));
+        detach(&mut h, true);
+        WINDOWS.with_borrow_mut(|w| w.asked.clear());
+        click_in_window(&mut h, "Mark a Spot");
+        assert!(asked_focus(ViewportId::ROOT), "the main window comes forward");
+        assert!(h.state().ui.plugin_panel.is_picking_for_tests(), "the pick waits");
+        let at = click_map(&mut h);
+        assert!(!h.state().ui.plugin_panel.is_picking_for_tests());
+        assert!(h.state().session.plugin_panels[id].picked("spot").is_some(), "the place is the pick's");
+        assert!(marker_at(&h, at), "and marked on the map");
+        // Escape in the panel's window ends a pick waiting for the map.
+        click_in_window(&mut h, "Mark a Spot");
+        assert!(h.state().ui.plugin_panel.is_picking_for_tests());
+        let escape =
+            egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        step_with(&mut h, window(), vec![escape]);
+        assert!(!h.state().ui.plugin_panel.is_picking_for_tests(), "Escape ends it");
+        plugins::unload(id);
+    }
+
+    #[test]
+    fn text_being_typed_goes_with_the_panel_to_its_window_and_back() {
+        let _turn = crate::fetching::turn();
+        let id = "ui-window-typing";
+        let mut m: Value = serde_json::from_str(&plugins::testing::panel_manifest(id)).unwrap();
+        m["panel"]["items"] = json!([{"kind": "form", "id": "f", "label": "Form"}]);
+        m["panel"].as_object_mut().unwrap().remove("state");
+        let manifest = m.to_string();
+        let decl = plugins::Manifest::parse(&manifest).unwrap().panel.unwrap();
+        let mut h = opened(id, &manifest);
+        let fields = json!({"items": {"f": {"fields": [{"id": "name", "kind": "text", "label": "Name"}]}}});
+        h.state_mut().session.plugin_panels.get_mut(id).unwrap().apply(&decl, &fields);
+        steps(&mut h);
+        let at = h.query_all_by_role(Role::TextInput).map(|n| n.rect()).max_by(|a, b| a.min.x.total_cmp(&b.min.x));
+        let at = at.expect("the form's box, in the right pane").center();
+        h.event(egui::Event::PointerMoved(at));
+        h.event(button(at, true));
+        h.step();
+        h.event(button(at, false));
+        h.step();
+        h.event(egui::Event::Text("Rondonia".into()));
+        steps(&mut h);
+        assert!(drawn_in_main(&h).iter().any(|t| t == "Rondonia"));
+        detach(&mut h, true);
+        assert!(drawn_has(window(), "Rondonia"), "{:?}", drawn_in(window()));
+        detach(&mut h, false);
+        assert!(drawn_in_main(&h).iter().any(|t| t == "Rondonia"), "still there, back in its tab");
+        // Still being typed: Enter sends it.
+        h.key_press(egui::Key::Enter);
+        steps(&mut h);
+        let sent = h.state().session.plugin_panels[id].form("f").and_then(|f| f.get("name")).cloned();
+        assert_eq!(sent, Some(json!("Rondonia")));
+        plugins::unload(id);
+    }
+
+    #[test]
+    fn disabling_or_removing_the_plugin_closes_its_window() {
+        let _turn = crate::fetching::turn();
+        for (id, remove) in [("ui-window-disabled", false), ("ui-window-removed", true)] {
+            let mut h = opened(id, &plugins::testing::panel_manifest(id));
+            detach(&mut h, true);
+            if remove {
+                plugins::unload(id);
+            } else {
+                plugins::set_enabled(id, false).unwrap();
+            }
+            steps(&mut h);
+            assert!(!h.state().ui.pane_out(RightPane::Plugin), "{id}");
+            assert!(!h.state().ui.right_open.contains(&RightPane::Plugin), "{id}: and leaves no tab");
+            plugins::unload(id);
+        }
+    }
+
+    #[test]
+    fn one_window_holds_the_plugin_panel_last_opened() {
+        let _turn = crate::fetching::turn();
+        let mut h = app_harness(RustGisApp::with_sample());
+        // With no panel to show, the window command says so rather than doing nothing.
+        let why = h.state_mut().run("ui.pane.window", json!({"pane": "Plugin", "detached": true})).unwrap_err();
+        assert_eq!(why, "No plugin panel is open.");
+        let (first, second) = ("ui-window-first", "ui-window-second");
+        for (id, package) in [(first, plugins::testing::panel_package(first)), (second, plugins::testing::pick_package(second))] {
+            plugins::load(plugins::Package::from_zip(&package).unwrap(), "test").unwrap();
+            run(&mut h, "ui.pane.plugin", json!({"id": id}));
+            if id == first {
+                detach(&mut h, true);
+            }
+        }
+        assert!(h.state().ui.pane_out(RightPane::Plugin));
+        assert!(!h.state().ui.right_open.contains(&RightPane::Plugin), "no second place for it");
+        assert!(drawn_has(window(), "Training Samples"), "{:?}", drawn_in(window()));
+        assert!(!drawn_has(window(), "Historical Imagery"));
+        plugins::unload(first);
+        plugins::unload(second);
     }
 }

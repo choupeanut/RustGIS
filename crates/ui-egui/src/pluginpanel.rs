@@ -39,6 +39,8 @@ pub struct State {
     /// The frame the pane was last drawn on: one hidden in between drops what was being typed or
     /// dragged in it.
     drawn: u64,
+    /// The viewport it was last drawn in: the right pane's, or the panel's own window.
+    viewport: Option<egui::ViewportId>,
     /// The month each date's calendar shows (year, month), by widget id.
     calendar: HashMap<String, (i32, u32)>,
     /// Each tree's open nodes, and what its search box holds, by widget id.
@@ -85,6 +87,11 @@ pub fn open(app: &mut RustGisApp, p: &Value) -> Result<Value, String> {
         app.ui.toggle_right(RightPane::Plugin);
         return Ok(Value::Null);
     };
+    // In its window already: the window comes forward, the panel as it was.
+    if app.ui.pane_out(RightPane::Plugin) && app.ui.plugin_panel.plugin.as_deref() == Some(id) {
+        app.ui.open_right(RightPane::Plugin);
+        return Ok(Value::Null);
+    }
     if app.ui.right == Some(RightPane::Plugin) && app.ui.plugin_panel.plugin.as_deref() == Some(id) {
         app.ui.close_right(RightPane::Plugin);
         return Ok(Value::Null);
@@ -118,7 +125,7 @@ pub(crate) fn open_if_asked(app: &mut RustGisApp, id: &str, answer: &Result<Valu
     // panel (whose panel answers are not taken), has no panel to open.
     let Some(command) = rustgis_engine::plugins::command(id).filter(|c| c.plugin.manifest.panel.is_some()) else { return };
     let plugin = command.plugin.manifest.id.clone();
-    if app.ui.right == Some(RightPane::Plugin) && app.ui.plugin_panel.plugin.as_deref() == Some(plugin.as_str()) {
+    if app.ui.shows(RightPane::Plugin) && app.ui.plugin_panel.plugin.as_deref() == Some(plugin.as_str()) {
         return;
     }
     if let Err(e) = open(app, &json!({ "id": plugin })) {
@@ -137,7 +144,7 @@ pub(crate) fn not_opened_after_waiting(app: &mut RustGisApp, id: &str, answer: &
     // A plugin without a panel has none to open: its panel answers are not taken.
     let Some(command) = rustgis_engine::plugins::command(id).filter(|c| c.plugin.manifest.panel.is_some()) else { return };
     let plugin = &command.plugin.manifest;
-    if app.ui.right == Some(RightPane::Plugin) && app.ui.plugin_panel.plugin.as_deref() == Some(plugin.id.as_str()) {
+    if app.ui.shows(RightPane::Plugin) && app.ui.plugin_panel.plugin.as_deref() == Some(plugin.id.as_str()) {
         return;
     }
     let name = plugin.name.clone();
@@ -174,7 +181,9 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let plugin = rustgis_engine::plugins::get(&pid).filter(|p| p.enabled);
     let (Some(plugin), Some(state)) = (plugin, app.session.plugin_panel(&pid).cloned()) else {
         app.ui.plugin_panel = State::default();
-        app.ui.close_right(RightPane::Plugin);
+        if !crate::panewindow::close(app, RightPane::Plugin) {
+            app.ui.close_right(RightPane::Plugin);
+        }
         return;
     };
     // A plugin updated while its panel is in view has its state made again from the new
@@ -211,7 +220,10 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     app.ui.plugin_panel.refused = false;
     // What was being typed or dragged in a pane, or a widget, out of sight since is let go: the
     // box would otherwise show the old text over what the plugin set meanwhile.
-    let frame = ui.ctx().cumulative_frame_nr();
+    // Counted by the main window's frames: its own window's count is another one, and coming back
+    // from it isn't time out of sight.
+    let frame = ui.ctx().cumulative_frame_nr_for(egui::ViewportId::ROOT);
+    let viewport = ui.ctx().viewport_id();
     let pane = &mut app.ui.plugin_panel;
     if pane.drawn.saturating_add(1) < frame {
         pane.date_text.clear();
@@ -220,6 +232,9 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         pane.range_drag = None;
     }
     pane.drawn = frame;
+    // Moved between the right pane and its window: a box being typed in (the only kind with a
+    // draft) takes the keys where it is now, so what is typed can still be confirmed.
+    let moved = pane.viewport.replace(viewport).is_some_and(|was| was != viewport);
     pane.date_text.retain(|k, _| items.iter().any(|d| d.kind == "date" && d.key() == k && enabled(d, &state)));
     let mut i = 0;
     let mut clicks: Vec<String> = Vec::new();
@@ -242,10 +257,10 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             "checkbox" => checkbox(app, ui, &pid, item, &state, &tr),
             "slider" => slider(app, ui, &pid, item, &state, &tr, t),
             "tree" => tree(app, ui, &pid, item, &state, &tr, t),
-            "form" => form(app, ui, &pid, item, &state, &tr, t),
+            "form" => form(app, ui, &pid, item, &state, &tr, moved, t),
             "choice" => choice(app, ui, &pid, item, &state, &tr, t),
             "tabs" => tabs(app, ui, &pid, item, &state, &tr, t),
-            "date" => date(app, ui, &pid, item, &state, &tr, t),
+            "date" => date(app, ui, &pid, item, &state, &tr, moved, t),
             "range" => range(app, ui, &pid, item, &state, &tr, t),
             _ => {}
         }
@@ -321,7 +336,16 @@ fn button(ui: &mut Ui, pid: &str, m: &Manifest, item: &PanelItemDecl, state: &Pa
 /// A form: a label per field and its widget, the fields the plugin gave. A text or number
 /// sends when it loses focus, so the plugin is not run on every keystroke; a checkbox, a choice
 /// or a set of them at once. Every change carries the whole form, as the plugin set it.
-fn form(app: &mut RustGisApp, ui: &mut Ui, pid: &str, item: &PanelItemDecl, state: &PanelState, tr: &dyn Fn(&str) -> String, t: &Tokens) {
+fn form(
+    app: &mut RustGisApp,
+    ui: &mut Ui,
+    pid: &str,
+    item: &PanelItemDecl,
+    state: &PanelState,
+    tr: &dyn Fn(&str) -> String,
+    moved: bool,
+    t: &Tokens,
+) {
     let id = item.key();
     let Some(st) = state.items.get(id) else { return };
     let label = label_of(item, state, tr);
@@ -417,6 +441,9 @@ fn form(app: &mut RustGisApp, ui: &mut Ui, pid: &str, item: &PanelItemDecl, stat
                             None => stored.clone(),
                         };
                         let r = ui.add(egui::TextEdit::singleline(&mut text).desired_width(160.0)).labelled_by(named);
+                        if moved && app.ui.plugin_panel.typing.contains_key(&key) {
+                            r.request_focus();
+                        }
                         let bad = kind == "number" && typed_value(f, &text).is_none();
                         if bad {
                             ui.painter().rect_stroke(r.rect, CornerRadius::same(3), Stroke::new(1.0, t.red), egui::StrokeKind::Inside);
@@ -548,6 +575,10 @@ fn pick_item(
             }
             app.map.popup = None;
             app.ui.plugin_panel.picking = Some((pid.to_string(), id.to_string()));
+            // Picked from the panel's window: the map is in the main one.
+            if app.ui.pane_out(RightPane::Plugin) && !ui.ctx().embed_viewports() {
+                crate::detach::come_forward(ui.ctx(), egui::ViewportId::ROOT);
+            }
         }
     }
     let (line, color) = if waiting {
@@ -566,7 +597,7 @@ fn pick_item(
 /// tool, Esc among the ways to choose one, ends it). Anything else ends it.
 fn waiting_pick(app: &mut RustGisApp) -> Option<(String, PanelItemDecl)> {
     let (pid, id) = app.ui.plugin_panel.picking.clone()?;
-    let open = app.ui.right == Some(RightPane::Plugin) && app.ui.plugin_panel.plugin.as_deref() == Some(pid.as_str());
+    let open = app.ui.shows(RightPane::Plugin) && app.ui.plugin_panel.plugin.as_deref() == Some(pid.as_str());
     let item = (open && app.session.tool == Tool::Explore)
         .then(|| rustgis_engine::plugins::get(&pid))
         .flatten()
@@ -577,6 +608,11 @@ fn waiting_pick(app: &mut RustGisApp) -> Option<(String, PanelItemDecl)> {
         app.ui.plugin_panel.picking = None;
     }
     item.map(|i| (pid, i))
+}
+
+/// Whether a pick waits for the map.
+pub(crate) fn is_picking(app: &RustGisApp) -> bool {
+    app.ui.plugin_panel.picking.is_some()
 }
 
 /// Ends a pick waiting for the map (another tool was chosen: Esc chooses Explore), dropping a box
@@ -697,7 +733,7 @@ fn box_of(grid: &[Option<Coord>], side: usize, globe: bool, pole: Option<f64>) -
 
 /// The places the open panel's picks hold, on the map: a point's marker, a box's outline.
 pub(crate) fn paint(app: &RustGisApp, p: &egui::Painter, t: &crate::theme::Tokens, to_screen: impl Fn(Coord) -> Option<egui::Pos2>) {
-    if app.ui.right != Some(RightPane::Plugin) {
+    if !app.ui.shows(RightPane::Plugin) {
         return;
     }
     let Some(pid) = app.ui.plugin_panel.plugin.as_deref() else { return };
@@ -1105,7 +1141,16 @@ fn month_step(y: i32, m: u32, by: i32) -> (i32, u32) {
 
 /// A date: a box for `YYYY-MM-DD` and a calendar button. Picking a day, or confirming a date typed
 /// (Enter, or leaving the box), runs the widget's command; a date that isn't one is put back.
-fn date(app: &mut RustGisApp, ui: &mut Ui, pid: &str, item: &PanelItemDecl, state: &PanelState, tr: &dyn Fn(&str) -> String, t: &Tokens) {
+fn date(
+    app: &mut RustGisApp,
+    ui: &mut Ui,
+    pid: &str,
+    item: &PanelItemDecl,
+    state: &PanelState,
+    tr: &dyn Fn(&str) -> String,
+    moved: bool,
+    t: &Tokens,
+) {
     use rustgis_engine::plugins::panel::{date as parse, days_in_month};
     let id = item.key();
     let label = label_of(item, state, tr);
@@ -1121,6 +1166,9 @@ fn date(app: &mut RustGisApp, ui: &mut Ui, pid: &str, item: &PanelItemDecl, stat
         let edit = egui::TextEdit::singleline(&mut text).hint_text("YYYY-MM-DD").desired_width(110.0).char_limit(10);
         let resp = ui.add_enabled(on, edit);
         let resp = if item.help.is_empty() { resp } else { resp.on_hover_text(tr(&item.help)) };
+        if moved && editing {
+            resp.request_focus();
+        }
         if resp.changed() || (editing && resp.has_focus()) {
             app.ui.plugin_panel.date_text.insert(id.to_string(), text.clone());
         }
