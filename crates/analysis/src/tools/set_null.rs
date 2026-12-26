@@ -12,35 +12,75 @@ const MAX_VALUES: usize = 100;
 /// The most fields the message names.
 const MAX_NAMED: usize = 5;
 
-/// A number to make null. An `Int` is compared with a whole-number field digit for digit; so is a
-/// whole `Float`, one past 2^53 written with a point or an exponent, such as 1e16.
+/// A number to make null, as a whole-number cell and as a decimal one compare with it. Text is
+/// read exactly for whole-number cells: 10000000000000001.0 isn't rounded to its neighbour. A JSON
+/// number with a point or an exponent is already a double here, rounded by whoever parsed it.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Code {
-    Int(i64),
-    Float(f64),
+struct Code {
+    /// None when the number isn't whole or is beyond `i64`: no whole-number cell holds it.
+    whole: Option<i64>,
+    /// None for a plain whole number that no double holds: no decimal cell holds it.
+    double: Option<f64>,
 }
 
 impl Code {
+    fn integer(n: i64) -> Code {
+        Code { whole: Some(n), double: (n as f64 as i128 == i128::from(n)).then_some(n as f64) }
+    }
+
     fn of(f: f64) -> Option<Code> {
         if !f.is_finite() {
             return None;
         }
-        Some(if f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_992.0 { Code::Int(f as i64) } else { Code::Float(f) })
+        // 2^63, the first double past `i64`.
+        let range = -9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0;
+        let whole = (f.fract() == 0.0 && range.contains(&f)).then_some(f as i64);
+        Some(Code { whole, double: Some(f) })
     }
 
     fn parse(text: &str) -> Option<Code> {
-        text.parse::<i64>().ok().map(Code::Int).or_else(|| text.parse::<f64>().ok().and_then(Code::of))
+        if let Ok(n) = text.parse::<i64>() {
+            return Some(Code::integer(n));
+        }
+        let code = Code::of(text.parse::<f64>().ok()?)?;
+        Some(Code { whole: whole_number(text), ..code })
     }
 
     fn matches(self, value: ValueRef<'_>) -> bool {
-        match (self, value) {
-            (Code::Int(c), ValueRef::Int(n)) => c == n,
-            (Code::Int(c), ValueRef::Float(f)) => f.fract() == 0.0 && f as i128 == i128::from(c),
-            (Code::Float(c), ValueRef::Float(f)) => c == f,
-            (Code::Float(c), ValueRef::Int(n)) => c.fract() == 0.0 && c as i128 == i128::from(n),
+        match value {
+            ValueRef::Int(n) => self.whole == Some(n),
+            ValueRef::Float(f) => self.double == Some(f),
             _ => false,
         }
     }
+}
+
+/// The `i64` that a decimal or exponent spelling stands for, digit for digit; None when it isn't
+/// whole or doesn't fit. `text` has already parsed as a finite double. Takes time in proportion to
+/// its length, whatever the exponent says.
+fn whole_number(text: &str) -> Option<i64> {
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let (mantissa, exponent) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "0"));
+    let (before, after) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = || before.bytes().chain(after.bytes());
+    let count = before.len().checked_add(after.len())?;
+    let Some(zeros) = digits().rev().position(|d| d != b'0') else { return Some(0) };
+    // The power of ten on the digits up to the last one that isn't 0: below 0, it isn't whole.
+    let power = exponent.parse::<i64>().ok()?.checked_sub(i64::try_from(after.len()).ok()?)?.checked_add(i64::try_from(zeros).ok()?)?;
+    if power < 0 {
+        return None;
+    }
+    let negative = text.starts_with('-');
+    let mut n = 0i64;
+    for d in digits().take(count.checked_sub(zeros)?) {
+        let d = i64::from(d.checked_sub(b'0')?);
+        n = n.checked_mul(10)?.checked_add(if negative { -d } else { d })?;
+    }
+    // `n` isn't 0, so this overflows, and returns, within 19 turns.
+    for _ in 0..power {
+        n = n.checked_mul(10)?;
+    }
+    Some(n)
 }
 
 fn invalid(what: String) -> String {
@@ -66,7 +106,7 @@ fn codes(v: Option<&Json>) -> Result<Vec<Code>, String> {
     };
     for item in items {
         match item {
-            Json::Number(n) => keep(n.as_i64().map(Code::Int).or_else(|| n.as_f64().and_then(Code::of)).ok_or_else(wrong)?)?,
+            Json::Number(n) => keep(n.as_i64().map(Code::integer).or_else(|| n.as_f64().and_then(Code::of)).ok_or_else(wrong)?)?,
             Json::String(text) => {
                 for part in text.split(',').map(str::trim).filter(|part| !part.is_empty()) {
                     let code = Code::parse(part).ok_or_else(|| {
@@ -236,6 +276,64 @@ mod tests {
             let r = crate::run("setValuesToNull", &ds, &json!({"input": "d", "values": values})).unwrap();
             let Output::Table(out) = r.output else { panic!("a table gives a table") };
             assert_eq!(column(&out, 0), [Value::Null, Value::Int(10_000_000_000_000_001)], "{values}");
+        }
+    }
+
+    #[test]
+    fn a_decimal_or_exponent_spelling_of_a_whole_number_is_not_rounded_to_its_neighbour() {
+        const EVEN: i64 = 10_000_000_000_000_000;
+        const ODD: i64 = 10_000_000_000_000_001;
+        let mut ds = Dataset::new("d", GeometryType::None, vec![Field::new("n", FieldType::Integer)]);
+        for n in [EVEN, ODD] {
+            ds.push(None, vec![Value::Int(n)]);
+        }
+        let ds = One(ds, Vec::new());
+        let left = |values: Json| {
+            let r = crate::run("setValuesToNull", &ds, &json!({"input": "d", "values": values})).unwrap();
+            let Output::Table(out) = r.output else { panic!("a table gives a table") };
+            column(&out, 0)
+        };
+        let odd_nulled = [Value::Int(EVEN), Value::Null];
+        for values in [
+            json!("10000000000000001.0"),
+            json!("+1.0000000000000001e16"),
+            json!("100000000000000010e-1"),
+            json!("-5, 10000000000000001.00"),
+            json!(["10000000000000001."]),
+            json!(["-5", "1.0000000000000001E+16,-6"]),
+            json!(ODD),
+            json!([ODD]),
+        ] {
+            assert_eq!(left(values.clone()), odd_nulled, "{values}");
+        }
+        // Not whole, though the nearest double is.
+        for values in ["10000000000000000.5", "1.00000000000000001e16", "1e-999999999999999999999"] {
+            assert_eq!(left(json!(values)), [Value::Int(EVEN), Value::Int(ODD)], "{values}");
+        }
+        let long = format!("{ODD}.{}", "0".repeat(100_000));
+        assert_eq!(left(json!(long)), odd_nulled);
+        let long = format!("{}{ODD}e-0", "0".repeat(100_000));
+        assert_eq!(left(json!(long)), odd_nulled);
+    }
+
+    #[test]
+    fn whole_numbers_are_read_from_text_up_to_the_ends_of_i64() {
+        for (text, whole) in [
+            ("9223372036854775807.0", Some(i64::MAX)),
+            ("9223372036854775808.0", None),
+            ("-9223372036854775808e0", Some(i64::MIN)),
+            ("-9223372036854775809.0", None),
+            ("-99997.000", Some(-99_997)),
+            (".5e1", Some(5)),
+            ("-0.0", Some(0)),
+            ("0e999999999", Some(0)),
+            ("1e300", None),
+            ("1.5", None),
+        ] {
+            assert_eq!(Code::parse(text).unwrap().whole, whole, "{text}");
+        }
+        for text in ["1e999999999", "1e999999999999999999999", "inf"] {
+            assert_eq!(Code::parse(text), None, "{text}");
         }
     }
 

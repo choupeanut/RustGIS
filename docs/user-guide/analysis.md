@@ -1340,7 +1340,9 @@ gp.run={"tool":"joinField","params":{"target":"parcels","targetField":"owner_id"
 **Set Values To Null** (`setValuesToNull`) copies a layer or standalone table with the numbers that
 stand for a missing value, such as -99997, made null, so means, sums and class breaks leave them out.
 `values` gives them: a number, text with numbers separated by commas (`"-99997, -99995"`) or a list,
-up to 100. `fields` names the numeric fields to change (a name or a list); without it, every numeric
+up to 100. A whole number past 2^53 (about 9 quadrillion) is matched exactly when given as text
+or as a JSON integer; a JSON number written with a point or an exponent is rounded to a double
+before the tool reads it, so it can match a neighbouring number. `fields` names the numeric fields to change (a name or a list); without it, every numeric
 field changes. With a selection, the output holds the selected features, and with a **Definition
 Query** those the query keeps. The message says how many values became null, gives the count for
 each of the first five fields changed and says how many more changed. The input stays as it was: a
