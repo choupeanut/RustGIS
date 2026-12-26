@@ -1499,6 +1499,37 @@ fn a_pca_report_table_is_read_whole_or_not_offered() {
             "Principal Component Analysis: the report is in the table 'PC report'. Inverse PCA can't use it: some of its eigenvector values are empty"
         ]
     );
+
+    // A report already structured as a JSON object (not a JSON-encoded string) is also made into a table.
+    let (pca_spec, pca_meta) = spec_of(&pca_manifest("principal_component_analysis")).unwrap();
+    let pca_job = prepare_with(&pca_spec, &pca_meta, &f, &json!({"inputs": "dem;dem;dem", "output": "PC"})).unwrap();
+    let object_line = json!({"report": three_band_report()}).to_string();
+    let object_result = finish(&pca_job, &mut [], &[object_line], None);
+    assert_eq!(tables(&object_result).len(), 1);
+    assert_eq!(tables(&object_result)[0].features.len(), 3);
+
+    // Oversized reports (both from a wide 200-band table and pasted JSON text) are refused before spawn.
+    let wide_n = 200;
+    let mut wide_fields = vec![rustgis_data::Field::new("component", rustgis_data::FieldType::Integer)];
+    wide_fields.extend((1..=wide_n).map(|b| rustgis_data::Field::new(format!("{EIGENVECTOR_COLUMN}{b}"), rustgis_data::FieldType::Double)));
+    let mut wide = Dataset::new("wide", rustgis_data::GeometryType::None, wide_fields);
+    for r in 0..wide_n {
+        let mut row = Vec::with_capacity(wide_n + 1);
+        row.push(rustgis_data::Value::Int(r as i64 + 1));
+        row.extend((0..wide_n).map(|c| rustgis_data::Value::Float(if r == c { 1.0 } else { 0.123456789 })));
+        wide.push(None, row);
+    }
+    let table_err = inverse(&wide).unwrap_err();
+    assert!(
+        table_err.contains(&format!("past the {MAX_PCA_REPORT_ARG}-byte argument limit")),
+        "expected arg-limit refusal for 200-band table, got: {table_err}"
+    );
+    let oversized_json = format!(r#"{{"eigenvectors":[[{}]]}}"#, "0.1,".repeat(MAX_PCA_REPORT_ARG / 4 + 10) + "0.1");
+    let json_err = prepare_with(&spec, &meta, &f, &json!({"inputs": "dem;dem;dem", "pca_report": oversized_json})).unwrap_err();
+    assert!(
+        json_err.contains(&format!("past the {MAX_PCA_REPORT_ARG}-byte argument limit")),
+        "expected arg-limit refusal for oversized JSON report, got: {json_err}"
+    );
 }
 
 /// Panchromatic Sharpening's default output, one `UInt32` band of packed colour `0xAABBGGRR`,

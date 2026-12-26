@@ -4,7 +4,7 @@
 #![cfg(feature = "geolibre")]
 #![allow(clippy::unwrap_used, clippy::panic, reason = "a test")]
 
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 
 use rustgis_data::{Dataset, GeometryType};
 use rustgis_engine::Session;
@@ -21,14 +21,17 @@ impl Revocation for Live {
 
 /// A session whose tool list holds Inverse PCA.
 fn session() -> Session {
-    let manifests = json!([{"id": "inverse_pca", "display_name": "Inverse PCA", "category": "Raster", "params": [
-        {"name": "inputs", "io_role": "input", "data_kind": "raster", "required": true, "schema": {"cardinality": "multiple"}},
-        {"name": "pca_report", "io_role": "input", "data_kind": "json", "required": true,
-         "schema": {"kind": "input", "mode": "existing", "dataset": {"kind": "json"}, "cardinality": "single"}},
-        {"name": "output", "io_role": "output", "data_kind": "raster", "schema": {"kind": "output"}},
-    ]}]);
+    static INIT: Once = Once::new();
     let s = Session::new(Project::default());
-    rustgis_geolibre::set_manifests(&manifests.to_string()).unwrap();
+    INIT.call_once(|| {
+        let manifests = json!([{"id": "inverse_pca", "display_name": "Inverse PCA", "category": "Raster", "params": [
+            {"name": "inputs", "io_role": "input", "data_kind": "raster", "required": true, "schema": {"cardinality": "multiple"}},
+            {"name": "pca_report", "io_role": "input", "data_kind": "json", "required": true,
+             "schema": {"kind": "input", "mode": "existing", "dataset": {"kind": "json"}, "cardinality": "single"}},
+            {"name": "output", "io_role": "output", "data_kind": "raster", "schema": {"kind": "output"}},
+        ]}]);
+        rustgis_geolibre::set_manifests(&manifests.to_string()).unwrap();
+    });
     s
 }
 
@@ -55,7 +58,9 @@ fn run(s: &mut Session, call: &Call, permit: Permit) -> String {
 
 /// Whether the failure is the approval's refusal of what the step reads.
 fn refused(error: &str) -> bool {
-    ["approv", "planned"].iter().any(|word| error.contains(word))
+    ["changed since you approved it", "changed since approval", "was not made by this run", "was not produced by its approved tool"]
+        .iter()
+        .any(|phrase| error.contains(phrase))
 }
 
 fn table(name: &str) -> Dataset {
@@ -135,6 +140,6 @@ fn a_name_with_no_report_yet_is_only_met_by_the_run_itself() {
         let call = Call::command("gp.run", inverse(name));
         let permit = approve(&mut s, &call);
         let error = run(&mut s, &call, permit);
-        assert!(refused(&error), "{name}: {error}");
+        assert!(error.contains("the planned dataset was not made by this run"), "{name}: {error}");
     }
 }
