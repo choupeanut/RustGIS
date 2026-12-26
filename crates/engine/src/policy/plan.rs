@@ -954,6 +954,25 @@ impl<'a> Builder<'a> {
                     continue;
                 }
                 use rustgis_analysis::ParamKind::*;
+                // Text that names the report table Inverse PCA reads (#5394) is bound as any
+                // dataset it reads; other text starting with `{` is the report itself.
+                if spec.id == "geolibre:inverse_pca" && p.name == "pca_report" {
+                    if let Some(name) = params.get(p.name).and_then(Value::as_str).map(str::trim) {
+                        match crate::cmd::gp::project_input(self.context().map(), &self.s.project.tables, name, false) {
+                            Some(crate::cmd::gp::ProjectInput::Layer(l)) => n.targets.push(Target::Layer {
+                                key: LayerKey::of(self.context().map(), l),
+                                source: reads.then(|| private_source(l)),
+                            }),
+                            Some(crate::cmd::gp::ProjectInput::Table(t)) => {
+                                n.targets.push(Target::Table { id: t.id, source: reads.then(|| json!(t.dataset.source)) })
+                            }
+                            // Not there yet: only a table this run makes may take the name.
+                            None if !name.starts_with('{') => n.targets.push(Target::MadeTable(name.into())),
+                            None => {}
+                        }
+                    }
+                    continue;
+                }
                 if matches!(p.kind, Layer | PolygonLayer | PointLayer | LineLayer | VectorLayer | RasterLayer | VectorLayers | RasterLayers)
                 {
                     let names: Vec<&str> = match params.get(p.name) {

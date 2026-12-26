@@ -1459,6 +1459,41 @@ fn a_pca_report_that_makes_no_table_or_loses_values_is_said() {
     );
 }
 
+/// A report table is found under a name that starts like JSON, one with a gap in its eigenvector
+/// columns is refused, and a report Inverse PCA can't take is not offered to it (#5394).
+#[test]
+fn a_pca_report_table_is_read_whole_or_not_offered() {
+    let f = Fixture::new();
+    let result = finish_pca(&f, &three_band_report().to_string());
+    let table = tables(&result)[0];
+    let (spec, meta) = spec_of(&pca_manifest("inverse_pca")).unwrap();
+    let inverse =
+        |table: &Dataset| prepare_with(&spec, &meta, &WithTable(&f, table), &json!({"inputs": "dem;dem;dem", "pca_report": table.name}));
+
+    let mut braced = table.clone();
+    braced.name = "{PC} report".into();
+    let args = inverse(&braced).unwrap().argv("/work");
+    let passed = args.iter().find_map(|a| a.strip_prefix("--pca_report=")).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(passed).unwrap(), json!({"eigenvectors": three_band_report()["eigenvectors"]}));
+
+    // Without `eigenvector_band2`, one row would read as a whole report of one band.
+    let kept: Vec<usize> = (0..table.fields.len()).filter(|&c| table.fields[c].name != "eigenvector_band2").collect();
+    let mut gapped = Dataset::new("gapped", rustgis_data::GeometryType::None, kept.iter().map(|&c| table.fields[c].clone()).collect());
+    gapped.push(None, kept.iter().map(|&c| rustgis_data::Value::Float(table.value(0, c).as_f64().unwrap())).collect());
+    assert_eq!(inverse(&gapped).unwrap_err(), "Inverse PCA: 'gapped' isn't a whole PCA report table: its eigenvector columns skip a band");
+
+    let mut nan = three_band_report();
+    nan["eigenvectors"][1][2] = Value::Null;
+    let result = finish_pca(&f, &nan.to_string());
+    assert_eq!(tables(&result).len(), 1);
+    assert_eq!(
+        result.messages,
+        [
+            "Principal Component Analysis: the report is in the table 'PC report'. Inverse PCA can't use it: some of its eigenvector values are empty"
+        ]
+    );
+}
+
 /// Panchromatic Sharpening's default output, one `UInt32` band of packed colour `0xAABBGGRR`,
 /// comes back as red, green, blue and alpha byte bands, exact: held as one band of 32-bit floats,
 /// its red byte was lost and it drew grey (#2594). A band of IDs or counts stays as written.

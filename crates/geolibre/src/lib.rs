@@ -1648,10 +1648,11 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
             }
             Role::Option => {
                 let Some(raw) = value_of(&p.name) else { continue };
-                // The report's JSON goes as given; any other text names PCA's report table.
+                // Text naming a table is PCA's report table, even a name that starts like JSON;
+                // the report's JSON goes as given.
                 if id == "inverse_pca"
                     && p.name == "pca_report"
-                    && let Some(named) = raw.as_str().map(str::trim).filter(|s| !s.starts_with('{'))
+                    && let Some(named) = raw.as_str().map(str::trim).filter(|s| inputs.dataset(s).is_some() || !s.starts_with('{'))
                 {
                     let report = pca_report_of(inputs, named).map_err(|e| format!("{}: {e}", spec.name))?;
                     job.args.push((p.name.clone(), Arg::Value(Value::String(report))));
@@ -2902,8 +2903,9 @@ fn numbered_output<'a>(tool: &str, requested: &str, written: &'a str) -> Option<
 
 /// Principal Component Analysis's report (the JSON text it prints) as a table named `name`, one
 /// row for each component: its eigenvalue, the variance it explains, its eigenvector and its factor
-/// loadings. Also how many values were null (NaN to the tool), which are left empty.
-fn pca_report_table(name: &str, report: &Value) -> Result<(Dataset, usize), String> {
+/// loadings. Also how many values were null (NaN to the tool), which are left empty, and whether
+/// Inverse PCA can read it back: every eigenvector value is there.
+fn pca_report_table(name: &str, report: &Value) -> Result<(Dataset, usize, bool), String> {
     let report: Value =
         report.as_str().and_then(|t| serde_json::from_str(t).ok()).filter(Value::is_object).ok_or("the report isn't a JSON object")?;
     let list = |key: &str| report.get(key).and_then(Value::as_array);
@@ -2948,7 +2950,8 @@ fn pca_report_table(name: &str, report: &Value) -> Result<(Dataset, usize), Stri
         }));
         table.push(None, row);
     }
-    Ok((table, empty))
+    let reversible = list("eigenvectors").is_some_and(|rows| rows.iter().filter_map(Value::as_array).flatten().all(Value::is_number));
+    Ok((table, empty, reversible))
 }
 
 /// The report Inverse PCA reads, made from the PCA report table named `name`: its eigenvectors,
@@ -2963,6 +2966,14 @@ fn pca_report_of(inputs: &dyn Inputs, name: &str) -> Result<String, String> {
     }
     let n = columns.len();
     let whole = format!("'{name}' isn't a whole PCA report table");
+    // A removed column would otherwise cut the matrix off where it was.
+    let is_eigenvector = |field: &str| {
+        let number = field.get(EIGENVECTOR_COLUMN.len()..).filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
+        number.is_some() && field.get(..EIGENVECTOR_COLUMN.len()).is_some_and(|p| p.eq_ignore_ascii_case(EIGENVECTOR_COLUMN))
+    };
+    if table.fields.iter().filter(|f| is_eigenvector(&f.name)).count() != n {
+        return Err(format!("{whole}: its eigenvector columns skip a band"));
+    }
     if table.features.len() != n {
         return Err(format!("{whole}: it needs one row for each of its {n} eigenvector columns"));
     }
@@ -3131,12 +3142,14 @@ pub(crate) fn finish_within(
         && let Some(report) = outputs.get("report")
     {
         match pca_report_table(name, report) {
-            Ok((table, empty)) => {
+            Ok((table, empty, reversible)) => {
                 emptied_note(name, empty, &mut losses);
-                messages.push(format!(
-                    "{}: the report is in the table '{name}'. To reverse the components, give Inverse PCA that name in 'pca_report'",
-                    job.name
-                ));
+                let next = if reversible {
+                    "To reverse the components, give Inverse PCA that name in 'pca_report'"
+                } else {
+                    "Inverse PCA can't use it: some of its eigenvector values are empty"
+                };
+                messages.push(format!("{}: the report is in the table '{name}'. {next}", job.name));
                 layers.push(OutputLayer::Table(table));
                 outputs.remove("report");
             }
