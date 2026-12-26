@@ -1023,7 +1023,7 @@ fn unknown_outcome(line: &str, message: &str) -> Value {
     };
     let sent = serde_json::from_str::<Value>(line).unwrap_or(Value::Null);
     if let Value::Array(batch) = &sent {
-        let calls = batch.iter().filter(|m| m.is_object() && rustgis_assistant::mcp::expects_reply(&m.to_string()));
+        let calls = batch.iter().filter(|m| rustgis_assistant::mcp::expects_reply(&m.to_string()));
         let errors: Vec<Value> = calls.map(error).collect();
         if !errors.is_empty() {
             return Value::Array(errors);
@@ -1982,6 +1982,18 @@ mod tests {
                 assert_eq!(got, sent, "{how:?}");
             }
         }
+    }
+
+    /// The relay answers a batch member that isn't an object too, so its error stays in the array.
+    #[test]
+    fn a_batch_member_that_is_no_object_keeps_its_error_in_the_array() {
+        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        for (batch, ids) in [("[null]".to_string(), vec![Value::Null]), (format!("[{ping},7]"), vec![json!(1), Value::Null])] {
+            let reply = unknown_outcome(&batch, "gone");
+            let errors = reply.as_array().unwrap_or_else(|| panic!("{batch}: {reply}"));
+            assert_eq!(errors.iter().map(|e| e["id"].clone()).collect::<Vec<_>>(), ids, "{batch}: {reply}");
+        }
+        assert!(unknown_outcome("[]", "gone").is_object(), "an empty batch gets one error");
     }
 
     /// A batch of notifications awaits nothing, so a failed send writes nothing.
