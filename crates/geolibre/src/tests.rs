@@ -1279,15 +1279,17 @@ fn pca_numbered_rasters_all_come_back_in_numeric_order() {
     );
 }
 
-/// Principal Component Analysis or its inverse, as the runner's manifest declares them.
+/// Principal Component Analysis or its inverse, as the runner's manifest declares them: wbcore
+/// guesses `pca_report` a JSON file input from the word "JSON" in its description.
 fn pca_manifest(id: &str) -> Value {
     let mut params = vec![
         json!({"name": "inputs", "io_role": "input", "data_kind": "raster", "required": true, "schema": {"cardinality": "multiple"}}),
         json!({"name": "output", "io_role": "output", "data_kind": "raster", "schema": {"kind": "output"}}),
     ];
     if id == "inverse_pca" {
-        params.push(json!({"name": "pca_report", "data_kind": "string", "required": true,
-            "description": "JSON report string from PCA.", "schema": {"kind": "string"}}));
+        params.push(json!({"name": "pca_report", "io_role": "input", "data_kind": "json", "required": true,
+            "description": "JSON report string from PCA.",
+            "schema": {"kind": "input", "mode": "existing", "dataset": {"kind": "json"}, "cardinality": "single"}}));
     }
     let name = if id == "inverse_pca" { "Inverse PCA" } else { "Principal Component Analysis" };
     json!({"id": id, "display_name": name, "category": "Raster", "params": params})
@@ -1379,7 +1381,9 @@ fn pca_report_comes_back_as_a_table_inverse_pca_reads() {
     assert!(again.messages.iter().any(|m| m.contains("'PC report' is now 'PC report 2'")), "{:?}", again.messages);
 
     let (spec, meta) = spec_of(&pca_manifest("inverse_pca")).unwrap();
-    let help = spec.params.iter().find(|p| p.name == "pca_report").unwrap().help;
+    let param = spec.params.iter().find(|p| p.name == "pca_report").unwrap();
+    assert_eq!(param.kind, ParamKind::Text, "text the runner parses, not a file or layer to stage");
+    let help = param.help;
     assert_eq!(help, "JSON report string from PCA. Or the name of the report table Principal Component Analysis added.");
     let inverse = |table: &Dataset, report: &str| {
         prepare_with(&spec, &meta, &WithTable(&f, table), &json!({"inputs": "dem;dem;dem", "pca_report": report}))
@@ -1426,11 +1430,15 @@ fn a_pca_report_that_makes_no_table_or_loses_values_is_said() {
     let mut short = three_band_report();
     short["cumulative_variances"] = json!([50.0]);
     let too_wide = json!({"eigenvalues": vec![1.0; 513]});
+    let mut unlisted = three_band_report();
+    unlisted["eigenvalues"] = json!("3, 2, 1");
     for (report, why) in [
         (ragged.to_string(), "the report's 'eigenvectors' doesn't match its 3 bands"),
         (short.to_string(), "the report's 'cumulative_variances' doesn't match its 3 bands"),
         (too_wide.to_string(), "the report has 513 bands, and a table is made for 1 to 512"),
         ("not a report".to_string(), "the report isn't a JSON object"),
+        (json!({"eigenvectors": []}).to_string(), "the report has no 'eigenvalues' list"),
+        (unlisted.to_string(), "the report has no 'eigenvalues' list"),
     ] {
         let result = finish_pca(&f, &report);
         assert!(tables(&result).is_empty(), "{why}");

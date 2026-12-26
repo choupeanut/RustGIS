@@ -283,6 +283,8 @@ enum Misread {
     Number,
     /// One raster layer, guessed text or an output file.
     Raster,
+    /// Text the tool parses itself, guessed an input file.
+    Text,
 }
 
 /// The runner guesses the type of a parameter its tool doesn't declare from the name and
@@ -330,6 +332,9 @@ fn misread(id: &str, name: &str, role: Option<&str>, data: Option<&str>) -> Opti
             Some("raster"),
         )
         | ("piecewise_contrast_stretch", "greytones", Some("input"), Some("raster")) => Some(Misread::Number),
+        // Guessed a JSON file from "JSON report string from PCA.": the tool parses the text it is
+        // given and reads no file, so staged as an input it took neither JSON nor a name (#5394).
+        ("inverse_pca", "pca_report", Some("input"), Some("json")) => Some(Misread::Text),
         _ => None,
     }
 }
@@ -382,7 +387,7 @@ fn spec_of(m: &Value) -> Option<(ToolSpec, Meta)> {
             Some(Misread::Raster) => Data::Raster,
             Some(Misread::Bool) => Data::Bool,
             Some(Misread::Number) => Data::Number,
-            Some(Misread::Choice(_)) => Data::Other,
+            Some(Misread::Choice(_) | Misread::Text) => Data::Other,
             None if composite_inputs => Data::Raster,
             None => Data::of(p.get("data_kind").and_then(Value::as_str).unwrap_or("")),
         };
@@ -2902,7 +2907,7 @@ fn pca_report_table(name: &str, report: &Value) -> Result<(Dataset, usize), Stri
     let report: Value =
         report.as_str().and_then(|t| serde_json::from_str(t).ok()).filter(Value::is_object).ok_or("the report isn't a JSON object")?;
     let list = |key: &str| report.get(key).and_then(Value::as_array);
-    let n = list("eigenvalues").map_or(0, Vec::len);
+    let n = list("eigenvalues").ok_or("the report has no 'eigenvalues' list")?.len();
     if !(1..=MAX_PCA_BANDS).contains(&n) {
         return Err(format!("the report has {n} bands, and a table is made for 1 to {MAX_PCA_BANDS}"));
     }
