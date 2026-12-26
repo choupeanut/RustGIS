@@ -16,8 +16,8 @@ const MAX_FIELD_NAME: usize = 40;
 fn code(value: ValueRef<'_>) -> Option<i64> {
     let n = match value {
         ValueRef::Int(n) => n,
-        // Whole, and exact as a double.
-        ValueRef::Float(f) if f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_992.0 => f as i64,
+        // Whole, and within an integer's range (-2^63 up), so the cast is exact. Codes are negative.
+        ValueRef::Float(f) if f.fract() == 0.0 && (-9_223_372_036_854_775_808.0..=-999.0).contains(&f) => f as i64,
         _ => return None,
     };
     if n > -999 {
@@ -87,6 +87,21 @@ mod tests {
             assert_eq!(code(ValueRef::Float(f)), None, "{f}");
         }
         assert_eq!(code(ValueRef::Text("-9999")), None);
+        // Past 2^53 a double still holds some of them exactly.
+        assert_eq!(code(ValueRef::Int(-9_999_999_999_999_998)), Some(-9_999_999_999_999_998));
+        assert_eq!(code(ValueRef::Float(-9_999_999_999_999_998.0)), Some(-9_999_999_999_999_998));
+    }
+
+    #[test]
+    fn a_code_past_2_53_is_said_in_a_whole_number_and_a_decimal_field() {
+        let fields = vec![Field::new("n", FieldType::Integer), Field::new("x", FieldType::Double)];
+        let mut ds = Dataset::new("big", GeometryType::None, fields);
+        for _ in 0..3 {
+            ds.push(None, vec![Value::Int(-9_999_999_999_999_998), Value::Float(-9_999_999_999_999_998.0)]);
+        }
+        let said = note("big", &ds).unwrap().english();
+        assert!(said.contains("-9999999999999998 in 'n' (3 rows)"), "{said}");
+        assert!(said.contains("-9999999999999998 in 'x' (3 rows)"), "{said}");
     }
 
     #[test]

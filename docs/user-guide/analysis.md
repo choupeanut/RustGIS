@@ -1341,8 +1341,10 @@ gp.run={"tool":"joinField","params":{"target":"parcels","targetField":"owner_id"
 stand for a missing value, such as -99997, made null, so means, sums and class breaks leave them out.
 `values` gives them: a number, text with numbers separated by commas (`"-99997, -99995"`) or a list,
 up to 100. `fields` names the numeric fields to change (a name or a list); without it, every numeric
-field changes. With a selection, the output holds the selected features. The message says how many
-values became null in each field. The input stays as it was. For one column of a layer you want to
+field changes. With a selection, the output holds the selected features, and with a **Definition
+Query** those the query keeps. The message says how many values became null, gives the count for
+each of the first five fields changed and says how many more changed. The input stays as it was: a
+standalone table's output can't take the table's own name. For one column of a layer you want to
 change in place, use Calculate Field with `nullif(population, -99997)`.
 
 ```text
@@ -1411,8 +1413,9 @@ Numeric sentinels are real values to these statistics: for example, a FEMA vecto
 `STATIC_BFE = -9999` is included in `MEAN`, `MIN` and `COUNT`, not treated as empty. Check the
 dataset's field definitions and exclude its sentinel first: set a **Definition Query** such as
 `STATIC_BFE IS NOT NULL AND STATIC_BFE <> -9999` before running Summary Statistics. That leaves out
-the whole row. To leave out only the value, run **Set Values To Null** (`setValuesToNull`) with
-`"values": -9999` and `"fields": "STATIC_BFE"`, and run the statistics on its output.
+the whole row. To leave out only the value, clear that query (the tool reads only the rows a query
+keeps), run **Set Values To Null** (`setValuesToNull`) with `"values": -9999` and
+`"fields": "STATIC_BFE"`, and run the statistics on its output.
 
 **Count records by month.** To count permits by issue month, start with `issue_date` as a Date/Date-time field or ISO text
 (`YYYY-MM-DD`, optionally followed by a time). Convert other date spellings, such as

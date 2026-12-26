@@ -12,8 +12,8 @@ const MAX_VALUES: usize = 100;
 /// The most fields the message names.
 const MAX_NAMED: usize = 5;
 
-/// A number to make null. A whole one a double holds exactly is an `Int`, so it is compared with
-/// a whole-number field digit for digit.
+/// A number to make null. An `Int` is compared with a whole-number field digit for digit; so is a
+/// whole `Float`, one past 2^53 written with a point or an exponent, such as 1e16.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Code {
     Int(i64),
@@ -37,6 +37,7 @@ impl Code {
             (Code::Int(c), ValueRef::Int(n)) => c == n,
             (Code::Int(c), ValueRef::Float(f)) => f.fract() == 0.0 && f as i128 == i128::from(c),
             (Code::Float(c), ValueRef::Float(f)) => c == f,
+            (Code::Float(c), ValueRef::Int(n)) => c.fract() == 0.0 && c as i128 == i128::from(n),
             _ => false,
         }
     }
@@ -97,8 +98,13 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     if fields.is_empty() {
         return Err(invalid(format!("'{}' has no numeric field", ds.name)));
     }
+    let name = out_name(p, format!("{}_SetNull", ds.name));
+    // A table lands in place of the table of its name: here, of the input it is to leave as it is.
+    if ds.geometry_type == GeometryType::None && name == ds.name {
+        return Err(invalid("'Output Name' is the input table's: the copy would replace it, so give another name".into()));
+    }
     let rs = rows(inp, p, "input", ds);
-    let mut out = copy_schema(ds, out_name(p, format!("{}_SetNull", ds.name)), ds.geometry_type);
+    let mut out = copy_schema(ds, name, ds.geometry_type);
     (out.crs, out.crs_incomplete, out.zm_dropped) = (ds.crs, ds.crs_incomplete, ds.zm_dropped);
     out.polygon_on_left = ds.polygon_on_left;
     // Shares the input's storage where it keeps every row of a part, and changing a column copies
@@ -217,6 +223,27 @@ mod tests {
         let (out, said) = nulled(json!({"values": "9007199254740992"})).unwrap();
         assert_eq!(column(&out, 1), column(&table(), 1));
         assert_eq!(said, ["Set Values To Null: no value in the numeric fields is one of those given"]);
+    }
+
+    #[test]
+    fn a_whole_number_past_2_53_written_as_a_decimal_matches_whole_number_cells() {
+        let mut ds = Dataset::new("d", GeometryType::None, vec![Field::new("n", FieldType::Integer)]);
+        for n in [10_000_000_000_000_000, 10_000_000_000_000_001] {
+            ds.push(None, vec![Value::Int(n)]);
+        }
+        let ds = One(ds, Vec::new());
+        for values in [json!("1e16"), json!("10000000000000000.0"), json!(1e16), json!([1e16])] {
+            let r = crate::run("setValuesToNull", &ds, &json!({"input": "d", "values": values})).unwrap();
+            let Output::Table(out) = r.output else { panic!("a table gives a table") };
+            assert_eq!(column(&out, 0), [Value::Null, Value::Int(10_000_000_000_000_001)], "{values}");
+        }
+    }
+
+    /// A table output of the input's name would take the input's place in the project.
+    #[test]
+    fn a_table_is_not_replaced_by_its_own_copy() {
+        let e = nulled(json!({"values": -99997, "output": "d"})).unwrap_err();
+        assert!(e.contains("'Output Name' is the input table's"), "{e}");
     }
 
     #[test]
