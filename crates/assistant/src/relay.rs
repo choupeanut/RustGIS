@@ -683,7 +683,8 @@ impl Relay {
     /// Shortens [`IDLE_TIMEOUT`] for this relay, so a test can outlast it.
     #[doc(hidden)]
     pub fn set_idle_timeout(&self, idle: Duration) {
-        self.owner.shared.idle_ms.store(u64::try_from(idle.as_millis()).unwrap_or(u64::MAX), SeqCst);
+        let idle = idle.min(IDLE_TIMEOUT);
+        self.owner.shared.idle_ms.store(u64::try_from(idle.as_millis()).unwrap_or(IDLE_TIMEOUT.as_secs() * 1000), SeqCst);
     }
 
     /// Whether the listener is still running (false after [`Relay::stop`] or the last owner's drop).
@@ -1365,10 +1366,11 @@ struct Handshake {
 }
 
 impl Read for Handshake {
-    /// Reads under the handshake deadline (or [`IDLE_TIMEOUT`] once attached), so a slow client
-    /// cannot hold a connection open byte by byte; an expired deadline surfaces as a timeout.
+    /// Reads under the handshake deadline (or the relay's idle timeout once attached), so a slow
+    /// client cannot hold a connection open byte by byte; an expired deadline surfaces as a timeout.
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let deadline = self.deadline.unwrap_or_else(|| Instant::now() + Duration::from_millis(self.shared.idle_ms.load(SeqCst)));
+        let idle = Duration::from_millis(self.shared.idle_ms.load(SeqCst)).min(IDLE_TIMEOUT);
+        let deadline = self.deadline.unwrap_or_else(|| Instant::now().checked_add(idle).unwrap_or_else(Instant::now));
         loop {
             if self.shared.stopped.load(SeqCst) {
                 return Err(std::io::Error::from(std::io::ErrorKind::ConnectionAborted));
@@ -3168,5 +3170,15 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(matches!(s.review(&scope, &engine), Outcome::Refused(e) if e.contains("too long to show in full")));
+    }
+
+    #[test]
+    fn set_idle_timeout_clamps_to_idle_timeout() {
+        let relay = Relay::start(0).unwrap();
+        relay.set_idle_timeout(Duration::MAX);
+        assert_eq!(relay.owner.shared.idle_ms.load(SeqCst), IDLE_TIMEOUT.as_secs() * 1000);
+        relay.set_idle_timeout(Duration::from_millis(250));
+        assert_eq!(relay.owner.shared.idle_ms.load(SeqCst), 250);
+        relay.stop();
     }
 }

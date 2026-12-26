@@ -1015,7 +1015,8 @@ fn attach(port: u16, allow_access: bool, token_file: Option<&str>, timeout: Opti
 }
 
 /// The error for each call in `line` that will get no reply, in the shape `line` was sent: an
-/// array for a batch. The calls aren't sent again: the app may have run them.
+/// array for a non-empty batch, one object otherwise (`[]` included). The calls aren't sent
+/// again: the app may have run them.
 fn unknown_outcome(line: &str, message: &str) -> Value {
     let error = |call: &Value| {
         let id = call.get("id").cloned().unwrap_or(Value::Null);
@@ -1023,7 +1024,7 @@ fn unknown_outcome(line: &str, message: &str) -> Value {
     };
     let sent = serde_json::from_str::<Value>(line).unwrap_or(Value::Null);
     if let Value::Array(batch) = &sent {
-        let calls = batch.iter().filter(|m| rustgis_assistant::mcp::expects_reply(&m.to_string()));
+        let calls = batch.iter().filter(|m| !m.is_object() || rustgis_assistant::mcp::expects_reply(&m.to_string()));
         let errors: Vec<Value> = calls.map(error).collect();
         if !errors.is_empty() {
             return Value::Array(errors);
@@ -1044,11 +1045,11 @@ fn bridge(
 ) -> Result<(), String> {
     let mut replies = std::io::BufReader::new(stream.try_clone().map_err(|e| format!("opening the app's replies: {e}"))?);
     let stream = Arc::new(Mutex::new(stream));
-    // Dropping `_open`, on any return, ends the thread. It isn't joined: exit doesn't wait.
-    let (_open, ended) = std::sync::mpsc::channel::<()>();
+    // Dropping `_hold`, on any return, ends the thread. It isn't joined: exit doesn't wait.
+    let (_hold, stop) = std::sync::mpsc::channel::<()>();
     let writer = Arc::clone(&stream);
     let started = std::thread::Builder::new().name("rustgis-mcp-keepalive".into()).spawn(move || {
-        while ended.recv_timeout(keepalive) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+        while stop.recv_timeout(keepalive) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
             if writer.lock().unwrap_or_else(PoisonError::into_inner).write_all(b"\n").is_err() {
                 break;
             }
@@ -1097,7 +1098,7 @@ fn bridge(
                     let message = match unusable {
                         Some(why) => format!("the RustGIS app's reply can't be passed on ({why}); the call may or may not have run"),
                         None => "the RustGIS app closed the relay before answering; the call may or may not have run. \
-                                 Check that agent access is on in RustGIS, then reconnect"
+                                 Check that RustGIS is open with its MCP Relay running and agent access is on, then reconnect"
                             .to_string(),
                     };
                     let e = unknown_outcome(&line, &message);
@@ -1988,7 +1989,13 @@ mod tests {
     #[test]
     fn a_batch_member_that_is_no_object_keeps_its_error_in_the_array() {
         let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
-        for (batch, ids) in [("[null]".to_string(), vec![Value::Null]), (format!("[{ping},7]"), vec![json!(1), Value::Null])] {
+        let note = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        for (batch, ids) in [
+            ("[null]".to_string(), vec![Value::Null]),
+            (format!("[{ping},7]"), vec![json!(1), Value::Null]),
+            (format!("[[{note}]]"), vec![Value::Null]),
+            (format!("[{ping},[{note}]]"), vec![json!(1), Value::Null]),
+        ] {
             let reply = unknown_outcome(&batch, "gone");
             let errors = reply.as_array().unwrap_or_else(|| panic!("{batch}: {reply}"));
             assert_eq!(errors.iter().map(|e| e["id"].clone()).collect::<Vec<_>>(), ids, "{batch}: {reply}");
