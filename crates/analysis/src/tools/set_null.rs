@@ -19,7 +19,7 @@ const MAX_NAMED: usize = 5;
 struct Code {
     /// None when the number isn't whole or is beyond `i64`: no whole-number cell holds it.
     whole: Option<i64>,
-    /// None for a plain whole number that no double holds: no decimal cell holds it.
+    /// None for a whole number that no double holds: no decimal cell holds it.
     double: Option<f64>,
 }
 
@@ -43,7 +43,11 @@ impl Code {
             return Some(Code::integer(n));
         }
         let code = Code::of(text.parse::<f64>().ok()?)?;
-        Some(Code { whole: whole_number(text), ..code })
+        // A whole number spelled any way matches as the plain one does.
+        match whole_number(text) {
+            Some(n) => Some(Code::integer(n)),
+            None => Some(Code { whole: None, ..code }),
+        }
     }
 
     fn matches(self, value: ValueRef<'_>) -> bool {
@@ -276,6 +280,26 @@ mod tests {
             let r = crate::run("setValuesToNull", &ds, &json!({"input": "d", "values": values})).unwrap();
             let Output::Table(out) = r.output else { panic!("a table gives a table") };
             assert_eq!(column(&out, 0), [Value::Null, Value::Int(10_000_000_000_000_001)], "{values}");
+        }
+    }
+
+    #[test]
+    fn every_spelling_of_a_whole_number_matches_the_same_decimal_cells() {
+        // 2^53: the next whole number, ...993, is one no double holds.
+        const HELD: f64 = 9_007_199_254_740_992.0;
+        let mut ds = Dataset::new("d", GeometryType::None, vec![Field::new("x", FieldType::Double)]);
+        ds.push(None, vec![Value::Float(HELD)]);
+        let ds = One(ds, Vec::new());
+        let left = |values: &str| {
+            let r = crate::run("setValuesToNull", &ds, &json!({"input": "d", "values": values})).unwrap();
+            let Output::Table(out) = r.output else { panic!("a table gives a table") };
+            column(&out, 0)
+        };
+        for values in ["9007199254740993", "9007199254740993.0", "9.007199254740993e15"] {
+            assert_eq!(left(values), [Value::Float(HELD)], "{values}");
+        }
+        for values in ["9007199254740992", "9007199254740992.0", "9.007199254740992e15"] {
+            assert_eq!(left(values), [Value::Null], "{values}");
         }
     }
 
