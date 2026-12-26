@@ -20,6 +20,8 @@ struct Windows {
     close: Vec<ViewportId>,
     /// What each window drew in its last pass.
     texts: HashMap<ViewportId, Vec<String>>,
+    /// The title each window was last given.
+    titles: HashMap<ViewportId, String>,
     /// The passes each window had.
     passes: HashMap<ViewportId, usize>,
     /// What the frames asked of the windows.
@@ -52,6 +54,8 @@ fn system_windows() {
             (close, w.events.remove(&id).unwrap_or_default())
         });
         let size = window.builder.inner_size.unwrap_or(egui::vec2(420.0, 640.0));
+        let title = window.builder.title.clone().unwrap_or_default();
+        WINDOWS.with_borrow_mut(|w| w.titles.insert(id, title));
         let mut input = egui::RawInput {
             viewport_id: id,
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
@@ -871,38 +875,157 @@ mod plugin_panel {
         plugins::unload(id);
     }
 
-    #[test]
-    fn text_being_typed_goes_with_the_panel_to_its_window_and_back() {
-        let _turn = crate::fetching::turn();
-        let id = "ui-window-typing";
-        let mut m: Value = serde_json::from_str(&plugins::testing::panel_manifest(id)).unwrap();
-        m["panel"]["items"] = json!([{"kind": "form", "id": "f", "label": "Form"}]);
-        m["panel"].as_object_mut().unwrap().remove("state");
+    /// The panel of `id` with items `items` in place of the sample's, open in the right pane, with
+    /// system windows or, without `system`, windows inside the app as in the browser.
+    fn with_items(id: &str, items: Value, system: bool) -> Harness<'static, RustGisApp> {
+        let mut m: Value = serde_json::from_str(&plugins::testing::pick_manifest(id)).unwrap();
+        m["panel"]["items"] = items;
         let manifest = m.to_string();
         let decl = plugins::Manifest::parse(&manifest).unwrap().panel.unwrap();
         let mut h = opened(id, &manifest);
+        h.ctx.set_embed_viewports(!system);
         let fields = json!({"items": {"f": {"fields": [{"id": "name", "kind": "text", "label": "Name"}]}}});
         h.state_mut().session.plugin_panels.get_mut(id).unwrap().apply(&decl, &fields);
         steps(&mut h);
+        h
+    }
+
+    /// Clicks the right pane's text box (the one furthest right) and types `text` in it.
+    fn type_in_pane(h: &mut Harness<'static, RustGisApp>, text: &str) {
         let at = h.query_all_by_role(Role::TextInput).map(|n| n.rect()).max_by(|a, b| a.min.x.total_cmp(&b.min.x));
-        let at = at.expect("the form's box, in the right pane").center();
+        let Some(at) = at.map(|r| r.center()) else { panic!("a text box in the right pane") };
         h.event(egui::Event::PointerMoved(at));
         h.event(button(at, true));
         h.step();
         h.event(button(at, false));
         h.step();
-        h.event(egui::Event::Text("Rondonia".into()));
+        h.event(egui::Event::Text(text.into()));
+        steps(h);
+    }
+
+    fn key(key: egui::Key) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }
+    }
+
+    fn form_name(h: &Harness<'static, RustGisApp>, id: &str) -> Option<Value> {
+        h.state().session.plugin_panels[id].form("f").and_then(|f| f.get("name")).cloned()
+    }
+
+    /// Presses Enter where the panel is: in its system window, or in the app's.
+    fn enter(h: &mut Harness<'static, RustGisApp>, in_window: bool) {
+        if in_window {
+            step_with(h, window(), vec![key(egui::Key::Enter)]);
+        } else {
+            h.key_press(egui::Key::Enter);
+        }
+        steps(h);
+    }
+
+    #[test]
+    fn text_being_typed_goes_with_the_panel_to_its_window_and_back() {
+        let _turn = crate::fetching::turn();
+        let items = json!([{"kind": "form", "id": "f", "label": "Form"}]);
+        for (id, system, back) in [
+            ("ui-window-typing", true, false),
+            ("ui-window-typing-back", true, true),
+            ("ui-window-typing-in-app", false, false),
+            ("ui-window-typing-in-app-back", false, true),
+        ] {
+            let mut h = with_items(id, items.clone(), system);
+            type_in_pane(&mut h, "Rondonia");
+            detach(&mut h, true);
+            if back {
+                detach(&mut h, false);
+            }
+            assert_ne!(form_name(&h, id), Some(json!("Rondonia")), "{id}: still being typed");
+            enter(&mut h, system && !back);
+            assert_eq!(form_name(&h, id), Some(json!("Rondonia")), "{id}: Enter sends it");
+            plugins::unload(id);
+        }
+    }
+
+    #[test]
+    fn a_date_being_typed_goes_with_the_panel() {
+        let _turn = crate::fetching::turn();
+        let items = json!([{"kind": "date", "id": "d", "label": "Day"}]);
+        for (id, system) in [("ui-window-date", true), ("ui-window-date-in-app", false)] {
+            let mut h = with_items(id, items.clone(), system);
+            type_in_pane(&mut h, "2024-03-05");
+            detach(&mut h, true);
+            assert_eq!(h.state().session.plugin_panels[id].chosen("d"), None, "{id}: still being typed");
+            enter(&mut h, system);
+            assert_eq!(h.state().session.plugin_panels[id].chosen("d"), Some("2024-03-05"), "{id}: Enter sends it");
+            plugins::unload(id);
+        }
+    }
+
+    #[test]
+    fn escape_in_the_windows_text_box_discards_what_was_typed_and_ends_the_pick() {
+        let _turn = crate::fetching::turn();
+        let pick = json!({"kind": "pick", "id": "spot", "label": "Mark a Spot"});
+        let form = json!({"kind": "form", "id": "f", "label": "Form"});
+        let date = json!({"kind": "date", "id": "d", "label": "Day"});
+        // The box above the pick's button and below it, where the pick's hint ends before the box.
+        for (id, items, typed) in [
+            ("ui-window-escape", [&form, &pick], "Rondonia"),
+            ("ui-window-escape-below", [&pick, &form], "Rondonia"),
+            ("ui-window-escape-date", [&date, &pick], "2024-03-05"),
+            ("ui-window-escape-date-below", [&pick, &date], "2024-03-05"),
+        ] {
+            let mut h = with_items(id, json!(items), true);
+            detach(&mut h, true);
+            click_in_window(&mut h, "Mark a Spot");
+            let boxes = widgets_in(window(), |n| n.role() == Role::TextInput);
+            let Some(&(_, at)) = boxes.first() else { panic!("{id}: a text box in the window") };
+            step_with(&mut h, window(), vec![egui::Event::PointerMoved(at), button(at, true)]);
+            step_with(&mut h, window(), vec![button(at, false)]);
+            step_with(&mut h, window(), vec![egui::Event::Text(typed.into())]);
+            steps(&mut h);
+            assert!(drawn_has(window(), typed), "{id}: {:?}", drawn_in(window()));
+            assert!(h.state().ui.plugin_panel.is_picking_for_tests(), "{id}: the pick still waits");
+            step_with(&mut h, window(), vec![key(egui::Key::Escape)]);
+            steps(&mut h);
+            let panel = &h.state().session.plugin_panels[id];
+            let sent = panel.chosen("d").map(Value::from).or_else(|| form_name(&h, id));
+            assert_ne!(sent, Some(json!(typed)), "{id}: Escape discards it, and nothing is sent");
+            assert!(!drawn_has(window(), typed), "{id}: {:?}", drawn_in(window()));
+            assert!(!h.state().ui.plugin_panel.is_picking_for_tests(), "{id}: and ends the pick, as in the main window");
+            plugins::unload(id);
+        }
+    }
+
+    #[test]
+    fn a_plugins_title_makes_a_window_title_the_system_takes() {
+        let _turn = crate::fetching::turn();
+        let long = format!("Long\u{0}{}", "x".repeat(plugins::panel::MAX_TITLE * 2));
+        for (id, title, translated) in [("ui-window-nul", "Nul\u{0}Title\tHere", None), ("ui-window-long", "Long", Some(long.as_str()))] {
+            let mut m: Value = serde_json::from_str(&plugins::testing::panel_manifest(id)).unwrap();
+            m["panel"]["title"] = json!(title);
+            m["i18n"] = translated.map_or_else(|| json!({}), |t| json!({"en": {"Long": t}}));
+            let mut h = opened(id, &m.to_string());
+            detach(&mut h, true);
+            let given = WINDOWS.with_borrow(|w| w.titles.get(&window()).cloned()).unwrap_or_default();
+            assert!(!given.chars().any(char::is_control), "{id}: {given:?}");
+            assert!(given.chars().count() <= plugins::panel::MAX_TITLE, "{id}: {given:?}");
+            assert!(given.starts_with(if translated.is_some() { "Long x" } else { "Nul Title Here" }), "{id}: {given:?}");
+            plugins::unload(id);
+        }
+    }
+
+    #[test]
+    fn a_panel_left_out_waits_for_a_panel_to_be_opened() {
+        let _turn = crate::fetching::turn();
+        let id = "ui-window-saved";
+        plugins::load(plugins::Package::from_zip(&plugins::testing::panel_package(id)).unwrap(), "test").unwrap();
+        let mut app = RustGisApp::with_sample();
+        crate::detach::restore(&mut app, Some(r#"{"pane.Plugin": {"out": true}}"#));
+        let mut h = app_harness(app);
         steps(&mut h);
-        assert!(drawn_in_main(&h).iter().any(|t| t == "Rondonia"));
-        detach(&mut h, true);
-        assert!(drawn_has(window(), "Rondonia"), "{:?}", drawn_in(window()));
-        detach(&mut h, false);
-        assert!(drawn_in_main(&h).iter().any(|t| t == "Rondonia"), "still there, back in its tab");
-        // Still being typed: Enter sends it.
-        h.key_press(egui::Key::Enter);
-        steps(&mut h);
-        let sent = h.state().session.plugin_panels[id].form("f").and_then(|f| f.get("name")).cloned();
-        assert_eq!(sent, Some(json!("Rondonia")));
+        assert!(h.state().ui.pane_out(RightPane::Plugin));
+        assert_eq!(WINDOWS.with_borrow(|w| w.passes.get(&window()).copied()), None, "no panel, no window");
+        run(&mut h, "ui.pane.plugin", json!({"id": id}));
+        assert_eq!(WINDOWS.with_borrow(|w| w.titles.get(&window()).cloned()).as_deref(), Some("Historical Imagery"));
+        assert!(!h.state().ui.right_open.contains(&RightPane::Plugin));
         plugins::unload(id);
     }
 
@@ -931,6 +1054,8 @@ mod plugin_panel {
         // With no panel to show, the window command says so rather than doing nothing.
         let why = h.state_mut().run("ui.pane.window", json!({"pane": "Plugin", "detached": true})).unwrap_err();
         assert_eq!(why, "No plugin panel is open.");
+        let why = h.state_mut().run("ui.pane.window", json!({"pane": "Plugin", "detached": 1})).unwrap_err();
+        assert_eq!(why, "\"detached\" is true or false", "what is wrong with it, not what is open");
         let (first, second) = ("ui-window-first", "ui-window-second");
         for (id, package) in [(first, plugins::testing::panel_package(first)), (second, plugins::testing::pick_package(second))] {
             plugins::load(plugins::Package::from_zip(&package).unwrap(), "test").unwrap();

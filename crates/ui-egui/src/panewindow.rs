@@ -7,6 +7,7 @@
 //! one window holds the panel last opened, and a pick made from it waits on the main map (#5475).
 
 use egui::Ui;
+use rustgis_engine::plugins::panel::MAX_TITLE;
 use serde_json::Value;
 
 use crate::detach::{self, Detached, Part};
@@ -69,7 +70,12 @@ impl<const I: usize> Part for PaneWindow<I> {
 
     /// A plugin's panel is named by its title, as its tab is.
     fn window_title(app: &RustGisApp) -> String {
-        if PANES[I].0 == RightPane::Plugin { crate::pluginpanel::title(app) } else { Self::title().to_string() }
+        if PANES[I].0 != RightPane::Plugin {
+            return Self::title().to_string();
+        }
+        // The plugin's words, or its translation's: a system takes no NUL in a window's title.
+        let title = crate::pluginpanel::title(app);
+        title.chars().map(|c| if c.is_control() { ' ' } else { c }).take(MAX_TITLE).collect()
     }
 
     fn state(app: &mut RustGisApp) -> &mut Detached {
@@ -97,16 +103,20 @@ impl<const I: usize> Part for PaneWindow<I> {
         Some(app.session.opened)
     }
 
-    /// Esc ends a pick the plugin's panel waits for, as it does in the main window; a text box or
-    /// a popup that has the key keeps it.
+    /// Esc ends a pick the plugin's panel waits for, as it does in the main window, unless a popup
+    /// is open to take it. The key is left for the panel: egui has already taken the focus from a
+    /// box being typed in, which reads this Esc to discard what was typed.
     fn own_keys(app: &mut RustGisApp, ctx: &egui::Context) {
-        if PANES[I].0 == RightPane::Plugin
-            && crate::pluginpanel::is_picking(app)
-            && !ctx.text_edit_focused()
-            && !egui::Popup::is_any_open(ctx)
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            crate::pluginpanel::cancel_pick(app);
+        if PANES[I].0 == RightPane::Plugin && !egui::Popup::is_any_open(ctx) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            app.ui.plugin_panel.end_pick_once_drawn();
+        }
+    }
+
+    /// The pick Esc ended: only now, so the panel was drawn as it was when the key went down, and a
+    /// box in it is still the one that lost the focus.
+    fn over(app: &mut RustGisApp, ctx: &egui::Context) {
+        if PANES[I].0 == RightPane::Plugin && crate::pluginpanel::end_pick(app) {
+            ctx.request_repaint();
         }
     }
 
@@ -204,10 +214,7 @@ pub(crate) fn command(app: &mut RustGisApp, params: &Value) -> Result<(), String
         return Err(crate::i18n::fmt("\"pane\" is one of {names}", &[("names", &names.join(", "))]));
     };
     // With no plugin's panel to show, a window would open with nothing in it, or not at all.
-    if PANES[i].0 == RightPane::Plugin
-        && app.ui.plugin_panel.plugin.is_none()
-        && params.get("detached").and_then(Value::as_bool) != Some(false)
-    {
+    if PANES[i].0 == RightPane::Plugin && app.ui.plugin_panel.plugin.is_none() && for_pane!(i, detach::target, app, params)? {
         return Err(tl!("No plugin panel is open.").to_string());
     }
     for_pane!(i, detach::command, app, params)

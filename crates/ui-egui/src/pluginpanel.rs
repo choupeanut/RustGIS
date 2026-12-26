@@ -39,8 +39,10 @@ pub struct State {
     /// The frame the pane was last drawn on: one hidden in between drops what was being typed or
     /// dragged in it.
     drawn: u64,
-    /// The viewport it was last drawn in: the right pane's, or the panel's own window.
-    viewport: Option<egui::ViewportId>,
+    /// The viewport and layer it was last drawn in: the right pane's, or the panel's own window.
+    place: Option<(egui::ViewportId, egui::LayerId)>,
+    /// Esc ended the pick from the panel's window, whose panel is still to be drawn.
+    ending_pick: bool,
     /// The month each date's calendar shows (year, month), by widget id.
     calendar: HashMap<String, (i32, u32)>,
     /// Each tree's open nodes, and what its search box holds, by widget id.
@@ -223,7 +225,8 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     // Counted by the main window's frames: its own window's count is another one, and coming back
     // from it isn't time out of sight.
     let frame = ui.ctx().cumulative_frame_nr_for(egui::ViewportId::ROOT);
-    let viewport = ui.ctx().viewport_id();
+    // The system window, or in the browser the window inside the app: a layer of its own.
+    let place = (ui.ctx().viewport_id(), ui.layer_id());
     let pane = &mut app.ui.plugin_panel;
     if pane.drawn.saturating_add(1) < frame {
         pane.date_text.clear();
@@ -234,7 +237,7 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     pane.drawn = frame;
     // Moved between the right pane and its window: a box being typed in (the only kind with a
     // draft) takes the keys where it is now, so what is typed can still be confirmed.
-    let moved = pane.viewport.replace(viewport).is_some_and(|was| was != viewport);
+    let moved = pane.place.replace(place).is_some_and(|was| was != place);
     pane.date_text.retain(|k, _| items.iter().any(|d| d.kind == "date" && d.key() == k && enabled(d, &state)));
     let mut i = 0;
     let mut clicks: Vec<String> = Vec::new();
@@ -610,9 +613,20 @@ fn waiting_pick(app: &mut RustGisApp) -> Option<(String, PanelItemDecl)> {
     item.map(|i| (pid, i))
 }
 
-/// Whether a pick waits for the map.
-pub(crate) fn is_picking(app: &RustGisApp) -> bool {
-    app.ui.plugin_panel.picking.is_some()
+impl State {
+    /// Asks [`end_pick`] to end the pick waiting for the map, if there is one.
+    pub(crate) fn end_pick_once_drawn(&mut self) {
+        self.ending_pick = self.picking.is_some();
+    }
+}
+
+/// Ends the pick [`State::end_pick_once_drawn`] asked about. Whether it did.
+pub(crate) fn end_pick(app: &mut RustGisApp) -> bool {
+    let ending = std::mem::take(&mut app.ui.plugin_panel.ending_pick);
+    if ending {
+        cancel_pick(app);
+    }
+    ending
 }
 
 /// Ends a pick waiting for the map (another tool was chosen: Esc chooses Explore), dropping a box
@@ -1175,7 +1189,8 @@ fn date(
         if resp.lost_focus() {
             app.ui.plugin_panel.date_text.remove(id);
             let typed = text.trim();
-            if typed != stored {
+            // As in a form's box, Escape discards what was typed.
+            if !ui.input(|i| i.key_pressed(egui::Key::Escape)) && typed != stored {
                 if typed.is_empty() {
                     picked = Some(Value::Null);
                 } else if parse(typed).is_some() {
