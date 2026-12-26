@@ -165,11 +165,12 @@ const PCA_REPORT: &str = "pca_report.json";
 /// The most bands a PCA report is made into a table for: the table has `4 + 2 × bands` columns.
 const MAX_PCA_BANDS: usize = 512;
 
-/// The longest `pca_report` argument passed to the runner, kept safely below the OS command-line
-/// limit (32 KiB on Windows, 128 KiB per argument on Linux).
-#[cfg(windows)]
+/// The longest `pca_report` argument passed to the native runner, kept safely below the OS
+/// command-line limit (32 KiB on Windows, 128 KiB per argument on Linux). Browser runs pass
+/// arguments in memory to the WASI runner and do not hit an OS command-line limit.
+#[cfg(all(not(target_arch = "wasm32"), windows))]
 const MAX_PCA_REPORT_ARG: usize = 24 * 1024;
-#[cfg(not(windows))]
+#[cfg(all(not(target_arch = "wasm32"), not(windows)))]
 const MAX_PCA_REPORT_ARG: usize = 100 * 1024;
 
 /// The column of a PCA report table holding each component's weight of one band, before its number.
@@ -1667,6 +1668,7 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
                     } else {
                         pca_report_of(inputs, trimmed).map_err(|e| format!("{}: {e}", spec.name))?
                     };
+                    #[cfg(not(target_arch = "wasm32"))]
                     if report.len() > MAX_PCA_REPORT_ARG {
                         return Err(pca_report_too_large(spec.name, report.len()));
                     }
@@ -1703,6 +1705,7 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
                 if p.default.as_ref().is_some_and(|d| is_default(&v, d, p.data)) {
                     continue;
                 }
+                #[cfg(not(target_arch = "wasm32"))]
                 if id == "inverse_pca" && p.name == "pca_report" {
                     let bytes = match &v {
                         Value::String(s) => s.len(),
@@ -2925,6 +2928,7 @@ fn numbered_output<'a>(tool: &str, requested: &str, written: &'a str) -> Option<
     (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())).then_some((kind, number))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn pca_report_too_large(tool: &str, bytes: usize) -> String {
     format!(
         "{tool}: 'pca_report' is {bytes} bytes, past the {MAX_PCA_REPORT_ARG}-byte argument limit: run PCA on a smaller subset of bands"
@@ -2934,8 +2938,8 @@ fn pca_report_too_large(tool: &str, bytes: usize) -> String {
 /// Principal Component Analysis's report (the JSON text or object it prints) as a table named
 /// `name`, one row for each component: its eigenvalue, the variance it explains, its eigenvector
 /// and its factor loadings. Also how many values were null (NaN to the tool), which are left
-/// empty, and whether Inverse PCA can read it back: every eigenvector value is there.
-fn pca_report_table(name: &str, report: &Value) -> Result<(Dataset, usize, bool), String> {
+/// empty, and any reason Inverse PCA cannot read it back (`None` when usable).
+fn pca_report_table(name: &str, report: &Value) -> Result<(Dataset, usize, Option<String>), String> {
     let report: Value = match report {
         Value::String(text) => serde_json::from_str(text).ok(),
         other => Some(other.clone()),
@@ -2984,8 +2988,21 @@ fn pca_report_table(name: &str, report: &Value) -> Result<(Dataset, usize, bool)
         }));
         table.push(None, row);
     }
-    let reversible = list("eigenvectors").is_some_and(|rows| rows.iter().filter_map(Value::as_array).flatten().all(Value::is_number));
-    Ok((table, empty, reversible))
+    let unusable = if !list("eigenvectors").is_some_and(|rows| rows.iter().filter_map(Value::as_array).flatten().all(Value::is_number)) {
+        Some("some of its eigenvector values are empty".to_string())
+    } else {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let bytes = report.get("eigenvectors").map(|e| json!({ "eigenvectors": e }).to_string().len()).unwrap_or(0);
+            (bytes > MAX_PCA_REPORT_ARG)
+                .then(|| format!("its eigenvectors are {bytes} bytes, past the {MAX_PCA_REPORT_ARG}-byte argument limit"))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
+    };
+    Ok((table, empty, unusable))
 }
 
 /// The report Inverse PCA reads, made from the PCA report table named `name`: its eigenvectors,
@@ -3176,12 +3193,11 @@ pub(crate) fn finish_within(
         && let Some(report) = outputs.get("report")
     {
         match pca_report_table(name, report) {
-            Ok((table, empty, reversible)) => {
+            Ok((table, empty, unusable)) => {
                 emptied_note(name, empty, &mut losses);
-                let next = if reversible {
-                    "To reverse the components, give Inverse PCA that name in 'pca_report'"
-                } else {
-                    "Inverse PCA can't use it: some of its eigenvector values are empty"
+                let next = match unusable {
+                    None => "To reverse the components, give Inverse PCA that name in 'pca_report'".to_string(),
+                    Some(why) => format!("Inverse PCA can't use it: {why}"),
                 };
                 messages.push(format!("{}: the report is in the table '{name}'. {next}", job.name));
                 layers.push(OutputLayer::Table(table));

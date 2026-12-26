@@ -1508,28 +1508,53 @@ fn a_pca_report_table_is_read_whole_or_not_offered() {
     assert_eq!(tables(&object_result).len(), 1);
     assert_eq!(tables(&object_result)[0].features.len(), 3);
 
-    // Oversized reports (both from a wide 200-band table and pasted JSON text) are refused before spawn.
-    let wide_n = 200;
-    let mut wide_fields = vec![rustgis_data::Field::new("component", rustgis_data::FieldType::Integer)];
-    wide_fields.extend((1..=wide_n).map(|b| rustgis_data::Field::new(format!("{EIGENVECTOR_COLUMN}{b}"), rustgis_data::FieldType::Double)));
-    let mut wide = Dataset::new("wide", rustgis_data::GeometryType::None, wide_fields);
-    for r in 0..wide_n {
-        let mut row = Vec::with_capacity(wide_n + 1);
-        row.push(rustgis_data::Value::Int(r as i64 + 1));
-        row.extend((0..wide_n).map(|c| rustgis_data::Value::Float(if r == c { 1.0 } else { 0.123456789 })));
-        wide.push(None, row);
+    // Oversized reports (both from a wide 200-band table and pasted JSON text) are refused before
+    // native spawn, and PCA completion notes the size limit instead of offering Inverse PCA.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let wide_n = 200;
+        let mut wide_fields = vec![rustgis_data::Field::new("component", rustgis_data::FieldType::Integer)];
+        wide_fields
+            .extend((1..=wide_n).map(|b| rustgis_data::Field::new(format!("{EIGENVECTOR_COLUMN}{b}"), rustgis_data::FieldType::Double)));
+        let mut wide = Dataset::new("wide", rustgis_data::GeometryType::None, wide_fields);
+        for r in 0..wide_n {
+            let mut row = Vec::with_capacity(wide_n + 1);
+            row.push(rustgis_data::Value::Int(r as i64 + 1));
+            row.extend((0..wide_n).map(|c| rustgis_data::Value::Float(if r == c { 1.0 } else { 0.123456789 })));
+            wide.push(None, row);
+        }
+        let table_err = inverse(&wide).unwrap_err();
+        assert!(
+            table_err.contains(&format!("past the {MAX_PCA_REPORT_ARG}-byte argument limit")),
+            "expected arg-limit refusal for 200-band table, got: {table_err}"
+        );
+        let oversized_json = format!(r#"{{"eigenvectors":[[{}]]}}"#, "0.1,".repeat(MAX_PCA_REPORT_ARG / 4 + 10) + "0.1");
+        let json_err = prepare_with(&spec, &meta, &f, &json!({"inputs": "dem;dem;dem", "pca_report": oversized_json})).unwrap_err();
+        assert!(
+            json_err.contains(&format!("past the {MAX_PCA_REPORT_ARG}-byte argument limit")),
+            "expected arg-limit refusal for oversized JSON report, got: {json_err}"
+        );
+
+        let wide_vec: Vec<f64> = (0..wide_n).map(|_| 0.123456789).collect();
+        let wide_mat: Vec<Vec<f64>> = (0..wide_n).map(|_| wide_vec.clone()).collect();
+        let wide_report = json!({
+            "eigenvalues": vec![1.0; wide_n],
+            "explained_variances": vec![0.5; wide_n],
+            "cumulative_variances": vec![100.0; wide_n],
+            "eigenvectors": wide_mat,
+            "factor_loadings": wide_mat,
+        });
+        let wide_result = finish_pca(&f, &wide_report.to_string());
+        assert_eq!(tables(&wide_result).len(), 1);
+        assert!(
+            wide_result.messages.iter().any(|m| {
+                m.contains("Inverse PCA can't use it: its eigenvectors are")
+                    && m.contains(&format!("past the {MAX_PCA_REPORT_ARG}-byte argument limit"))
+            }),
+            "expected size-limit warning in PCA completion message, got: {:?}",
+            wide_result.messages
+        );
     }
-    let table_err = inverse(&wide).unwrap_err();
-    assert!(
-        table_err.contains(&format!("past the {MAX_PCA_REPORT_ARG}-byte argument limit")),
-        "expected arg-limit refusal for 200-band table, got: {table_err}"
-    );
-    let oversized_json = format!(r#"{{"eigenvectors":[[{}]]}}"#, "0.1,".repeat(MAX_PCA_REPORT_ARG / 4 + 10) + "0.1");
-    let json_err = prepare_with(&spec, &meta, &f, &json!({"inputs": "dem;dem;dem", "pca_report": oversized_json})).unwrap_err();
-    assert!(
-        json_err.contains(&format!("past the {MAX_PCA_REPORT_ARG}-byte argument limit")),
-        "expected arg-limit refusal for oversized JSON report, got: {json_err}"
-    );
 }
 
 /// Panchromatic Sharpening's default output, one `UInt32` band of packed colour `0xAABBGGRR`,
