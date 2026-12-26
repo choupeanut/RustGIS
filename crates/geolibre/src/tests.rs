@@ -1476,6 +1476,13 @@ fn a_pca_report_table_is_read_whole_or_not_offered() {
     let passed = args.iter().find_map(|a| a.strip_prefix("--pca_report=")).unwrap();
     assert_eq!(serde_json::from_str::<Value>(passed).unwrap(), json!({"eigenvectors": three_band_report()["eigenvectors"]}));
 
+    // A report's JSON is never looked up, even where a table is named the same.
+    let text = r#"{"eigenvectors": [[1]]}"#;
+    let mut named_as_json = table.clone();
+    named_as_json.name = text.into();
+    let args = inverse(&named_as_json).unwrap().argv("/work");
+    assert_eq!(args.iter().find_map(|a| a.strip_prefix("--pca_report=")), Some(text));
+
     // Without `eigenvector_band2`, one row would read as a whole report of one band.
     let kept: Vec<usize> = (0..table.fields.len()).filter(|&c| table.fields[c].name != "eigenvector_band2").collect();
     let mut gapped = Dataset::new("gapped", rustgis_data::GeometryType::None, kept.iter().map(|&c| table.fields[c].clone()).collect());

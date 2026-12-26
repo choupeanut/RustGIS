@@ -1648,11 +1648,12 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
             }
             Role::Option => {
                 let Some(raw) = value_of(&p.name) else { continue };
-                // Text naming a table is PCA's report table, even a name that starts like JSON;
-                // the report's JSON goes as given.
+                // The report's JSON object goes as given; any other text names PCA's report
+                // table. Approvals tell the two apart the same way.
                 if id == "inverse_pca"
                     && p.name == "pca_report"
-                    && let Some(named) = raw.as_str().map(str::trim).filter(|s| inputs.dataset(s).is_some() || !s.starts_with('{'))
+                    && let Some(named) =
+                        raw.as_str().map(str::trim).filter(|s| serde_json::from_str::<serde_json::Map<String, Value>>(s).is_err())
                 {
                     let report = pca_report_of(inputs, named).map_err(|e| format!("{}: {e}", spec.name))?;
                     job.args.push((p.name.clone(), Arg::Value(Value::String(report))));
