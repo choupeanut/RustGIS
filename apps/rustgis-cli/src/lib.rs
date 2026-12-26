@@ -34,6 +34,7 @@
 
 use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// `println!` that ignores a closed pipe (`rustgis-cli commands | head`).
 macro_rules! out {
@@ -1009,32 +1010,78 @@ fn attach(port: u16, allow_access: bool, token_file: Option<&str>, timeout: Opti
         eprintln!("rustgis-cli: --yes applies only to legacy relays. The desktop app uses its Connected agent access setting.");
     }
     eprintln!("rustgis-cli: MCP server ready (the open RustGIS app at 127.0.0.1:{port})");
-    let mut input = std::io::BufReader::new(stream.try_clone().map_err(|e| format!("opening the app's replies: {e}"))?);
-    let mut stdin = std::io::stdin().lock();
-    let mut stdout = std::io::stdout().lock();
+    let keepalive = rustgis_assistant::relay::IDLE_TIMEOUT / 5;
+    bridge(stream, &mut std::io::stdin().lock(), &mut std::io::stdout().lock(), keepalive)
+}
+
+/// Passes `input`'s messages to the relay on `stream`, already attached, and its replies to
+/// `output`, until `input` ends. The relay closes a client silent for its idle limit and ignores
+/// empty lines, so one is sent every `keepalive` (#4967).
+fn bridge(
+    stream: std::net::TcpStream,
+    input: &mut impl std::io::BufRead,
+    output: &mut impl Write,
+    keepalive: std::time::Duration,
+) -> Result<(), String> {
+    let mut replies = std::io::BufReader::new(stream.try_clone().map_err(|e| format!("opening the app's replies: {e}"))?);
+    let stream = Arc::new(Mutex::new(stream));
+    // Dropping `_open`, on any return, ends the thread. It isn't joined: exit doesn't wait.
+    let (_open, ended) = std::sync::mpsc::channel::<()>();
+    let writer = Arc::clone(&stream);
+    let started = std::thread::Builder::new().name("rustgis-mcp-keepalive".into()).spawn(move || {
+        while ended.recv_timeout(keepalive) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            if writer.lock().unwrap_or_else(PoisonError::into_inner).write_all(b"\n").is_err() {
+                break;
+            }
+        }
+    });
+    if let Err(e) = started {
+        eprintln!("rustgis-cli: couldn't keep the connection open through pauses ({e}); RustGIS closes it after 5 minutes without a call");
+    }
     loop {
-        let line = match rustgis_assistant::framing::read_message(&mut stdin, rustgis_assistant::framing::Oversize::Skip) {
+        let line = match rustgis_assistant::framing::read_message(input, rustgis_assistant::framing::Oversize::Skip) {
             Ok(Some(line)) => line,
             Ok(None) => break,
             Err(why) => {
                 let e = json!({"jsonrpc": "2.0", "id": Value::Null, "error": {"code": -32700, "message": read_error(why, "reading standard input")}});
-                let _ = writeln!(stdout, "{e}").and_then(|()| stdout.flush());
+                let _ = writeln!(output, "{e}").and_then(|()| output.flush());
                 continue;
             }
         };
         if line.trim().is_empty() {
             continue;
         }
-        writeln!(stream, "{line}").and_then(|()| stream.flush()).map_err(|e| format!("sending to the app: {e}"))?;
-        if !rustgis_assistant::mcp::expects_reply(&line) {
-            continue;
-        }
-        let reply = match rustgis_assistant::framing::read_message(&mut input, rustgis_assistant::framing::Oversize::Stop) {
-            Ok(Some(reply)) => reply,
-            Ok(None) => return Err("the RustGIS app closed the relay".into()),
-            Err(why) => return Err(format!("the app's reply: {why}")),
+        let sent = {
+            let mut stream = stream.lock().unwrap_or_else(PoisonError::into_inner);
+            writeln!(stream, "{line}").and_then(|()| stream.flush())
         };
-        writeln!(stdout, "{reply}").and_then(|()| stdout.flush()).map_err(|e| format!("writing to standard output: {e}"))?;
+        let expects = rustgis_assistant::mcp::expects_reply(&line);
+        let reply = match sent {
+            Ok(()) if !expects => continue,
+            Ok(()) => match rustgis_assistant::framing::read_message(&mut replies, rustgis_assistant::framing::Oversize::Stop) {
+                Ok(Some(reply)) => Ok(reply),
+                Ok(None) => Err("the RustGIS app closed the relay".to_string()),
+                Err(why @ rustgis_assistant::framing::Error::Io(_)) => Err(format!("the app's reply: {why}")),
+                // The relay is still there: it is the reply that can't be passed on.
+                Err(why) => return Err(format!("the app's reply: {why}")),
+            },
+            Err(e) => Err(format!("sending to the app: {e}")),
+        };
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(why) => {
+                // The call isn't sent again: the app may have run it.
+                if expects {
+                    let id = serde_json::from_str::<Value>(&line).ok().and_then(|m| m.get("id").cloned()).unwrap_or(Value::Null);
+                    let message = "the RustGIS app closed the relay before answering; the call may or may not have run. \
+                                   Check that agent access is on in RustGIS, then reconnect";
+                    let e = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32003, "message": message}});
+                    let _ = writeln!(output, "{e}").and_then(|()| output.flush());
+                }
+                return Err(why);
+            }
+        };
+        writeln!(output, "{reply}").and_then(|()| output.flush()).map_err(|e| format!("writing to standard output: {e}"))?;
     }
     Ok(())
 }
@@ -1722,6 +1769,108 @@ fn explain_words(args: &[String]) -> Result<Vec<&str>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustgis_assistant::relay::{Relay, read_token};
+    use std::io::{BufRead, BufReader, Read};
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::time::{Duration, Instant};
+
+    /// The bridge's standard input, fed line by line by the test.
+    struct Input(Receiver<String>, std::collections::VecDeque<u8>);
+
+    impl Read for Input {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.1.is_empty() {
+                match self.0.recv() {
+                    Ok(line) => self.1.extend(line.bytes()),
+                    Err(_) => return Ok(0),
+                }
+            }
+            self.1.read(buf)
+        }
+    }
+
+    /// The bridge's standard output, each write sent to the test.
+    struct Output(Sender<Vec<u8>>);
+
+    impl Write for Output {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let _ = self.0.send(buf.to_vec());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A bridge attached to a real relay, running on a thread of its own.
+    struct Bridge {
+        relay: Relay,
+        session: Session,
+        send: Sender<String>,
+        got: Receiver<Vec<u8>>,
+        ended: std::thread::JoinHandle<Result<(), String>>,
+    }
+
+    impl Bridge {
+        fn start(idle: Duration, keepalive: Duration) -> Bridge {
+            let relay = Relay::start(0).unwrap();
+            relay.set_idle_timeout(idle);
+            let mut stream = std::net::TcpStream::connect(("127.0.0.1", relay.port())).unwrap();
+            let token = read_token(relay.port()).unwrap();
+            let hello = json!({"jsonrpc": "2.0", "method": "rustgis/attach", "params": {"access": false, "token": token}});
+            writeln!(stream, "{hello}").unwrap();
+            let (send, lines) = channel();
+            let (writes, got) = channel();
+            let ended = std::thread::Builder::new()
+                .spawn(move || {
+                    bridge(stream, &mut BufReader::new(Input(lines, Default::default())), &mut Output(writes), keepalive)
+                        .inspect_err(|why| eprintln!("the bridge ended: {why}"))
+                })
+                .unwrap();
+            Bridge { relay, session: Session::new(Project::default()), send, got, ended }
+        }
+
+        /// Sends a `ping` and answers the relay's queue until the bridge writes its reply.
+        fn ping(&mut self, id: u64) -> Value {
+            self.send.send(format!("{}\n", json!({"jsonrpc": "2.0", "id": id, "method": "ping"}))).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut reply = Vec::new();
+            while reply.last() != Some(&b'\n') {
+                assert!(Instant::now() < deadline, "no reply to ping {id}");
+                self.relay.poll(&mut self.session);
+                if let Ok(bytes) = self.got.recv_timeout(Duration::from_millis(5)) {
+                    reply.extend(bytes);
+                }
+            }
+            BufReader::new(reply.as_slice()).lines().next().map(|l| serde_json::from_str(&l.unwrap()).unwrap()).unwrap()
+        }
+    }
+
+    /// #4967: the relay closes a client silent past its idle limit, so the bridge says something
+    /// while its own client pauses.
+    #[test]
+    fn bridge_keeps_an_idle_client_attached() {
+        let mut b = Bridge::start(Duration::from_secs(1), Duration::from_millis(100));
+        assert_eq!(b.ping(1)["id"], 1);
+        std::thread::sleep(Duration::from_millis(2500)); // test-wait: the pause outlasts the relay's idle limit
+        let reply = b.ping(2);
+        assert_eq!(reply["id"], 2, "{reply}");
+        assert!(reply["result"].is_object(), "{reply}");
+        drop(b.send);
+        assert_eq!(b.ended.join().unwrap(), Ok(()));
+    }
+
+    /// #4967: a call the relay closes on gets an answer saying its outcome is unknown.
+    #[test]
+    fn bridge_answers_a_call_the_closed_relay_never_did() {
+        let mut b = Bridge::start(Duration::from_secs(60), Duration::from_secs(60));
+        assert_eq!(b.ping(1)["id"], 1);
+        b.relay.stop();
+        let reply = b.ping(3);
+        assert_eq!((&reply["id"], &reply["error"]["code"]), (&json!(3), &json!(-32003)), "{reply}");
+        assert!(b.ended.join().unwrap().is_err());
+    }
 
     #[test]
     fn explain_refuses_an_unknown_option_and_takes_the_common_ones() {

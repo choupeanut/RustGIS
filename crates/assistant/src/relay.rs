@@ -85,8 +85,9 @@ const MAX_PREAUTH_CONNECTIONS: usize = 4;
 const MAX_QUEUE: usize = 64;
 /// How long a new connection may take to send its attach.
 const PREAUTH_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long an attached client may stay silent before the relay closes it.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long an attached client may stay silent before the relay closes it. `rustgis-cli mcp
+/// --attach` sends an empty line well within it.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// How long a reply may take to be written to a client.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a request waits for the app to run it; after that it is cancelled.
@@ -157,6 +158,8 @@ struct Shared {
     next_id: AtomicU64,
     /// Connections that have not attached yet.
     preauth: AtomicUsize,
+    /// [`IDLE_TIMEOUT`] in milliseconds, unless a test shortened it.
+    idle_ms: AtomicU64,
     /// Authenticated connections.
     attached: AtomicUsize,
     /// What the attached clients call themselves (MCP's `clientInfo.name`), by connection id.
@@ -640,6 +643,7 @@ impl Relay {
             streams: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(0),
             preauth: AtomicUsize::new(0),
+            idle_ms: AtomicU64::new(IDLE_TIMEOUT.as_secs() * 1000),
             attached: AtomicUsize::new(0),
             clients: Mutex::new(BTreeMap::new()),
             reply_wait,
@@ -674,6 +678,12 @@ impl Relay {
     /// The port the listener is on (what `start(0)` chose).
     pub fn port(&self) -> u16 {
         self.owner.port
+    }
+
+    /// Shortens [`IDLE_TIMEOUT`] for this relay, so a test can outlast it.
+    #[doc(hidden)]
+    pub fn set_idle_timeout(&self, idle: Duration) {
+        self.owner.shared.idle_ms.store(u64::try_from(idle.as_millis()).unwrap_or(u64::MAX), SeqCst);
     }
 
     /// Whether the listener is still running (false after [`Relay::stop`] or the last owner's drop).
@@ -1358,7 +1368,7 @@ impl Read for Handshake {
     /// Reads under the handshake deadline (or [`IDLE_TIMEOUT`] once attached), so a slow client
     /// cannot hold a connection open byte by byte; an expired deadline surfaces as a timeout.
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let deadline = self.deadline.unwrap_or_else(|| Instant::now() + IDLE_TIMEOUT);
+        let deadline = self.deadline.unwrap_or_else(|| Instant::now() + Duration::from_millis(self.shared.idle_ms.load(SeqCst)));
         loop {
             if self.shared.stopped.load(SeqCst) {
                 return Err(std::io::Error::from(std::io::ErrorKind::ConnectionAborted));
