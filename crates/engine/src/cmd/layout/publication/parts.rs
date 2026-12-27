@@ -2,6 +2,10 @@
 //! the options its element takes elsewhere.
 
 use super::*;
+use crate::render::layout::{MAX_MEASURED_LINES, nice_step};
+use rustgis_data::raster::Crs;
+use rustgis_data::raster::wkt::utm_of_code;
+use rustgis_map::layout::{MAX_MEASURED_STEP, MIN_MEASURED_STEP};
 
 /// A north arrow's: when it is drawn, and its look as `layout.update` takes it.
 const NORTH_ARROW_KEYS: &[&str] = &["show", "style", "fill", "outline"];
@@ -50,6 +54,99 @@ pub(super) fn publication_grid(p: &Value, default: Grid) -> Result<Option<Grid>,
         }
         Ok(grid)
     })
+}
+
+/// What a publication's reference says of its measured grid (#4530).
+pub(super) struct MeasuredSaid {
+    /// What the line calls it, with its system when that isn't the map's.
+    pub(super) name: String,
+    /// What `{grid}` reads: its step, and its step across when it has one of its own.
+    pub(super) step: String,
+}
+
+/// A measured grid's system at `at` (longitude/latitude), and the code that names it.
+fn grid_system(map: &Map, g: &Grid, at: Coord) -> Option<(Crs, String)> {
+    let crs = crate::render::layout::measured_crs(g, map, at)?;
+    // The map's own system is held as its definition: named by the map's code.
+    let code = if g.crs.is_none() && crs.epsg() == 0 { map.projection.code() } else { crs.label() };
+    Some((crs, code))
+}
+
+/// Gives a measured grid without a step one for an area `span_m` ground metres across, as a
+/// graticule gets one by the extent, and says what the reference reads. `None`, the grid as it
+/// was, for a graticule, one without a system, or a step so fine that drawing would widen it.
+pub(super) fn measured_said(
+    map: &Map,
+    grid: Option<&mut Grid>,
+    at: Coord,
+    span_m: f64,
+    language: SheetLanguage,
+    comma: bool,
+) -> Option<MeasuredSaid> {
+    let grid = grid.filter(|g| g.kind == GridKind::Measured)?;
+    let (crs, code) = grid_system(map, grid, at)?;
+    let unit = crs.metres_per_unit();
+    let span = span_m / unit;
+    if !(span.is_finite() && span > 0.0) {
+        return None;
+    }
+    let drawn = |step: f64| span / step <= MAX_MEASURED_LINES;
+    let step = if grid.step > 0.0 {
+        grid.step
+    } else {
+        let step = nice_step(span, MIN_MEASURED_STEP);
+        // (MGRS's squares are drawn whole at most 100 km apart, as the renderer picks.)
+        if grid.mgrs { step.min(100_000.0) } else { step.min(MAX_MEASURED_STEP) }
+    };
+    let across = grid.step_y.filter(|_| !grid.mgrs);
+    if !(drawn(step) && across.is_none_or(drawn)) {
+        return None;
+    }
+    grid.step = step;
+    let utm = Crs::parse_coded(&code).ok().and_then(|c| utm_of_code(u32::from(c.epsg()))).is_some();
+    let mut name = match (grid.mgrs, utm) {
+        (true, _) => language.mgrs_grid,
+        (false, true) => language.utm_grid,
+        (false, false) => language.grid,
+    }
+    .to_string();
+    // The line's datum is the map's, so a grid in another system names its own.
+    if grid.crs.is_some() && map.own_system() != Some(crs) && code != map.projection.code() {
+        name = format!("{name} ({code})");
+    }
+    let length = |v: f64| length_text(v, unit, comma);
+    let step = across.map_or_else(|| length(step), |y| format!("{} × {}", length(step), length(y)));
+    Some(MeasuredSaid { name, step })
+}
+
+/// The answer's `"grid"` for a measured grid the reference names, its system as the frame centred
+/// on `at` draws it.
+pub(super) fn measured_answer(map: &Map, g: &Grid, at: Coord) -> Option<Value> {
+    let (_, code) = grid_system(map, g, at)?;
+    let mut answer = serde_json::Map::new();
+    answer.insert("type".into(), json!(g.kind.code()));
+    answer.insert("crs".into(), json!(code));
+    answer.insert("step".into(), json!(g.step));
+    if let Some(y) = g.step_y.filter(|_| !g.mgrs) {
+        answer.insert("stepY".into(), json!(y));
+    }
+    Some(Value::Object(answer))
+}
+
+/// A measured grid's step as the reference prints it: `500 m`, `2,5 km` or `5000 ft`.
+fn length_text(v: f64, metres_per_unit: f64, comma: bool) -> String {
+    let number = |v: f64| {
+        let text = ((v * 1000.0).round() / 1000.0).to_string();
+        if comma { text.replace('.', ",") } else { text }
+    };
+    if (metres_per_unit - 1.0).abs() < 1e-9 {
+        if v >= 1000.0 { format!("{} km", number(v / 1000.0)) } else { format!("{} m", number(v)) }
+    } else if (metres_per_unit - 0.3048).abs() < 1e-5 {
+        // (Feet, international or US survey.)
+        format!("{} ft", number(v))
+    } else {
+        format!("{} units", number(v))
+    }
 }
 
 /// The scale bar, its text `text_pt` points unless `"scaleBar"` says otherwise, or none. Its

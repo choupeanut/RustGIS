@@ -76,7 +76,7 @@ pub(super) fn graticule_lines(g: &Grid, ext: Extent, comma: bool, lines: &mut Ve
 
 /// The most lines a measured grid draws each way: past them its step is widened to draw at most
 /// [`WIDENED_LINES`].
-pub(super) const MAX_MEASURED_LINES: f64 = 100.0;
+pub const MAX_MEASURED_LINES: f64 = 100.0;
 /// About how many lines a step too fine for the frame is widened to.
 pub(super) const WIDENED_LINES: f64 = 50.0;
 
@@ -242,7 +242,7 @@ pub fn measured_crs(g: &Grid, map: &Map, center: Coord) -> Option<rustgis_data::
 }
 
 /// A step that draws about eight lines across `span`: 1, 2 or 5 times a power of ten.
-pub(crate) fn nice_step(span: f64, smallest: f64) -> f64 {
+pub fn nice_step(span: f64, smallest: f64) -> f64 {
     let rough = (span / 8.0).max(smallest);
     let p = 10f64.powf(rough.log10().floor());
     [1.0, 2.0, 5.0, 10.0].iter().map(|k| k * p).find(|s| *s >= rough).unwrap_or(10.0 * p)

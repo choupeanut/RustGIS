@@ -331,7 +331,15 @@ fn publication_inner(
     // Labels along the left and bottom edges of a figure's frame, along all four of a sheet's,
     // unless "grid" says otherwise.
     let edges = GridEdges { top: sheet, bottom: true, left: true, right: sheet };
-    let grid = publication_grid(p, Grid { step: grid_step(&extent), edges, label_size: grid_pt, ..Grid::default() })?;
+    let mut grid = publication_grid(p, Grid { step: grid_step(&extent), edges, label_size: grid_pt, ..Grid::default() })?;
+    // A measured grid's step is settled here, from the area's ground size (a fixed scale's from
+    // the page), so the sheet can say it (#4530).
+    let span_m = fixed_scale.map_or_else(
+        || plane.width().max(plane.height()) * s.map().ground_per_unit(plane.center()),
+        |scale| scale * page_w.max(page_h) / 1000.0,
+    );
+    let at = s.map().to_lonlat_unnoted(plane.center()).unwrap_or_else(|| extent.center());
+    let measured = measured_said(s.map(), grid.as_mut(), at, span_m, language, comma);
     let mut scale_kind = publication_scale_bar(p, bar_pt)?;
     // A fit given alongside a division asked for by length isn't read (#3741): said below.
     let fit_unread = scale_kind.as_ref().is_some_and(ElementKind::scale_bar_uses_division_value)
@@ -363,7 +371,10 @@ fn publication_inner(
     let ring = |on: bool, room: f64| if on { room } else { 0.0 };
     let (ring_l, ring_r) = (ring(labelled.left, ring_side), ring(labelled.right, ring_side));
     let (ring_t, ring_b) = (ring(labelled.top, ring_end), ring(labelled.bottom, ring_end));
-    let reference = reference.unwrap_or_else(|| language.reference(step.is_some()).map(Into::into).to_vec());
+    let reference = reference.unwrap_or_else(|| match &measured {
+        Some(m) => vec![language.projection.into(), format!("{} · {}: {{grid}}", language.datum, m.name)],
+        None => language.reference(step.is_some()).map(Into::into).to_vec(),
+    });
     // Without an explicit `sources` key, a sheet fills Sources from the visible layers' distinct
     // credits (tile basemap and overlay attributions last) and warns about visible layers without
     // a credit (#5081).
@@ -396,13 +407,11 @@ fn publication_inner(
         },
     };
     let mut sources_cut_loss = None;
-    let step_said = step.map_or_else(
-        || "—".to_string(),
-        |x| match step_y {
-            Some(y) => format!("{} × {}", step_text(x), step_text(y)),
-            None => step_text(x),
-        },
-    );
+    let graticule_said = step.map(|x| match step_y {
+        Some(y) => format!("{} × {}", step_text(x), step_text(y)),
+        None => step_text(x),
+    });
+    let step_said = measured.as_ref().map(|m| m.step.clone()).or(graticule_said).unwrap_or_else(|| "—".to_string());
     let fill = |t: &str| t.replace("{projection}", &projection).replace("{datum}", &datum).replace("{grid}", &step_said);
     // Text is measured as it is drawn: bold as bold, and the tokens the layout fills only when it
     // draws (`{date}`, `{scale}`…) as wide as a typical value of theirs.
@@ -2657,8 +2666,9 @@ fn publication_inner(
     // One locator's map by name; two, both names, the inset's first.
     let mut named_maps: Vec<String> = locator_maps.into_iter().map(|(_, (map, ..))| map).collect();
     let locator = if named_maps.len() > 1 { json!(named_maps) } else { json!(named_maps.pop()) };
+    let grid_said = measured.and_then(|_| measured_answer(s.map(), grid.as_ref()?, center)).unwrap_or_else(|| json!(step));
     Ok(PublicationOutcome::Done(
-        json!({"layout": i, "name": name, "profile": profile.id, "page": [w, h], "scale": scale, "grid": step, "locator": locator, "style": style.code(), "arrangement": arrangement_used, "legendColumns": legend.as_ref().map(|_| legend_cols), "mapShift": [map_shift.0, map_shift.1], "veiled": veiled.is_some(), "legendBox": legend_rect.is_some() && !legend_bare, "elements": elements, "moved": moved, "coverage": coverage_written, "warnings": warnings}),
+        json!({"layout": i, "name": name, "profile": profile.id, "page": [w, h], "scale": scale, "grid": grid_said, "locator": locator, "style": style.code(), "arrangement": arrangement_used, "legendColumns": legend.as_ref().map(|_| legend_cols), "mapShift": [map_shift.0, map_shift.1], "veiled": veiled.is_some(), "legendBox": legend_rect.is_some() && !legend_bare, "elements": elements, "moved": moved, "coverage": coverage_written, "warnings": warnings}),
     ))
 }
 
