@@ -86,7 +86,22 @@ pub(super) fn measured_drawn(map: &Map, g: Option<&Grid>, center: Coord, scale: 
     let (crs, step, step_y) = crate::render::layout::measured_drawn(map, &view, g)?;
     // The map's own system is held as its definition: named by the map's code.
     let own = g.crs.is_none() && crs.epsg() == 0;
-    let code = if own { map.projection.code() } else { crs.code() };
+    let code = if own {
+        map.projection.code()
+    } else if let Some(d) = crs.custom_def() {
+        // Catalog ESRI systems keep their identifier (preserving their catalog WKT on re-parse),
+        // custom systems whose PROJ string diverges from their WKT keep the WKT, and plain PROJ
+        // definitions keep their PROJ string.
+        if d.label.starts_with("ESRI:") && Crs::parse(&d.label).ok() == Some(crs) {
+            d.label.clone()
+        } else if d.wkt_needed() {
+            d.wkt.clone().unwrap_or_else(|| d.proj4.clone())
+        } else {
+            d.proj4.clone()
+        }
+    } else {
+        crs.code()
+    };
     let step_y = g.step_y.filter(|_| !g.mgrs).map(|_| step_y);
     Some(MeasuredDrawn { crs, code, own, step, step_y })
 }
@@ -94,7 +109,15 @@ pub(super) fn measured_drawn(map: &Map, g: Option<&Grid>, center: Coord, scale: 
 impl MeasuredDrawn {
     /// What the reference says of it, in `language`.
     pub(super) fn said(&self, map: &Map, g: &Grid, language: SheetLanguage, comma: bool) -> MeasuredSaid {
-        let utm = Crs::parse_coded(&self.code).ok().and_then(|c| utm_of_code(u32::from(c.epsg()))).is_some();
+        let epsg = if self.crs.epsg() > 0 {
+            self.crs.epsg()
+        } else if self.own {
+            map.own_system().map_or(0, Crs::epsg)
+        } else {
+            0
+        };
+        let utm = utm_of_code(u32::from(epsg)).is_some()
+            || self.crs.custom_def().is_some_and(|d| d.proj4.split_whitespace().any(|t| t == "+proj=utm"));
         let mut name = match (g.mgrs, utm) {
             (true, _) => language.mgrs_grid,
             (false, true) => language.utm_grid,

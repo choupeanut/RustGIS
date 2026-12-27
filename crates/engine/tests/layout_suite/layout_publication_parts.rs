@@ -151,14 +151,30 @@ fn a_publication_measured_grid_says_its_steps_in_its_systems_units() {
     assert_eq!(r["grid"]["crs"], "EPSG:32723", "{r}");
     let (s, _) = utm_sheet(json!({"grid": {"type": "measured", "crs": "EPSG:2264", "step": 5000}}));
     assert!(texts(&s).contains("Grid (EPSG:2264): 5000 ft"), "{}", texts(&s));
-    // Another unit is named in the sheet's language.
+    // Another unit is named in the sheet's language, and a typed UTM PROJ string is named a UTM grid.
     let links = "+proj=utm +zone=23 +south +datum=WGS84 +units=link +no_defs";
     let (s, r) = utm_sheet(json!({"language": "pt", "grid": {"type": "measured", "crs": links, "step": 5000}}));
-    assert!(texts(&s).contains("5000 unidades"), "{}", texts(&s));
+    assert!(texts(&s).contains("Quadrícula UTM (Custom PROJ): 5000 unidades"), "{}", texts(&s));
     // The answer gives the typed system back, not only its "Custom PROJ" name.
     let crs = r["grid"]["crs"].as_str().unwrap();
     assert!(crs.starts_with("+proj=utm") && crs.contains("+units=link"), "{r}");
     assert!(!texts(&s).contains("+proj"), "{}", texts(&s));
+    // A catalog ESRI CRS keeps its reconstructible identifier (preserving its WKT transformation),
+    // and a custom WKT whose PROJ string diverges from its WKT keeps that WKT.
+    let (s, r) = sheet(json!({"extent": [-15.1, 28.3, -14.9, 28.4], "grid": {"type": "measured", "crs": "ESRI:102144"}}));
+    assert_eq!(r["grid"]["crs"], "ESRI:102144", "{r}");
+    assert!(texts(&s).contains("UTM grid (ESRI:102144):"), "{}", texts(&s));
+    let wkt = rustgis_data::raster::crs::esri_crs(102144).unwrap().custom_def().unwrap().wkt.clone().unwrap();
+    let custom_wkt = wkt.replacen("Merchich_UTM_Zone_28N", "Custom_Merchich_UTM_28N", 1);
+    let (_, r) = sheet(json!({"extent": [-15.1, 28.3, -14.9, 28.4], "grid": {"type": "measured", "crs": custom_wkt}}));
+    let returned = r["grid"]["crs"].as_str().unwrap();
+    assert!(returned.contains("Custom_Merchich_UTM_28N") && returned.contains('['), "{r}");
+    assert!(rustgis_data::raster::Crs::parse(returned).unwrap().needs_wkt(), "{r}");
+    // A custom reference without `{grid}` still reports and stores the drawn step.
+    let (s, r) = utm_sheet(json!({"reference": ["Custom reference"], "grid": {"type": "measured"}}));
+    assert_eq!(r["grid"], json!({"type": "measured", "crs": "EPSG:31983", "step": 2000.0}));
+    assert_eq!(grid(&s).unwrap().step, 2000.0);
+    assert!(texts(&s).contains("Custom reference") && !texts(&s).contains("UTM grid"), "{}", texts(&s));
 }
 
 #[test]

@@ -170,12 +170,12 @@ fn push_credit_warnings(warnings: &mut Vec<String>, info: &crate::render::MapCre
 /// (#5081), fitting reconciles credits before `sync_to_frame` or `frame_coverage` runs (pure
 /// layout math); only if legend placement shifts scale across a layer's scale threshold (or a
 /// cold local archive finishes reading during layout) does a second full render pass run (at most
-/// twice total, roughly doubling the single-pass cost in that rare case; tile credit lookups
-/// themselves are non-blocking). A measured grid that the fitted frame draws with another step or
-/// system than estimated takes up to two more passes (#4530).
+/// two source retries; tile credit lookups themselves are non-blocking). A measured grid that the
+/// fitted frame draws with another step or system than estimated takes up to two more passes, for
+/// at most five passes total (#4530).
 pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResult {
     let (mut settled, mut grid, mut retries) = (None, None, 0);
-    loop {
+    for _ in 0..5 {
         match publication_inner(s, p, settled.clone(), grid.clone(), retries < 2)? {
             PublicationOutcome::Done(out) => return Ok(out),
             PublicationOutcome::RetrySources(credits) => {
@@ -186,6 +186,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
             PublicationOutcome::RetryGrid(said) => grid = Some(said),
         }
     }
+    Err("layout.publication could not settle its layout".into())
 }
 
 fn publication_inner(
@@ -390,6 +391,7 @@ fn publication_inner(
         let (center, scale, size) = estimated_frame(s.map())?;
         measured_drawn(s.map(), Some(g), center, scale, size).map(|drawn| drawn.said(s.map(), g, language, comma))
     });
+    let reference_default = reference.is_none();
     let reference = reference.unwrap_or_else(|| match &measured {
         Some(m) => vec![language.projection.into(), format!("{} · {}: {{grid}}", language.datum, m.name)],
         None => language.reference(step.is_some()).map(Into::into).to_vec(),
@@ -398,6 +400,7 @@ fn publication_inner(
     // credits (tile basemap and overlay attributions last) and warns about visible layers without
     // a credit (#5081).
     let sources_auto = sources_given.is_none() && sheet;
+    let sources_uses_grid = sources_given.as_ref().is_some_and(|lines| lines.iter().any(|l| l.contains("{grid}")));
     let sources = match sources_given {
         Some(given) => given,
         None if !sheet => Vec::new(),
@@ -418,6 +421,12 @@ fn publication_inner(
             }
         },
     };
+    let grid_in_text = reference_default
+        || sources_uses_grid
+        || [&kicker, &title, &subtitle, &note, &author].into_iter().filter_map(|t| t.as_deref()).any(|t| t.contains("{grid}"))
+        || reference.iter().chain(&headings).any(|t| t.contains("{grid}"))
+        || headlines.iter().flat_map(|(v, l)| [Some(v), l.as_ref()]).flatten().any(|t| t.contains("{grid}"))
+        || panels.iter().filter_map(|panel| panel.label.as_deref()).any(|t| t.contains("{grid}"));
     let mut sources_cut_loss = None;
     let graticule_said = step.map(|x| match step_y {
         Some(y) => format!("{} × {}", step_text(x), step_text(y)),
@@ -2053,15 +2062,20 @@ fn publication_inner(
         }
     }
     let grid_drawn = measured_drawn(s.map(), grid.as_ref(), center, scale, (fw, fh));
-    if settled_grid != Some(None) {
-        let actual = grid_drawn.as_ref().zip(grid.as_ref()).map(|(d, g)| d.said(s.map(), g, language, comma));
-        if actual != measured {
-            // Once with what the frame draws; a layout that then draws otherwise names no grid.
-            return Ok(PublicationOutcome::RetryGrid(if settled_grid.is_none() { actual } else { None }));
+    if grid_in_text {
+        if settled_grid != Some(None) {
+            let actual = grid_drawn.as_ref().zip(grid.as_ref()).map(|(d, g)| d.said(s.map(), g, language, comma));
+            let changed =
+                if reference_default { actual != measured } else { actual.as_ref().map(|m| &m.step) != measured.as_ref().map(|m| &m.step) };
+            if changed {
+                // Once with what the frame draws; a layout that then draws otherwise names no grid.
+                return Ok(PublicationOutcome::RetryGrid(if settled_grid.is_none() { actual } else { None }));
+            }
+        } else if grid_drawn.is_some() {
+            warnings.push(
+                "the reference names no grid: the measured grid's step changes with the length of its text; give it a \"step\"".into(),
+            );
         }
-    } else if grid_drawn.is_some() {
-        warnings
-            .push("the reference names no grid: the measured grid's step changes with the length of its text; give it a \"step\"".into());
     }
     if sources_auto {
         // Re-collect unconditionally at the settled frame scales so both legend-driven scale
