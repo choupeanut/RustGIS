@@ -174,13 +174,62 @@ pub fn add_file(app: &mut RustGisApp, path: &str) -> Result<Value, String> {
     if rustgis_engine::data::dxf::is_dxf_name(path) {
         return crate::dialogs::open_dxf_path(app, path);
     }
+    with_package_folder(app, path, open_data)
+}
+
+/// Runs `then` with the path to add `path` by. For an ArcGIS package, with Ask Where to Unpack
+/// Packages on, the folder to unpack it in is asked for first (#5086): cancelled, nothing is
+/// opened. Nothing is asked while `RUSTGIS_PACKAGES_DIR` names the folder, or on a phone.
+pub(crate) fn with_package_folder(
+    app: &mut RustGisApp,
+    path: &str,
+    then: impl FnOnce(&mut RustGisApp, &str) -> Result<Value, String> + 'static,
+) -> Result<Value, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if is_package(path) {
+        // The path as `layer.addData` reads it, which the folder is chosen for.
+        let path = app.session.command_paths("layer.addData", &json!({"path": path}))["path"].as_str().unwrap_or(path).to_string();
+        let named = std::env::var_os(rustgis_engine::data::dirs::PACKAGES_ENV).is_some_and(|v| !v.is_empty());
+        if !app.ui.ask_packages_folder || named || cfg!(any(target_os = "android", target_os = "ios")) {
+            app.session.set_package_folder_for(&path, None);
+            return then(app, &path);
+        }
+        let file = std::path::Path::new(&path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
+        let title = crate::i18n::fmt("Choose Where to Unpack {name}", &[("name", &file)]);
+        let (opened, opening) = (app.session.opened, crate::reading_a_project(app));
+        return app.ask_folder(Some(&title), move |app, folder| {
+            let Some(folder) = folder else { return Ok(Value::Null) };
+            // The dialog may answer later: what was asked for in one project may not land in
+            // another. One asked for while a project was being read is for that project.
+            if !opening && (app.session.opened != opened || crate::reading_a_project(app)) {
+                app.session.notify(tl!("A file chosen for a project that was replaced wasn't added: add it again.").to_string(), false);
+                return Ok(Value::Null);
+            }
+            if opening && app.session.opened == opened && !crate::reading_a_project(app) {
+                let text = tl!("Data asked for while a project was opening wasn't added, as the project didn't open: add it again.");
+                app.session.notify(text.to_string(), false);
+                return Ok(Value::Null);
+            }
+            app.session.set_package_folder_for(&path, Some(std::path::PathBuf::from(folder)));
+            then(app, &path)
+        });
+    }
+    then(app, path)
+}
+
+/// [`add_file`] for a data file: asks which layers to add, or adds it.
+fn open_data(app: &mut RustGisApp, path: &str) -> Result<Value, String> {
     let pick = app.ui.ask_layers && lists_layers(path);
     if !pick && !links(path) {
         return add(app, json!({"path": path}));
     }
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let wake = app.frame_ctx.clone();
-    let slot = list_in_background(path, stop.clone(), wake, |slot, work| crate::work_off_frame("rustgis-list-layers", slot, work));
+    #[cfg(not(target_arch = "wasm32"))]
+    let folder = app.session.packages_folder_for(path);
+    #[cfg(target_arch = "wasm32")]
+    let folder = None;
+    let slot = list_in_background(path, folder, stop.clone(), wake, |slot, work| crate::work_off_frame("rustgis-list-layers", slot, work));
     let opened = app.session.opened;
     #[cfg(not(target_arch = "wasm32"))]
     let follows_open = crate::reading_a_project(app);
@@ -204,10 +253,12 @@ pub fn add_file(app: &mut RustGisApp, path: &str) -> Result<Value, String> {
 
 /// Lists `path`'s layers (and Add Data's question about it) off the frame: a geodatabase's or
 /// GDAL's listing can take a while. A `stop` set, by a chooser cancelled or closed, ends the
-/// question between a GeoPackage's tables ([`list_layers`]). `start` starts the thread with the
-/// work (a test runs the work where it stands).
+/// question between a GeoPackage's tables ([`list_layers`]). A package is unpacked in `folder`,
+/// as Add Data will unpack it. `start` starts the thread with the work (a test runs the work where
+/// it stands).
 fn list_in_background(
     path: &str,
+    folder: Option<std::path::PathBuf>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     wake: Option<egui::Context>,
     start: impl FnOnce(&crate::Slot<Result<Value, String>>, Box<dyn FnOnce() + Send>),
@@ -218,7 +269,7 @@ fn list_in_background(
     start(
         &slot,
         Box::new(move || {
-            let result = list_layers(&listed, stop);
+            let result = list_layers(&listed, folder, stop);
             *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
             // Done, cancelled or failed: the window draws again, so what it says (a folder left
             // from unpacking a package) is said with the app idle too.
@@ -235,9 +286,14 @@ fn list_in_background(
 /// the end, but for a package's, whose unpack and datasets look at it. What it said of the datasets
 /// it left out (a File Geodatabase's past its 512th) is kept in `"leftOutSaid"`, for the app to say
 /// when it offers the rest ([`show`]).
-fn list_layers(path: &str, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<Value, String> {
+fn list_layers(
+    path: &str,
+    folder: Option<std::path::PathBuf>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<Value, String> {
     let _stop = rustgis_engine::data::progress::also_stop_when(stop);
     let mut session = rustgis_engine::Session::new(rustgis_engine::Project::default());
+    session.set_packages_folder(folder);
     // Its notices aren't read: the app says the unpacking folders a package's listing couldn't
     // remove, cancelled or not (#4159).
     #[cfg(not(target_arch = "wasm32"))]
@@ -1096,11 +1152,11 @@ mod tests {
             wake.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
         }
         assert!(!wake.has_requested_repaint(), "settled");
-        let told = landed(list_in_background(&gpkg, Arc::new(AtomicBool::new(true)), Some(wake.clone()), inline));
+        let told = landed(list_in_background(&gpkg, None, Arc::new(AtomicBool::new(true)), Some(wake.clone()), inline));
         assert!(wake.has_requested_repaint(), "the window is woken when the listing ends");
         assert_eq!(told["layers"], json!(["a", "b"]));
         assert!(told.get("link").is_none(), "stopped: no question made: {told}");
-        let free = landed(list_in_background(&gpkg, Arc::new(AtomicBool::new(false)), None, inline));
+        let free = landed(list_in_background(&gpkg, None, Arc::new(AtomicBool::new(false)), None, inline));
         assert_eq!(free["link"], json!({"linked": false, "copy": true}), "not stopped: a question: {free}");
     }
 
@@ -1146,6 +1202,112 @@ mod tests {
         assert!(app.run("ui.addFile", json!({"path": "/nonexistent/x.gdb"})).is_ok());
         assert_eq!(app.ui.choosing.len(), 1);
         assert!(app.run("ui.addFile", json!({})).is_err());
+    }
+
+    /// Ask Where to Unpack Packages (#5086): a folder is asked for before a package is opened.
+    /// Cancelling adds nothing, the setting is kept, and turned off, the packages folder is used
+    /// again.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    #[test]
+    fn ask_where_to_unpack_asks_for_a_folder() {
+        // The variable is used over any choice, and nothing is asked.
+        if std::env::var_os(rustgis_engine::data::dirs::PACKAGES_ENV).is_some_and(|v| !v.is_empty()) {
+            return;
+        }
+        let pick = |folder: Option<&std::path::Path>| {
+            crate::dialogs::PICKED.with(|p| *p.borrow_mut() = folder.map(|f| f.display().to_string()));
+        };
+        let dir = tempfile::tempdir().unwrap();
+        // 32 bytes are all that is read of a package before the folder it unpacks to is looked
+        // through, and a file stands where that folder would be: nothing is written.
+        let package = dir.path().join("Chile.ppkx");
+        std::fs::write(&package, [0u8; 32]).unwrap();
+        let path = package.display().to_string();
+        let chosen = dir.path().join("chosen");
+        std::fs::write(&chosen, "").unwrap();
+        let mut app = RustGisApp::new(Session::new(Project::default()));
+        let saved = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = saved.clone();
+        app.services.save_pref = Some(Box::new(move |k, v| log.lock().unwrap().push((k.to_string(), v.to_string()))));
+        assert!(!app.ui.ask_packages_folder);
+        assert_eq!(app.run("ui.askPackagesFolder", json!({"on": true})).unwrap(), json!({"on": true}));
+        for junk in [json!({"on": "true"}), json!({"on": 1}), json!({"on": [true]})] {
+            assert!(app.run("ui.askPackagesFolder", junk).is_err());
+            assert!(app.ui.ask_packages_folder);
+        }
+        assert_eq!(saved.lock().unwrap().last().cloned(), Some(("ask_packages_folder".to_string(), "on".to_string())));
+
+        pick(None);
+        app.run("ui.addFile", json!({"path": &path})).unwrap();
+        assert!(app.ui.choosing.is_empty(), "cancelled, nothing is opened");
+
+        pick(Some(&chosen));
+        app.run("ui.addFile", json!({"path": &path})).unwrap();
+        assert_eq!(app.ui.choosing.len(), 1);
+        assert_eq!(app.session.packages_folder_for(&path), Some(chosen.clone()));
+        // Choose Layers lists the package there too: its listing fails on that file and names it.
+        let slot = app.ui.choosing[0].listing.clone().unwrap();
+        let started = web_time::Instant::now();
+        let listed = loop {
+            if let Some(listed) = slot.lock().unwrap().take() {
+                break listed;
+            }
+            assert!(started.elapsed().as_secs() < 60, "the listing didn't land");
+            std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: the listing runs on its own thread
+        };
+        let error = listed.unwrap_err();
+        assert!(error.contains(&chosen.display().to_string()), "{error}");
+        // Another package keeps the packages folder.
+        let other = dir.path().join("Other.mpkx").display().to_string();
+        assert_eq!(app.session.packages_folder_for(&other), app.session.packages_folder());
+
+        app.run("ui.askPackagesFolder", json!({"on": false})).unwrap();
+        app.run("ui.addFile", json!({"path": &path})).unwrap();
+        assert_eq!(app.session.packages_folder_for(&path), app.session.packages_folder());
+
+        // Kept for the next start.
+        let services = crate::Services {
+            load_pref: Some(Box::new(|k| (k == "ask_packages_folder").then(|| "on".to_string()))),
+            ..crate::Services::default()
+        };
+        let next = RustGisApp::new(Session::new(Project::default())).with_services(services);
+        assert!(next.ui.ask_packages_folder);
+    }
+
+    /// The system's folder dialog answers later: an answer for a project replaced meanwhile adds
+    /// nothing, and says so (#5086).
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    #[test]
+    fn a_folder_chosen_for_a_replaced_project_adds_nothing() {
+        if std::env::var_os(rustgis_engine::data::dirs::PACKAGES_ENV).is_some_and(|v| !v.is_empty()) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Chile.ppkx").display().to_string();
+        let mut app = RustGisApp::new(Session::new(Project::default()));
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = asked.clone();
+        app.services.path_picker = true;
+        app.services.open_async = Some(Box::new(move |purpose| log.lock().unwrap().push(purpose.to_string())));
+        app.run("ui.askPackagesFolder", json!({"on": true})).unwrap();
+        let answer = |app: &mut RustGisApp| {
+            let purpose = asked.lock().unwrap().last().cloned().expect("a folder was asked for");
+            assert!(app.answer_path_then(&purpose, &[dir.path().join("chosen")]));
+        };
+
+        app.run("ui.addFile", json!({"path": &path})).unwrap();
+        assert!(app.ui.choosing.is_empty(), "nothing is opened before the answer");
+        answer(&mut app);
+        assert_eq!(app.ui.choosing.len(), 1);
+
+        app.ui.choosing.clear();
+        app.run("ui.addFile", json!({"path": &path})).unwrap();
+        app.run("project.new", json!({})).unwrap();
+        let mark = app.session.notice_mark();
+        answer(&mut app);
+        assert!(app.ui.choosing.is_empty());
+        let said = app.session.notices_since(mark);
+        assert!(said.iter().any(|n| n.text.contains("for a project that was replaced")), "{said:?}");
     }
 
     #[test]
