@@ -6467,17 +6467,25 @@ impl Session {
     /// the add's read takes the folder when it is asked for, so a later choice doesn't move it.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn set_package_folder_for(&mut self, package: &str, folder: Option<std::path::PathBuf>) {
+        let key = self.package_key(package);
         match folder {
-            Some(folder) => self.packages_chosen.insert(package.to_string(), folder),
-            None => self.packages_chosen.remove(package),
+            Some(folder) => self.packages_chosen.insert(key, folder),
+            None => self.packages_chosen.remove(&key),
         };
+    }
+
+    /// `package` as `layer.addData` reads it now: a relative one from the project's folder.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn package_key(&self, package: &str) -> String {
+        let params = serde_json::json!({"path": package});
+        self.command_paths("layer.addData", &params)["path"].as_str().unwrap_or(package).to_string()
     }
 
     /// The folder set for `package` ([`Session::set_package_folder_for`]), for an add that waits
     /// before it is asked for.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn package_folder_chosen(&self, package: &str) -> Option<std::path::PathBuf> {
-        self.packages_chosen.get(package).cloned()
+        self.packages_chosen.get(&self.package_key(package)).cloned()
     }
 
     /// Where the package added by the path `package` is unpacked: `RUSTGIS_PACKAGES_DIR`, else the
@@ -6487,11 +6495,11 @@ impl Session {
     pub fn packages_folder_for(&self, package: &str) -> Option<std::path::PathBuf> {
         // A test's own folders, whatever this computer's `RUSTGIS_PACKAGES_DIR` names.
         #[cfg(test)]
-        if let Some(own) = self.packages_chosen.get(package).or(self.packages_folder.as_ref()) {
-            return Some(own.clone());
+        if let Some(own) = self.package_folder_chosen(package).or_else(|| self.packages_folder.clone()) {
+            return Some(own);
         }
         let named = std::env::var_os(rustgis_data::dirs::PACKAGES_ENV).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
-        named.or_else(|| self.packages_chosen.get(package).cloned()).or_else(|| self.packages_folder())
+        named.or_else(|| self.package_folder_chosen(package)).or_else(|| self.packages_folder())
     }
 
     /// Says the folders left from unpacking ArcGIS packages that couldn't be removed by any

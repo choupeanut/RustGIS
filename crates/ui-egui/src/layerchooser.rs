@@ -241,12 +241,12 @@ pub(crate) fn with_package_folder(
 ) -> Result<Value, String> {
     #[cfg(not(target_arch = "wasm32"))]
     if is_package(path) {
-        // The path as `layer.addData` reads it, which the folder is chosen for.
-        let path = app.session.command_paths("layer.addData", &json!({"path": path}))["path"].as_str().unwrap_or(path).to_string();
         let named = std::env::var_os(rustgis_engine::data::dirs::PACKAGES_ENV).is_some_and(|v| !v.is_empty());
         if !app.ui.ask_packages_folder || named || cfg!(any(target_os = "android", target_os = "ios")) {
-            return then(app, &path);
+            return then(app, path);
         }
+        // Kept as given: a relative one is read from the folder of the project it is added to.
+        let path = path.to_string();
         let file = std::path::Path::new(&path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
         let title = crate::i18n::fmt("Choose Where to Unpack {name}", &[("name", &file)]);
         let id = app.ui.folder_asks.iter().map(|a| a.id).max().map_or(0, |id| id.wrapping_add(1));
@@ -260,6 +260,12 @@ pub(crate) fn with_package_folder(
             // another. One asked for while a project is still being read goes with that open.
             if let Some(refusal) = asked.refusal(app) {
                 app.session.notify(refusal, false);
+                return Ok(Value::Null);
+            }
+            // The pickers hand paths over as text: a name that isn't would be another folder.
+            if folder.contains('\u{FFFD}') {
+                let text = tl!("That folder's name isn't readable as text, so nothing was added: choose another folder.");
+                app.session.notify(text.to_string(), false);
                 return Ok(Value::Null);
             }
             unpacking_in(app, &path, Some(std::path::PathBuf::from(folder)), |app| then(app, &path))
@@ -492,7 +498,8 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
     #[cfg(target_arch = "wasm32")]
     let waits = false;
     // So does any while the save prompt asks about replacing this project.
-    let waits = waits || crate::saveprompt::waiting(app);
+    let asking = crate::saveprompt::waiting(app);
+    let waits = waits || asking;
     let Some(c) = app.ui.choosing.first_mut() else { return };
     if let Some(slot) = &c.listing {
         let landed = if waits { None } else { slot.lock().unwrap_or_else(|e| e.into_inner()).take() };
@@ -647,6 +654,13 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
         let linked = c.link.as_ref().filter(|l| geojson || l.answered || l.linked != l.rule).map(|l| l.linked);
         let encoding = c.encoding.trim().to_owned();
         let columns: Vec<String> = c.columns.iter().filter(|(_, _, on)| *on).map(|(p, _, _)| p.clone()).collect();
+        // Nothing is added while the save prompt asks about replacing this project (no dialog
+        // covers this one while it saves). It stays, to answer after.
+        if asking {
+            let text = tl!("Another file wasn't opened: open it again once you've answered about the unsaved changes.");
+            app.session.notify(text.to_string(), false);
+            return;
+        }
         // Asked for the project open before another started opening: not added to that one. It
         // stays, to answer once the open ends.
         #[cfg(not(target_arch = "wasm32"))]
@@ -1577,6 +1591,50 @@ mod tests {
         app.ui.choosing.push(listed(app.session.opened, "places.geojson", Err("unreadable".into())));
         show(&mut app, &egui::Context::default());
         assert_eq!(app.ui.choosing.len(), 1, "held until the prompt is answered");
+    }
+
+    /// Choose Layers already on screen adds nothing while the save prompt asks, and stays (#5086).
+    #[test]
+    fn choose_layers_add_is_refused_while_the_save_prompt_asks() {
+        let mut app = RustGisApp::new(Session::new(Project::default()));
+        app.run("layer.template", json!({"template": "points", "name": "Unsaved"})).unwrap();
+        app.run_by_user("project.new", Value::Null).unwrap();
+        assert!(crate::saveprompt::waiting(&app), "asks about the unsaved layer");
+        let mut chooser = listed(app.session.opened, "places.gpkg", Ok(Value::Null));
+        chooser.listing = None;
+        chooser.layers = vec![("roads".to_string(), true), ("rivers".to_string(), true)];
+        app.ui.choosing.push(chooser);
+        let enter =
+            egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let mark = app.session.notice_mark();
+        let ctx = egui::Context::default();
+        let input = egui::RawInput { events: vec![enter], ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| show(&mut app, ui.ctx()));
+        output.textures_delta.clear();
+        let said = app.session.notices_since(mark);
+        assert_eq!(app.ui.choosing.len(), 1, "{said:?}");
+        assert!(said.iter().any(|n| n.text.contains("answered about the unsaved changes")), "{said:?}");
+    }
+
+    /// A picked folder whose name didn't come through as text isn't unpacked into: that would be
+    /// another folder than the one chosen (#5086).
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    #[test]
+    fn a_folder_whose_name_is_not_text_is_refused() {
+        if std::env::var_os(rustgis_engine::data::dirs::PACKAGES_ENV).is_some_and(|v| !v.is_empty()) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Chile.ppkx").display().to_string();
+        let mut app = RustGisApp::new(Session::new(Project::default()));
+        app.run("ui.askPackagesFolder", json!({"on": true})).unwrap();
+        let lossy = dir.path().join("caf\u{FFFD}").display().to_string();
+        crate::dialogs::PICKED.with(|p| *p.borrow_mut() = Some(lossy));
+        let mark = app.session.notice_mark();
+        app.run("ui.addFile", json!({"path": &path})).unwrap();
+        assert!(app.ui.choosing.is_empty());
+        let said = app.session.notices_since(mark);
+        assert!(said.iter().any(|n| n.text.contains("isn't readable as text")), "{said:?}");
     }
 
     #[test]
