@@ -262,9 +262,10 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     `legendBox` says whether it has one; the clear box is still an element, to fill by hand, and
     `"legendBox": "always"` keeps it white. A legend in a side column or on a card keeps its box
     (`legendBox` is `true`).
-  - **Decimal comma**: `"decimal": ","` prints the graticule, scale bar and colorbar numbers, a
-    vector layer's values in a legend (Proportional Symbols, Graduated Colors ranges, sizes by
-    field) and `{scale}` with a decimal comma and points between thousands (`0,05`, `1:6.300.000`).
+  - **Decimal comma**: `"decimal": ","` prints the graticule, scale bar and colorbar numbers and
+    `{scale}` with a decimal comma and points between thousands (`0,05`, `1:6.300.000`). A legend's
+    Proportional Symbols values, Graduated Colors ranges and sizes by field take the decimal comma
+    only, as the legend writes no thousands separators (`9,5M`, `9999`).
     `layout.page={"decimal": ","}` sets it on any layout; `"."` restores decimal points.
     This changes generated numbers, not numbers typed into text. A classified raster's legend
     labels keep their points.
@@ -868,7 +869,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     class, leaving the layer, the Layers pane and every other legend as they are:
     `layout.update {"element": 3, "classLabels": {"Roads": {"Primary": "Main roads"}}}`.
     A class is named by the label the layer shows for it, a range or `<all other values>` included
-    (a range with its points, as the layer shows it, on a layout with a decimal comma too);
+    (a range or number with its points, as the layer shows it, on a layout with a decimal comma too);
     its text is up to 200 characters. A text for the missing-value row shows when `"showNoData"` is
     on. Each entry replaces that class's text; `null` or `""` shows the layer's label again, a
     layer's `null` all of its own, and `{}` every layer's. A layer or class that isn't there is
