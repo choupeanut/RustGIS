@@ -87,7 +87,7 @@ fn a_publication_measured_grid_picks_its_step_and_is_not_called_a_graticule() {
     let g = grid(&s).unwrap();
     assert_eq!((g.kind, g.step, g.crs), (GridKind::Measured, 500_000.0, None));
     assert_eq!(r["grid"], json!({"type": "measured", "crs": "EPSG:32726", "step": 500_000.0}));
-    assert!(!texts(&s).contains("Graticule") && texts(&s).contains("UTM grid: 500 km"), "{}", texts(&s));
+    assert!(!texts(&s).contains("Graticule") && texts(&s).contains("UTM grid (EPSG:32726): 500 km"), "{}", texts(&s));
 }
 
 /// A sheet of 6 × 4 km in SIRGAS 2000 / UTM zone 23S, on a map drawn in it (#4530).
@@ -115,7 +115,8 @@ fn a_publication_measured_grid_is_named_with_the_step_it_draws() {
     }
     // A figure draws the reference on one line, and an MGRS grid is called one.
     let (s, _) = utm_sheet(json!({"profile": "figure-2col", "grid": {"type": "measured", "mgrs": true}}));
-    assert!(texts(&s).contains("MGRS grid: 1 km"), "{}", texts(&s));
+    // It is in WGS 84's zone, not the map's SIRGAS 2000, so it names its code.
+    assert!(texts(&s).contains("MGRS grid (EPSG:32723): 1 km"), "{}", texts(&s));
 }
 
 #[test]
@@ -152,8 +153,23 @@ fn a_publication_measured_grid_says_its_steps_in_its_systems_units() {
     assert!(texts(&s).contains("Grid (EPSG:2264): 5000 ft"), "{}", texts(&s));
     // Another unit is named in the sheet's language.
     let links = "+proj=utm +zone=23 +south +datum=WGS84 +units=link +no_defs";
-    let (s, _) = utm_sheet(json!({"language": "pt", "grid": {"type": "measured", "crs": links, "step": 5000}}));
+    let (s, r) = utm_sheet(json!({"language": "pt", "grid": {"type": "measured", "crs": links, "step": 5000}}));
     assert!(texts(&s).contains("5000 unidades"), "{}", texts(&s));
+    // The answer gives the typed system back, not only its "Custom PROJ" name.
+    let crs = r["grid"]["crs"].as_str().unwrap();
+    assert!(crs.starts_with("+proj=utm") && crs.contains("+units=link"), "{r}");
+    assert!(!texts(&s).contains("+proj"), "{}", texts(&s));
+}
+
+#[test]
+fn a_publication_measured_grid_step_too_wide_to_store_is_picked_again_when_drawn() {
+    // In millimetres, some 100 km take a step past the widest a layout keeps.
+    let millimetres = "+proj=utm +zone=23 +south +datum=WGS84 +units=mm +no_defs";
+    let (s, r) = sheet(json!({"extent": [-45.0, -21.0, -44.0, -20.0], "grid": {"type": "measured", "crs": millimetres}}));
+    assert_eq!(r["grid"]["step"], json!(50_000_000.0), "{r}");
+    assert!(texts(&s).contains("50000000 units"), "{}", texts(&s));
+    // Stored, it would be cut to 10,000,000 and draw other lines than the sheet says.
+    assert_eq!(grid(&s).unwrap().step, 0.0);
 }
 
 #[test]

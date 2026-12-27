@@ -67,8 +67,10 @@ pub(super) struct MeasuredSaid {
 /// A measured grid as a frame draws it.
 pub(super) struct MeasuredDrawn {
     crs: Crs,
-    /// The code that names its system.
+    /// Text that names its system and reads back as it: the answer's `"crs"`.
     code: String,
+    /// It is the map's own system, taken from the map.
+    own: bool,
     pub(super) step: f64,
     /// The step between northings, when the grid is given one of its own.
     step_y: Option<f64>,
@@ -83,9 +85,10 @@ pub(super) fn measured_drawn(map: &Map, g: Option<&Grid>, center: Coord, scale: 
     let view = crate::render::View { width: fw * PT_PER_MM, height: fh * PT_PER_MM, pixels_per_point: 1.0, camera, sky: false };
     let (crs, step, step_y) = crate::render::layout::measured_drawn(map, &view, g)?;
     // The map's own system is held as its definition: named by the map's code.
-    let code = if g.crs.is_none() && crs.epsg() == 0 { map.projection.code() } else { crs.label() };
+    let own = g.crs.is_none() && crs.epsg() == 0;
+    let code = if own { map.projection.code() } else { crs.code() };
     let step_y = g.step_y.filter(|_| !g.mgrs).map(|_| step_y);
-    Some(MeasuredDrawn { crs, code, step, step_y })
+    Some(MeasuredDrawn { crs, code, own, step, step_y })
 }
 
 impl MeasuredDrawn {
@@ -98,9 +101,11 @@ impl MeasuredDrawn {
             (false, false) => language.grid,
         }
         .to_string();
-        // The line's datum is the map's, so a grid in another system names its own.
-        if g.crs.is_some() && map.own_system() != Some(self.crs) && self.code != map.projection.code() {
-            name = format!("{name} ({})", self.code);
+        // The line's datum is the map's, so a grid in another system names its own, whether it was
+        // given or picked for the frame (a UTM zone on a Web Mercator map, MGRS's WGS 84 zone). By its
+        // label: a typed definition is too long for a sheet.
+        if !self.own && map.own_system() != Some(self.crs) && self.code != map.projection.code() {
+            name = format!("{name} ({})", self.crs.label());
         }
         let unit = self.crs.metres_per_unit();
         let length = |v: f64| length_text(v, unit, language.units, comma);

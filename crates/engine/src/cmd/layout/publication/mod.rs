@@ -171,7 +171,8 @@ fn push_credit_warnings(warnings: &mut Vec<String>, info: &crate::render::MapCre
 /// layout math); only if legend placement shifts scale across a layer's scale threshold (or a
 /// cold local archive finishes reading during layout) does a second full render pass run (at most
 /// twice total, roughly doubling the single-pass cost in that rare case; tile credit lookups
-/// themselves are non-blocking).
+/// themselves are non-blocking). A measured grid that the fitted frame draws with another step or
+/// system than estimated takes up to two more passes (#4530).
 pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResult {
     let (mut settled, mut grid, mut retries) = (None, None, 0);
     loop {
@@ -2278,7 +2279,10 @@ fn publication_inner(
     if let Some(ElementKind::MapFrame { center: at, scale: drawn_at, grid, .. }) = l.element_mut(frame).map(|e| &mut e.kind) {
         (*at, *drawn_at) = (center, scale);
         // A measured grid given no step keeps the one picked for the frame, which the texts say.
-        if let (Some(g), Some(d)) = (grid.as_mut().filter(|g| g.step <= 0.0), &grid_drawn) {
+        // One wider than a layout keeps stays unset: stored, it would be cut and draw other lines.
+        if let (Some(g), Some(d)) = (grid.as_mut().filter(|g| g.step <= 0.0), &grid_drawn)
+            && d.step <= rustgis_map::layout::MAX_MEASURED_STEP
+        {
             g.step = d.step;
         }
     }

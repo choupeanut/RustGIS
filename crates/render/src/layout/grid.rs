@@ -318,8 +318,9 @@ pub fn measured_drawn(map: &Map, view: &View, g: &Grid) -> Option<(rustgis_data:
         return None;
     }
     let globe = map.projection.is_globe().then(|| rustgis_map::globe::Globe::new(&view.camera, view.width, view.height));
-    let (lonlats, _) = edge_places(map, view, globe.as_ref());
-    let mut ext = Extent::EMPTY;
+    let (lonlats, rim) = edge_places(map, view, globe.as_ref());
+    // As plan_grid takes it: a frame past the globe's rim has the whole Earth for its extent.
+    let mut ext = if rim { Extent::new(-180.0, -90.0, 180.0, 90.0) } else { Extent::EMPTY };
     for c in &lonlats {
         ext.expand(*c);
     }
