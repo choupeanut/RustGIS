@@ -1466,8 +1466,8 @@ pub struct Session {
     /// Where ArcGIS packages are unpacked ([`Session::set_packages_folder`]); `None` for the
     /// default, the user's documents ([`rustgis_data::dirs::packages_dir`]).
     packages_folder: Option<std::path::PathBuf>,
-    /// The folders chosen for single packages ([`Session::set_package_folder_for`]), by the path
-    /// each is added by. The browser opens none.
+    /// The folder chosen for the package being added, by the path it is added by, while that
+    /// add is asked for ([`Session::set_package_folder_for`]). The browser opens none.
     #[cfg(not(target_arch = "wasm32"))]
     packages_chosen: std::collections::HashMap<String, std::path::PathBuf>,
     /// The unpacked packages whose left-out parts this session has said, so that adding their
@@ -6461,9 +6461,10 @@ impl Session {
         named.or_else(|| self.packages_folder.clone()).or_else(rustgis_data::dirs::packages_dir)
     }
 
-    /// Sets the folder the one package added by the path `package` is unpacked in, chosen by the
-    /// user for it (Ask Where to Unpack Packages); `None` for the folder every other package goes
-    /// to ([`Session::packages_folder`]). Each package keeps its own, as reads wait in a queue.
+    /// Sets the folder the package added by the path `package` is unpacked in, chosen by the user
+    /// (Ask Where to Unpack Packages); `None` for the folder every other package goes to
+    /// ([`Session::packages_folder`]). The caller sets it to ask for one add, and clears it after:
+    /// the add's read takes the folder when it is asked for, so a later choice doesn't move it.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn set_package_folder_for(&mut self, package: &str, folder: Option<std::path::PathBuf>) {
         match folder {
@@ -6472,15 +6473,22 @@ impl Session {
         };
     }
 
+    /// The folder set for `package` ([`Session::set_package_folder_for`]), for an add that waits
+    /// before it is asked for.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn package_folder_chosen(&self, package: &str) -> Option<std::path::PathBuf> {
+        self.packages_chosen.get(package).cloned()
+    }
+
     /// Where the package added by the path `package` is unpacked: `RUSTGIS_PACKAGES_DIR`, else the
     /// folder chosen for it ([`Session::set_package_folder_for`]), else
     /// [`Session::packages_folder`].
     #[cfg(not(target_arch = "wasm32"))]
     pub fn packages_folder_for(&self, package: &str) -> Option<std::path::PathBuf> {
-        // A test's own choice, whatever this computer's `RUSTGIS_PACKAGES_DIR` names.
+        // A test's own folders, whatever this computer's `RUSTGIS_PACKAGES_DIR` names.
         #[cfg(test)]
-        if let Some(chosen) = self.packages_chosen.get(package) {
-            return Some(chosen.clone());
+        if let Some(own) = self.packages_chosen.get(package).or(self.packages_folder.as_ref()) {
+            return Some(own.clone());
         }
         let named = std::env::var_os(rustgis_data::dirs::PACKAGES_ENV).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
         named.or_else(|| self.packages_chosen.get(package).cloned()).or_else(|| self.packages_folder())

@@ -1591,6 +1591,9 @@ pub struct UiState {
     pub forwarded_shortcuts: Vec<(egui::KeyboardShortcut, &'static str)>,
     /// Files whose layers are being listed or chosen, the first one shown.
     pub choosing: Vec<layerchooser::Chooser>,
+    /// Folders asked for to unpack a package in, until the system's dialog answers (#5086).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) folder_asks: Vec<layerchooser::FolderAsk>,
     /// The project last opened or saved on this computer, for Start With › Last Project.
     pub last_project: Option<String>,
     /// The projects last opened or saved on this computer, newest first, for the Project › Start
@@ -1999,6 +2002,8 @@ impl Default for UiState {
             reserved_shortcuts: Vec::new(),
             forwarded_shortcuts: Vec::new(),
             choosing: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            folder_asks: Vec::new(),
             last_project: None,
             recent_projects: Vec::new(),
             start_projection: String::new(),

@@ -861,9 +861,13 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        // No file is there: Add Data fails after the folder is asked for, writing nothing.
-        let path = dir.path().join("Chile.ppkx").display().to_string();
+        // 32 bytes are all that is read of a package before the folder it unpacks to is looked
+        // through, and a file stands where that folder would be: nothing is written.
+        let package = dir.path().join("Chile.ppkx");
+        std::fs::write(&package, [0u8; 32]).unwrap();
+        let path = package.display().to_string();
         let chosen = dir.path().join("chosen");
+        std::fs::write(&chosen, "").unwrap();
         let mut app = crate::RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
         app.run("ui.askPackagesFolder", serde_json::json!({"on": true})).unwrap();
         let source = rustgis_engine::sources::Source {
@@ -874,10 +878,9 @@ mod tests {
         };
         crate::dialogs::PICKED.with(|p| *p.borrow_mut() = None);
         super::open(&mut app, &source).expect("cancelled, nothing is added");
-        assert_eq!(app.session.packages_folder_for(&path), app.session.packages_folder());
         crate::dialogs::PICKED.with(|p| *p.borrow_mut() = Some(chosen.display().to_string()));
-        assert!(super::open(&mut app, &source).is_err());
-        assert_eq!(app.session.packages_folder_for(&path), Some(chosen));
+        let error = super::open(&mut app, &source).unwrap_err();
+        assert!(error.contains(&chosen.display().to_string()), "{error}");
     }
 
     /// What a save left to save asks for the frame that tries it again: a data sources save that
