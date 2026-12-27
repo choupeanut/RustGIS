@@ -852,6 +852,34 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 mod tests {
     use super::*;
 
+    /// A saved source naming a layer of a package asks for the folder to unpack it in too (#5086).
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    #[test]
+    fn a_saved_package_layer_asks_where_to_unpack() {
+        // The variable is used over any choice, and nothing is asked.
+        if std::env::var_os(rustgis_engine::data::dirs::PACKAGES_ENV).is_some_and(|v| !v.is_empty()) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // No file is there: Add Data fails after the folder is asked for, writing nothing.
+        let path = dir.path().join("Chile.ppkx").display().to_string();
+        let chosen = dir.path().join("chosen");
+        let mut app = crate::RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.run("ui.askPackagesFolder", serde_json::json!({"on": true})).unwrap();
+        let source = rustgis_engine::sources::Source {
+            kind: "file".into(),
+            name: "roads".into(),
+            address: path.clone(),
+            extra: serde_json::json!({"layer": "p30/roads.geojson"}),
+        };
+        crate::dialogs::PICKED.with(|p| *p.borrow_mut() = None);
+        super::open(&mut app, &source).expect("cancelled, nothing is added");
+        assert_eq!(app.session.packages_folder_for(&path), app.session.packages_folder());
+        crate::dialogs::PICKED.with(|p| *p.borrow_mut() = Some(chosen.display().to_string()));
+        assert!(super::open(&mut app, &source).is_err());
+        assert_eq!(app.session.packages_folder_for(&path), Some(chosen));
+    }
+
     /// What a save left to save asks for the frame that tries it again: a data sources save that
     /// found another copy saving, as a command run during `ui` leaves one; nothing left, nothing
     /// asked for.

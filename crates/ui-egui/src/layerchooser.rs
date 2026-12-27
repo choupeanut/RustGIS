@@ -201,8 +201,13 @@ pub(crate) fn with_package_folder(
             let Some(folder) = folder else { return Ok(Value::Null) };
             // The dialog may answer later: what was asked for in one project may not land in
             // another. One asked for while a project was being read is for that project.
-            if !opening && (app.session.opened != opened || crate::reading_a_project(app)) {
+            if !opening && app.session.opened != opened {
                 app.session.notify(tl!("A file chosen for a project that was replaced wasn't added: add it again.").to_string(), false);
+                return Ok(Value::Null);
+            }
+            // A project being read may yet fail, leaving this one open: not replaced yet.
+            if !opening && crate::reading_a_project(app) {
+                app.session.notify(tl!("A project is opening: wait for it, or cancel it, then try again.").to_string(), false);
                 return Ok(Value::Null);
             }
             if opening && app.session.opened == opened && !crate::reading_a_project(app) {
@@ -1308,6 +1313,88 @@ mod tests {
         assert!(app.ui.choosing.is_empty());
         let said = app.session.notices_since(mark);
         assert!(said.iter().any(|n| n.text.contains("for a project that was replaced")), "{said:?}");
+    }
+
+    /// The folder dialog answers around a project being read (#5086): one asked for while it read
+    /// is for that project, and is dropped, saying so, if it didn't open; one asked for before it
+    /// started is refused while it reads, without saying the project was already replaced.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    #[test]
+    fn a_folder_chosen_around_a_project_opening() {
+        if std::env::var_os(rustgis_engine::data::dirs::PACKAGES_ENV).is_some_and(|v| !v.is_empty()) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Chile.ppkx").display().to_string();
+        let good = dir.path().join("Good.rgis");
+        Session::new(Project::default()).run("project.save", &json!({"path": good})).unwrap();
+        let bad = dir.path().join("Bad.rgis");
+        std::fs::write(&bad, "not a project").unwrap();
+
+        let mut app = RustGisApp::new(Session::new(Project::default()));
+        app.reads_off_frame = true;
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = asked.clone();
+        app.services.path_picker = true;
+        app.services.open_async = Some(Box::new(move |purpose| log.lock().unwrap().push(purpose.to_string())));
+        app.run("ui.askPackagesFolder", json!({"on": true})).unwrap();
+        let ask = |app: &mut RustGisApp| {
+            app.run("ui.addFile", json!({"path": &path})).unwrap();
+        };
+        let answer = |app: &mut RustGisApp| {
+            let purpose = asked.lock().unwrap().last().cloned().expect("a folder was asked for");
+            let mark = app.session.notice_mark();
+            assert!(app.answer_path_then(&purpose, &[dir.path().join("chosen")]));
+            app.session.notices_since(mark).iter().map(|n| n.text.clone()).collect::<Vec<_>>()
+        };
+        let open = |app: &mut RustGisApp, project: &std::path::Path| {
+            app.run("project.open", json!({"path": project})).unwrap();
+            assert!(crate::readjob::opening(app), "read on a thread of its own");
+        };
+        let land = |app: &mut RustGisApp| {
+            let started = web_time::Instant::now();
+            while crate::readjob::land(app) {
+                assert!(started.elapsed().as_secs() < 60, "the read didn't land");
+                std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the project is read on its own thread
+            }
+        };
+        let not_opened = "as the project didn't open";
+
+        // Answered after the project it was asked for failed to open.
+        open(&mut app, &bad);
+        ask(&mut app);
+        land(&mut app);
+        let said = answer(&mut app);
+        assert!(app.ui.choosing.is_empty());
+        assert!(said.iter().any(|t| t.contains(not_opened)), "{said:?}");
+        assert_eq!(app.session.packages_folder_for(&path), app.session.packages_folder());
+
+        // Answered while it still reads: it waits with that open, and goes when the open fails.
+        open(&mut app, &bad);
+        ask(&mut app);
+        assert!(answer(&mut app).is_empty());
+        assert_eq!(app.ui.choosing.len(), 1);
+        let mark = app.session.notice_mark();
+        land(&mut app);
+        assert!(app.ui.choosing.is_empty());
+        assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains(not_opened)));
+
+        // Answered after it opened: it is for the project now open.
+        open(&mut app, &good);
+        ask(&mut app);
+        land(&mut app);
+        assert!(answer(&mut app).is_empty());
+        assert_eq!(app.ui.choosing.len(), 1);
+        app.ui.choosing.clear();
+
+        // A project that started opening after the ask hasn't replaced this one yet.
+        ask(&mut app);
+        open(&mut app, &good);
+        let said = answer(&mut app);
+        assert!(app.ui.choosing.is_empty());
+        assert!(said.iter().any(|t| t.starts_with("A project is opening")), "{said:?}");
+        assert!(!said.iter().any(|t| t.contains("was replaced")), "{said:?}");
+        land(&mut app);
     }
 
     #[test]

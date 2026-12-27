@@ -153,7 +153,8 @@ desktop app. It then asks for a folder each time you open a package with Add Dat
 the Browser pane, a saved data source or a drop, and unpacks it to a folder of its own inside the
 one chosen. It doesn't ask while `RUSTGIS_PACKAGES_DIR` is set, or for a file named on the command
 line, a script, a model or the Assistant: those use the packages folder, or the folder already
-chosen for that package since the app started.
+chosen for that package since the app started. Listing its datasets with **List Datasets** in Repair
+Data Source doesn't ask either, and unpacks it to the packages folder.
 
 **Home › Add › Add Data › Delimited Text…** asks for a CSV or a spreadsheet first, then lists its columns to pick the x and y (or WKT)
 ones from, with the coordinate system (such as `EPSG:2263`) and the separator (changing it reads

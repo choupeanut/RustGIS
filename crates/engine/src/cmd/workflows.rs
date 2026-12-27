@@ -2136,6 +2136,7 @@ fn ahead_on_copy_with_sql(
     let (view_size, active_layer, opened, p) = (s.view_size, s.active_layer, s.opened, p.clone());
     let point_scale = s.point_scale();
     let packages = s.packages_folder.clone();
+    let packages_chosen = s.packages_chosen.clone();
     let selection_intent = s.selection_intent;
     let (selection_sequence, similar_selected) = (s.selection_sequence.clone(), s.similar_selected);
     // Reserve before the worker starts: its inner reads belong to this admission, even when
@@ -2154,6 +2155,7 @@ fn ahead_on_copy_with_sql(
         let _ = copy.set_point_scale(point_scale);
         // A package a script opens unpacks where it does here.
         copy.set_packages_folder(packages);
+        copy.packages_chosen = packages_chosen;
         copy.active_layer = active_layer;
         copy.opened = opened;
         copy.selection_intent = selection_intent;
