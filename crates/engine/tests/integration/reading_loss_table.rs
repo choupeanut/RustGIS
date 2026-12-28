@@ -118,6 +118,12 @@ const TABLE: &[(&str, &str, Does, Check)] = &[
         Cases(&["GeoPackage: the undefined Cartesian system"]),
     ),
     ("GeoPackage", "feature views that can't be read", Loses(DroppedFeature), Cases(&["GeoPackage: a feature view that can't be read"])),
+    (
+        "GeoPackage",
+        "attribute tables and views that can't be read",
+        Loses(DroppedFeature),
+        Cases(&["GeoPackage: an attribute view that can't be read"]),
+    ),
     ("GeoPackage", "BLOB columns", Loses(DroppedColumn), Gdal(&["GeoPackage: a BLOB column"])),
     ("GeoPackage", "dates that aren't dates", Loses(DroppedValue), Gdal(&["GeoPackage: a date that isn't one"])),
     ("GeoPackage", "date-times past the microsecond", Loses(ChangedRounded), Gdal(&["GeoPackage: a date-time past the microsecond"])),

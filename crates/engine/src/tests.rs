@@ -23467,8 +23467,150 @@ fn geopackage_virtual_catalog_columns_use_the_desktop_sqlite_reader() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Attribute tables take only the room a GeoPackage's feature and raster tables leave within the
+/// limit, and a view's computed column is read as text (#6072).
 #[test]
-fn geopackage_attribute_tables_are_not_silently_omitted() {
+fn geopackage_attribute_tables_are_past_the_limit_last() {
+    let dir = std::env::temp_dir().join(format!("rustgis-gpkg-table-limit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("many.gpkg");
+    world().run("share.exportLayer", &json!({"layer":"Cities", "path":path, "tableName":"z_layer"})).unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    for i in 0..33 {
+        conn.execute_batch(&format!(
+            "CREATE TABLE t{i:02} (id INTEGER PRIMARY KEY, n INTEGER);
+             INSERT INTO t{i:02} VALUES (1, 7);
+             INSERT INTO gpkg_contents (table_name, data_type) VALUES ('t{i:02}', 'attributes');"
+        ))
+        .unwrap();
+    }
+    conn.execute_batch(
+        "CREATE VIEW a_view AS SELECT id, n * 2 AS twice FROM t00;
+         INSERT INTO gpkg_contents (table_name, data_type) VALUES ('a_view', 'attributes');",
+    )
+    .unwrap();
+    drop(conn);
+    for bytes in [false, true] {
+        let mut s = Session::new(Project::default());
+        let out = if bytes {
+            let data = std::sync::Arc::new(std::fs::read(&path).unwrap());
+            crate::cmd::layer::add_source(&mut s, &json!({}), crate::cmd::layer::Origin::Bytes("many.gpkg", data), None).unwrap()
+        } else {
+            s.run("layer.addData", &json!({"path": path})).unwrap()
+        };
+        assert_eq!((s.map().layers.len(), s.project.tables.len()), (1, 31), "bytes={bytes}: {:?}", s.notices);
+        assert_eq!((&out["tables"], &out["skippedCount"]), (&json!(35), &json!(3)), "bytes={bytes}");
+        assert_eq!(out["skipped"], json!(["t30", "t31", "t32"]), "bytes={bytes}");
+        let view = &s.project.tables.iter().find(|t| t.name == "a_view").unwrap().dataset;
+        assert_eq!(view.value(0, 1).to_string(), "14", "bytes={bytes}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A GeoPackage's attribute tables and views are standalone tables (#6072).
+#[test]
+fn geopackage_attribute_tables_and_views_are_added_as_standalone_tables() {
+    use rustgis_data::loss::LossCode;
+    let dir = std::env::temp_dir().join(format!("rustgis-gpkg-tables-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tables.gpkg");
+    world().run("share.exportLayer", &json!({"layer":"Cities", "path":path, "tableName":"A"})).unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE owners (owner_id INTEGER PRIMARY KEY, name TEXT);
+         INSERT INTO owners VALUES (7, 'Ann'), (9, 'Bo');
+         CREATE VIEW owner_names AS SELECT owner_id, name FROM owners WHERE owner_id > 7;
+         CREATE VIEW bad AS SELECT name, owner_id FROM owners;
+         INSERT INTO gpkg_contents (table_name, data_type) VALUES
+             ('owners', 'attributes'), ('owner_names', 'ATTRIBUTES'), ('bad', 'attributes');",
+    )
+    .unwrap();
+    drop(conn);
+    let tables = |s: &Session| s.project.tables.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+    let fields = |s: &Session, name: &str| {
+        let t = s.project.tables.iter().find(|t| t.name == name).unwrap();
+        t.dataset.fields.iter().map(|f| f.name.clone()).collect::<Vec<_>>()
+    };
+    let bytes_of = || std::sync::Arc::new(std::fs::read(&path).unwrap());
+    let add = |s: &mut Session, p: Value, bytes: bool| {
+        if bytes {
+            crate::cmd::layer::add_source(s, &p, crate::cmd::layer::Origin::Bytes("tables.gpkg", bytes_of()), None).unwrap()
+        } else {
+            let mut p = p;
+            p["path"] = json!(path);
+            s.run("layer.addData", &p).unwrap()
+        }
+    };
+    for bytes in [false, true] {
+        let mut s = Session::new(Project::default());
+        let out = add(&mut s, json!({}), bytes);
+        assert_eq!(s.map().layers.len(), 1, "bytes={bytes}");
+        assert_eq!(tables(&s), ["owner_names", "owners"], "bytes={bytes}: {:?}", s.notices);
+        assert_eq!(out["tables"], json!(s.project.tables.iter().map(|t| t.id).collect::<Vec<_>>()), "bytes={bytes}");
+        assert_eq!(fields(&s, "owners"), ["owner_id", "name"]);
+        assert_eq!(fields(&s, "owner_names"), ["owner_id", "name"]);
+        let owners = &s.project.tables.iter().find(|t| t.name == "owners").unwrap().dataset;
+        assert_eq!((owners.value(0, 0).as_f64(), owners.value(1, 0).as_f64()), (Some(7.0), Some(9.0)));
+        let lost: Vec<_> = s.notices.iter().filter(|n| n.text.contains("attribute table(s) not added")).collect();
+        assert_eq!(lost.len(), 1, "bytes={bytes}: {:?}", s.notices);
+        assert!(
+            lost[0].text.contains("1 attribute table(s) not added: 'bad'") && lost[0].text.contains("Requirement 150"),
+            "{}",
+            lost[0].text
+        );
+        assert_eq!(lost[0].loss(), Some(LossCode::DroppedFeature));
+
+        // One by name, whatever its case: a table and no layer, under the name given.
+        let mut one = Session::new(Project::default());
+        let out = add(&mut one, json!({"layer": "OWNERS", "name": "People", "stream": false}), bytes);
+        assert_eq!((one.map().layers.len(), tables(&one)), (0, vec!["People".to_string()]), "bytes={bytes}");
+        assert_eq!(out["features"], 2);
+        assert!(one.notices.iter().all(|n| !n.text.contains("not added") && !n.text.contains("stream")), "{:?}", one.notices);
+
+        // Linking was asked for: layers are linked, and the tables copied, which is said.
+        let mut linked = Session::new(Project::default());
+        add(&mut linked, json!({"stream": true}), bytes);
+        assert_eq!(tables(&linked), ["owner_names", "owners"]);
+        let said = linked.notices.iter().filter(|n| n.text.contains("\"stream\" ignored for its attribute tables")).count();
+        assert_eq!(said, 1, "bytes={bytes}: {:?}", linked.notices);
+    }
+    let mut s = Session::new(Project::default());
+    let listed = s.run("info.fileLayers", &json!({"path": path})).unwrap();
+    assert_eq!(listed["layers"], json!(["A", "bad", "owner_names", "owners"]));
+    s.run("layer.addData", &json!({"path": path, "layers": ["A", "owners"]})).unwrap();
+    assert_eq!((s.map().layers.len(), tables(&s)), (1, vec!["owners".to_string()]));
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!((s.map().layers.len(), tables(&s).len()), (0, 0));
+    s.run("layer.addData", &json!({"path": path})).unwrap();
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!((s.map().layers.len(), tables(&s).len()), (0, 0), "one Undo takes a whole add away");
+    // Picked by name, one that can't be read is the error.
+    let error = s.run("layer.addData", &json!({"path": path, "layer": "bad"})).unwrap_err().to_string();
+    assert!(error.contains("Requirement 150"), "{error}");
+    let error = s.run("layer.addData", &json!({"path": path, "layer": "nope"})).unwrap_err().to_string();
+    assert!(error.contains("no feature, raster or attribute table 'nope' (tables: A, bad, owner_names, owners)"), "{error}");
+    // Nothing but attribute tables, with and without the geometry catalog.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("DELETE FROM gpkg_geometry_columns; DELETE FROM gpkg_contents WHERE lower(data_type) <> 'attributes';").unwrap();
+    drop(conn);
+    for without_geometry_catalog in [false, true] {
+        if without_geometry_catalog {
+            rusqlite::Connection::open(&path).unwrap().execute_batch("DROP TABLE gpkg_geometry_columns").unwrap();
+        }
+        for bytes in [false, true] {
+            let mut s = Session::new(Project::default());
+            add(&mut s, json!({"name": "Chosen"}), bytes);
+            assert_eq!(s.map().layers.len(), 0);
+            assert_eq!(tables(&s).len(), 2, "bytes={bytes}: {:?}", s.notices);
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn geopackage_unsupported_contents_are_said_beside_its_tables() {
     let dir = std::env::temp_dir().join(format!("rustgis-gpkg-attributes-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -23490,8 +23632,9 @@ fn geopackage_attribute_tables_are_not_silently_omitted() {
     )
     .unwrap();
     drop(conn);
-    let skipped =
-        |s: &Session| s.notices.iter().filter(|n| n.text.contains("attribute-only table")).map(|n| n.text.clone()).collect::<Vec<_>>();
+    let tables = |s: &Session| s.project.tables.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+    let unregistered =
+        |s: &Session| s.notices.iter().any(|n| n.text.contains("1 feature table(s) not added: no geometry column is registered"));
     for bytes in [false, true] {
         let mut s = Session::new(Project::default());
         if bytes {
@@ -23506,55 +23649,21 @@ fn geopackage_attribute_tables_are_not_silently_omitted() {
             let answer = s.run("layer.addData", &json!({"path":path})).unwrap();
             assert_eq!(answer["layers"].as_array().unwrap().len(), 2);
         }
-        assert!(
-            s.notices.iter().any(|n| n.text.contains("1 feature table(s) not added: no geometry column is registered")),
-            "bytes={bytes}: {:?}",
-            s.notices
-        );
-        let notes = skipped(&s);
-        assert_eq!(notes.len(), 1, "bytes={bytes}: {notes:?}");
-        assert!(notes[0].contains("2 attribute-only table(s)") && notes[0].contains("mixed.gpkg"), "{notes:?}");
+        assert!(unregistered(&s), "bytes={bytes}: {:?}", s.notices);
+        assert_eq!(tables(&s), ["notes", "owners"], "bytes={bytes}: {:?}", s.notices);
         assert!(s.notices.iter().any(|n| n.text.contains("1 raster table(s) not added: 'imagery'")), "bytes={bytes}: {:?}", s.notices);
     }
     // Selecting one feature table deliberately does not claim to add the whole file.
     let mut selected = Session::new(Project::default());
     selected.run("layer.addData", &json!({"path":path, "layer":"A"})).unwrap();
-    assert!(skipped(&selected).is_empty());
+    assert!(tables(&selected).is_empty() && !unregistered(&selected));
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute_batch("DELETE FROM gpkg_contents WHERE data_type <> 'features' OR table_name = 'unregistered'; DROP TABLE notes; DROP TABLE owners; DROP TABLE imagery;")
         .unwrap();
     drop(conn);
     let mut clean = Session::new(Project::default());
     clean.run("layer.addData", &json!({"path":path})).unwrap();
-    assert!(skipped(&clean).is_empty());
-    let conn = rusqlite::Connection::open(&path).unwrap();
-    conn.execute_batch(
-        "DELETE FROM gpkg_geometry_columns; DELETE FROM gpkg_contents;
-         CREATE TABLE notes (note TEXT);
-         INSERT INTO gpkg_contents (table_name, data_type) VALUES ('notes', 'attributes');",
-    )
-    .unwrap();
-    drop(conn);
-    for missing_geometry_table in [false, true] {
-        if missing_geometry_table {
-            rusqlite::Connection::open(&path).unwrap().execute_batch("DROP TABLE gpkg_geometry_columns").unwrap();
-        }
-        for bytes in [false, true] {
-            let mut s = Session::new(Project::default());
-            let error = if bytes {
-                crate::cmd::layer::add_source(
-                    &mut s,
-                    &json!({}),
-                    crate::cmd::layer::Origin::Bytes("mixed.gpkg", std::sync::Arc::new(std::fs::read(&path).unwrap())),
-                    None,
-                )
-                .unwrap_err()
-            } else {
-                s.run("layer.addData", &json!({"path":path})).unwrap_err().to_string()
-            };
-            assert!(error.contains("1 attribute-only table"), "bytes={bytes}: {error}");
-        }
-    }
+    assert!(tables(&clean).is_empty() && !unregistered(&clean));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -24028,7 +24137,7 @@ fn add_download_reads_copied_sources_ahead() {
     }
     let gpkg = std::fs::read(&path).unwrap();
 
-    for (name, bytes, extra, count, omitted, matches) in [
+    for (name, bytes, extra, count, whole, matches) in [
         ("sites.fgb", &fgb, json!({}), 1, false, true),
         ("sites.gpkg", &gpkg, json!({}), 2, true, true),
         ("sites.gpkg", &gpkg, json!({"layer": "C"}), 2, false, true),
@@ -24039,7 +24148,8 @@ fn add_download_reads_copied_sources_ahead() {
             let layers: Vec<_> =
                 s.map().layers.iter().map(|l| (l.name.clone(), l.dataset.geometry_type, l.dataset.features.clone())).collect();
             let notices: Vec<_> = s.notices_since(0).iter().map(|n| (n.text.clone(), n.loss())).collect();
-            (layers, notices)
+            let tables: Vec<_> = s.project.tables.iter().map(|t| t.name.clone()).collect();
+            (layers, tables, notices)
         };
         let mut inline = Session::new(Project::default());
         let id = inline.download_started();
@@ -24051,11 +24161,11 @@ fn add_download_reads_copied_sources_ahead() {
         let expected = inline.run("layer.addDownload", &p).unwrap();
         assert_eq!(expected["features"], count, "{name}");
         assert_eq!(inline.map().layers.len(), count as usize, "{name}");
-        assert_eq!(inline.notices_since(0).iter().any(|n| n.text.contains("1 attribute-only table(s) not added")), omitted, "{name}");
+        assert_eq!(inline.project.tables.iter().any(|t| t.name == "notes"), whole, "{name}");
 
         assert_eq!(
             inline.notices_since(0).iter().any(|n| n.text.contains("the first of 2 feature tables (c, sites_two)")),
-            omitted,
+            whole,
             "{name}"
         );
 

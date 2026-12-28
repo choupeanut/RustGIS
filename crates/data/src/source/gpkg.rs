@@ -41,13 +41,14 @@ enum RowOrder {
     Scan,
 }
 
-/// A feature table in a GeoPackage.
+/// A feature table in a GeoPackage, or an attribute table or view ([`super::GPKG_TABLE_FORMAT`]).
 pub struct GpkgSource {
     info: SourceInfo,
     /// `None` only while the source is dropped.
     conn: Mutex<Option<Connection>>,
     table: String,
-    geom: String,
+    /// `None` for an attribute table.
+    geom: Option<String>,
     pk: Option<String>,
     row_order: RowOrder,
     rtree: Option<String>,
@@ -88,7 +89,30 @@ pub fn layers(path: &Path) -> Result<Vec<String>> {
     feature_tables(&conn)
 }
 
-/// Unsupported contents omitted when the GeoPackage is added as feature layers, by type.
+/// The attribute tables and views of a GeoPackage, which are standalone tables (#6072).
+pub fn attribute_tables(path: &Path) -> Result<Vec<String>> {
+    attribute_table_names(&open_db(path)?)
+}
+
+fn attribute_table_names(conn: &Connection) -> Result<Vec<String>> {
+    if !has_table(conn, "gpkg_contents")? {
+        return Ok(Vec::new());
+    }
+    // One registered with a geometry column is a feature table, whatever its type says.
+    let without_geometry = if has_geometry_columns(conn)? {
+        " AND lower(table_name) NOT IN (SELECT lower(table_name) FROM gpkg_geometry_columns WHERE table_name IS NOT NULL)"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT table_name FROM gpkg_contents WHERE typeof(table_name) = 'text' AND lower(data_type) = 'attributes'{without_geometry} ORDER BY table_name"
+    );
+    let mut st = conn.prepare(&sql).map_err(not_gpkg)?;
+    let rows = st.query_map([], |r| r.get::<_, String>(0)).map_err(err)?;
+    Ok(rows.filter_map(std::result::Result::ok).collect())
+}
+
+/// Unsupported contents omitted when the GeoPackage is added whole, by type.
 pub fn unsupported_table_counts(path: &Path) -> Result<Vec<(String, u64)>> {
     unsupported_counts(&open_db(path)?)
 }
@@ -106,12 +130,12 @@ fn unsupported_counts(conn: &Connection) -> Result<Vec<(String, u64)>> {
         )));
     }
     let where_clause = if has_geometry_columns(conn)? {
-        "WHERE lower(data_type) NOT IN ('tiles','2d-gridded-coverage') AND lower(table_name) NOT IN (SELECT lower(table_name) FROM gpkg_geometry_columns WHERE table_name IS NOT NULL)"
+        "WHERE lower(data_type) NOT IN ('attributes','tiles','2d-gridded-coverage') AND lower(table_name) NOT IN (SELECT lower(table_name) FROM gpkg_geometry_columns WHERE table_name IS NOT NULL)"
     } else {
-        "WHERE lower(data_type) NOT IN ('tiles','2d-gridded-coverage')"
+        "WHERE lower(data_type) NOT IN ('attributes','tiles','2d-gridded-coverage')"
     };
     let query = format!(
-        "SELECT CASE WHEN data_type COLLATE NOCASE IN ('attributes','features') THEN lower(data_type) ELSE 'other' END AS kind, count(*) FROM gpkg_contents {where_clause} GROUP BY 1 ORDER BY 1"
+        "SELECT CASE WHEN data_type COLLATE NOCASE = 'features' THEN 'features' ELSE 'other' END AS kind, count(*) FROM gpkg_contents {where_clause} GROUP BY 1 ORDER BY 1"
     );
     let mut st = conn.prepare(&query).map_err(not_gpkg)?;
     st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
@@ -156,6 +180,21 @@ impl GpkgUpload {
 
     pub fn feature_tables(&self) -> Result<Vec<String>> {
         feature_tables(&self.conn)
+    }
+
+    /// As [`attribute_tables`].
+    pub fn attribute_tables(&self) -> Result<Vec<String>> {
+        attribute_table_names(&self.conn)
+    }
+
+    /// The attribute table or view `name`, read whole from the private copy.
+    pub fn read_table(&self, name: &str) -> Result<(crate::Dataset, crate::ReadReport)> {
+        crate::provenance::without(|| {
+            let source = GpkgSource::open(self.copy.path(), Some(name))?;
+            let (dataset, mut report) = super::materialize(&source)?;
+            super::say_skipped(&source, &mut report);
+            Ok((dataset, report))
+        })
     }
 
     pub fn raster_tables(&self) -> Result<Vec<crate::raster::gpkg::RasterTableInfo>> {
@@ -336,7 +375,7 @@ impl GpkgSource {
         GpkgUpload::new(bytes)?.open(layer)
     }
 
-    /// Opens a feature table (`layer`, else the first) on an open database from its metadata,
+    /// Opens a feature table (`layer`, else the first), or the attribute table `layer` names, on an open database from its metadata,
     /// noting what reading changes: an unknown coordinate system, other tables. `id` identifies the
     /// file for later traversals. On-disk sources capture it before opening; an upload identifies
     /// its private copy.
@@ -344,6 +383,11 @@ impl GpkgSource {
     /// (macOS's temporary folder `/var` is `/private/var`), so it isn't the path to record.
     fn open_conn(mut conn: Connection, path: &Path, layer: Option<&str>, id: Option<(u64, u64)>) -> Result<Self> {
         let tables = feature_tables(&conn)?;
+        if let Some(name) = layer.filter(|l| !tables.iter().any(|t| t.eq_ignore_ascii_case(l)))
+            && let Some(table) = attribute_table_names(&conn)?.into_iter().find(|t| t.eq_ignore_ascii_case(name))
+        {
+            return Self::open_attribute_table(conn, path, table, id);
+        }
         let mut notes = crate::loss::Notes::new();
         let (table, view_key) = match layer {
             Some(l) => {
@@ -398,33 +442,7 @@ impl GpkgSource {
         let row = read_srs_row(&conn, srs_id);
         let reproject = super::gpkg_reproject(srs_id, row, &mut notes)?;
 
-        // Columns: the primary key, the geometry and the attribute fields.
-        let mut pk = None;
-        let mut key_columns = 0usize;
-        let mut fields = Vec::new();
-        // The columns with no field type (BLOB), which reading leaves out.
-        let mut left_out = Vec::new();
-        {
-            let mut st = conn.prepare(&format!("PRAGMA table_info({})", quote(&table))).map_err(err)?;
-            let cols = st
-                .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?.unwrap_or_default(), r.get::<_, i64>(5)?)))
-                .map_err(err)?;
-            for c in cols.filter_map(std::result::Result::ok) {
-                let (name, decl, is_pk) = c;
-                key_columns += usize::from(is_pk > 0);
-                if name.eq_ignore_ascii_case(&geom) {
-                    continue;
-                }
-                if view_key.as_ref() == Some(&name) || is_pk == 1 && pk.is_none() && decl.to_ascii_uppercase().contains("INT") {
-                    pk = Some(name);
-                    continue;
-                }
-                match field_type(&decl) {
-                    Some(ty) => fields.push(Field::new(name, ty)),
-                    None => left_out.push((name, "binary".to_string())),
-                }
-            }
-        }
+        let Columns { pk, key_columns, fields, left_out } = read_columns(&conn, &table, Some(&geom), view_key.as_deref())?;
         // A view keyed by its first column is read by a scan: nothing indexes that column.
         let row_order = if view_key.is_some() { RowOrder::Scan } else { row_order(&conn, &table).map_err(err)? };
         // Looked up without regard to case, as SQLite names are; the real name is kept.
@@ -493,7 +511,7 @@ impl GpkgSource {
             info,
             conn: Mutex::new(Some(conn)),
             table,
-            geom,
+            geom: Some(geom),
             pk,
             row_order,
             rtree,
@@ -511,12 +529,71 @@ impl GpkgSource {
         Ok(src)
     }
 
+    /// Opens the attribute table or view `table`: its rows have no geometry. Its key, which others
+    /// join to, stays a field, unless it is named `fid`, which only numbers the rows.
+    fn open_attribute_table(mut conn: Connection, path: &Path, table: String, id: Option<(u64, u64)>) -> Result<Self> {
+        if !has_table(&conn, &table)? {
+            return Err(DataError::Format(format!("GeoPackage: table '{table}' is listed in gpkg_contents but isn't in the database")));
+        }
+        let view_key = view_key(&mut conn, &table)?;
+        let view = conn
+            .query_row("SELECT 1 FROM sqlite_master WHERE type = 'view' AND lower(name) = lower(?1)", [&table], |_| Ok(()))
+            .optional()
+            .map_err(err)?
+            .is_some();
+        let Columns { pk, fields, left_out, .. } = read_columns(&conn, &table, None, view_key.as_deref())?;
+        let row_order = if view_key.is_some() { RowOrder::Scan } else { row_order(&conn, &table).map_err(err)? };
+        let kept = kept_count(&conn, &table);
+        // A view isn't counted: that would compute all its rows once more.
+        let count = kept
+            .or_else(|| {
+                let sql = format!("SELECT COUNT(*) FROM {}", quote(&table));
+                (!view).then(|| conn.query_row(&sql, [], |r| r.get::<_, i64>(0)).ok()).flatten()
+            })
+            .and_then(|n| u64::try_from(n).ok());
+        let mut notes = crate::loss::Notes::new();
+        let reproject = Reproject::from_crs(Crs::LonLat, &mut notes);
+        let mut info = SourceInfo {
+            name: table.clone(),
+            format: super::GPKG_TABLE_FORMAT,
+            geometry_type: GeometryType::None,
+            fields,
+            extent: Extent::EMPTY,
+            count,
+            crs: reproject.info_crs(),
+            indexed: false,
+            notes,
+            zm_dropped: false,
+            crs_block: None,
+        };
+        info.note_columns(
+            &left_out,
+            ["of a type RustGIS has no field for was left out", "of types RustGIS has no field for were left out"],
+        );
+        Ok(GpkgSource {
+            info,
+            conn: Mutex::new(Some(conn)),
+            table,
+            geom: None,
+            pk,
+            row_order,
+            rtree: None,
+            complete_bounds: None,
+            reproject,
+            temp: None,
+            file: Some((path.to_path_buf(), id)),
+            count_kept: kept.is_some(),
+            guard: crate::open_guard::Kept::now(),
+            coverage: Mutex::new(None),
+        })
+    }
+
     /// The geometry type of a table declared as plain `GEOMETRY`, from its first few rows (a
     /// query that stops there, rather than a read of the table).
     fn peek_kind(&self) -> GeometryType {
         let Ok(guard) = self.conn.lock() else { return GeometryType::None };
         let Some(conn) = guard.as_ref() else { return GeometryType::None };
-        let sql = format!("SELECT {g} FROM {t} WHERE {g} IS NOT NULL LIMIT 16", g = quote(&self.geom), t = quote(&self.table));
+        let sql = format!("SELECT {g} FROM {t} WHERE {g} IS NOT NULL LIMIT 16", g = self.geometry_sql(), t = quote(&self.table));
         let Ok(mut st) = conn.prepare(&sql) else { return GeometryType::None };
         let Ok(mut rows) = st.query([]) else { return GeometryType::None };
         while let Ok(Some(r)) = rows.next() {
@@ -819,8 +896,12 @@ impl GpkgSource {
             .as_deref()
             .filter(|_| !matches!(self.row_order, RowOrder::Key))
             .into_iter()
-            .chain([self.geom.as_str()])
+            .chain(self.geom.as_deref())
             .chain(fields.iter().map(|f| f.name.as_str()));
+        // An attribute table of its `fid` alone has no cell to measure.
+        if cols.clone().next().is_none() {
+            return "1".into();
+        }
         let mut sql = format!(
             "CASE WHEN rustgis_file_fits() THEN 1 WHEN rustgis_row_has_room({} + {copies} * (",
             32usize.saturating_mul(width.saturating_add(2))
@@ -856,9 +937,14 @@ impl GpkgSource {
         self.select_list_of(&self.info.fields)
     }
 
+    /// The geometry column as a statement names it; `NULL` for an attribute table, which has none.
+    fn geometry_sql(&self) -> String {
+        self.geom.as_deref().map_or_else(|| "NULL".into(), quote)
+    }
+
     /// The key, the geometry and `fields`.
     fn select_list_of(&self, fields: &[Field]) -> String {
-        let mut cols = vec![self.pk.as_deref().map(quote).unwrap_or_else(|| "rowid".into()), quote(&self.geom)];
+        let mut cols = vec![self.pk.as_deref().map(quote).unwrap_or_else(|| "rowid".into()), self.geometry_sql()];
         cols.extend(fields.iter().map(|f| quote(&f.name)));
         cols.join(", ")
     }
@@ -1350,12 +1436,13 @@ impl GpkgSource {
         let width = fields.len();
         let mut out = Batch { complete: true, ..Batch::default() };
         let counts = sink.reserve_counts(width, [&mut out.unread_dates, &mut out.rounded_dates, &mut out.not_utf8], cache_bytes)?;
-        let guarded = workspace.is_some() && can_guard_row_lengths(conn, &self.table, &self.geom)?;
+        let guarded = workspace.is_some() && can_guard_row_lengths(conn, &self.table, self.geom.as_deref().unwrap_or_default())?;
         if let Some(check) = workspace {
             let names = fields
                 .iter()
                 .map(|f| f.name.as_str())
-                .chain([self.table.as_str(), self.geom.as_str()])
+                .chain([self.table.as_str()])
+                .chain(self.geom.as_deref())
                 .chain(self.pk.as_deref())
                 .fold(32usize, |n, name| n.saturating_add(name.len().saturating_mul(2)).saturating_add(4));
             // Quoted identifiers, the joined select list and the completed SQL overlap
@@ -1666,6 +1753,47 @@ fn cell_cap(room: usize) -> i32 {
     i32::try_from(room).unwrap_or(SQLITE_LENGTH_MAX)
 }
 
+/// A table's columns as they are read.
+struct Columns {
+    /// The column whose value is each row's id.
+    pk: Option<String>,
+    /// How many columns the primary key has.
+    key_columns: usize,
+    fields: Vec<Field>,
+    /// The columns with no field type (BLOB), which reading leaves out.
+    left_out: Vec<(String, String)>,
+}
+
+/// The columns of `table` but its geometry column `geom` (`None` for an attribute table): the key,
+/// which is also a field of an attribute table unless it is named `fid`, and the attribute fields.
+fn read_columns(conn: &Connection, table: &str, geom: Option<&str>, view_key: Option<&str>) -> Result<Columns> {
+    let mut read = Columns { pk: None, key_columns: 0, fields: Vec::new(), left_out: Vec::new() };
+    let mut st = conn.prepare(&format!("PRAGMA table_info({})", quote(table))).map_err(err)?;
+    let cols = st
+        .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?.unwrap_or_default(), r.get::<_, i64>(5)?)))
+        .map_err(err)?;
+    for c in cols.filter_map(std::result::Result::ok) {
+        let (name, decl, is_pk) = c;
+        read.key_columns += usize::from(is_pk > 0);
+        if geom.is_some_and(|g| name.eq_ignore_ascii_case(g)) {
+            continue;
+        }
+        let key = view_key == Some(name.as_str()) || is_pk == 1 && read.pk.is_none() && decl.to_ascii_uppercase().contains("INT");
+        if key {
+            read.pk = Some(name.clone());
+            if geom.is_some() || name.eq_ignore_ascii_case("fid") {
+                continue;
+            }
+        }
+        // A view's computed key declares no type; it was checked to hold integers.
+        match if key { Some(FieldType::Integer) } else { field_type(&decl) } {
+            Some(ty) => read.fields.push(Field::new(name, ty)),
+            None => read.left_out.push((name, "binary".to_string())),
+        }
+    }
+    Ok(read)
+}
+
 /// The key of a feature view that has no `rowid` column to be read by: its first column, which
 /// GeoPackage Requirement 150 makes an integer with a value of its own in every row, under any
 /// name. `None` for a table, or a view with a `rowid` column. A view whose first column isn't such
@@ -1690,7 +1818,8 @@ fn view_key(conn: &mut Connection, table: &str) -> Result<Option<String>> {
     let Some(first) = columns.first() else { return Err(unusable("")) };
     // The geometry can't be the key, also where no row is there to show it.
     let geometry = "SELECT 1 FROM gpkg_geometry_columns WHERE table_name = ?1 AND lower(column_name) = lower(?2)";
-    if conn.query_row(geometry, [table, first], |_| Ok(())).optional().map_err(err)?.is_some() {
+    // A file of attribute tables alone need not have the geometry catalog.
+    if has_geometry_columns(conn)? && conn.query_row(geometry, [table, first], |_| Ok(())).optional().map_err(err)?.is_some() {
         return Err(unusable(first));
     }
     let key = quote(first);
@@ -2708,6 +2837,64 @@ mod zm_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn attribute_tables_open_by_name_as_tables_from_a_file_and_from_memory() {
+        use super::*;
+        use crate::source::gpkg_mem::{self, GpkgMemSource};
+        use crate::source::{GPKG_TABLE_FORMAT, Shared, materialize};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tables.gpkg");
+        let mut ds = crate::Dataset::new("ours", GeometryType::None, vec![Field::new("name", FieldType::Text)]);
+        ds.push_next(None, vec![Value::Text("a".into())]);
+        write(&ds, &path).unwrap();
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE keyless (name TEXT);
+             INSERT INTO keyless VALUES ('k'), (NULL);
+             CREATE TABLE owners (owner_id INTEGER PRIMARY KEY, name TEXT);
+             INSERT INTO owners VALUES (-3, 'Ann'), (9, 'Bo');
+             INSERT INTO gpkg_contents (table_name, data_type) VALUES ('keyless', 'attributes'), ('owners', 'Attributes'), ('gone', 'attributes');",
+        )
+        .unwrap();
+        drop(db);
+        let shared = || Shared(std::sync::Arc::new(std::fs::read(&path).unwrap()));
+
+        let names = ["gone", "keyless", "ours", "owners"];
+        assert_eq!(attribute_tables(&path).unwrap(), names);
+        assert_eq!(gpkg_mem::attribute_tables(shared()).unwrap(), names);
+        // None of them is a feature table, nor counted as something left out.
+        assert!(crate::source::layers(&path).unwrap().is_empty());
+        assert!(unsupported_table_counts(&path).unwrap().is_empty());
+        assert!(gpkg_mem::unsupported_table_counts(shared()).unwrap().is_empty());
+        assert!(GpkgSource::open(&path, None).is_err());
+        let gone = GpkgSource::open(&path, Some("gone")).err().unwrap().to_string();
+        assert!(gone.contains("table 'gone' is listed in gpkg_contents but isn't in the database"), "{gone}");
+
+        type Expected<'a> = (&'a str, &'a [&'a str], &'a [u64]);
+        let tables: [Expected; 3] =
+            [("ours", &["name"], &[1]), ("keyless", &["name"], &[1, 2]), ("OWNERS", &["owner_id", "name"], &[-3i64 as u64, 9])];
+        for (name, fields, ids) in tables {
+            let desktop = GpkgSource::open(&path, Some(name)).unwrap();
+            let memory = GpkgMemSource::open_shared(shared(), Some(name)).unwrap();
+            let sources: [&dyn FeatureSource; 2] = [&desktop, &memory];
+            let mut rows = Vec::new();
+            for source in sources {
+                let info = source.info();
+                assert_eq!((info.format, info.geometry_type), (GPKG_TABLE_FORMAT, GeometryType::None), "{name}");
+                assert_eq!(info.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), fields, "{name}");
+                assert!(info.extent.is_empty(), "{name}");
+                let (table, _) = materialize(source).unwrap();
+                assert_eq!(table.features.iter().map(|f| f.id).collect::<Vec<_>>(), ids, "{name}");
+                rows.push(format!("{:?}", (0..table.features.len()).map(|r| table.value(r, 0)).collect::<Vec<_>>()));
+            }
+            assert_eq!(rows[0], rows[1], "{name}");
+        }
+        // Only a feature table is edited as a layer.
+        let refused = edit::EditTable::open(&path, "owners").err().unwrap().to_string();
+        assert!(refused.contains("no feature table 'owners'"), "{refused}");
+    }
+
     #[test]
     fn gpkg_clip_area_keeps_unlocated_rows_and_row_diagnostics() {
         use super::*;

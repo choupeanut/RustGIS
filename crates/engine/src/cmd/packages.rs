@@ -106,9 +106,15 @@ fn layers_of(dataset: &Path, p: &Value) -> Result<Listed, String> {
     if rustgis_data::raster::is_gpkg_name(&dataset.to_string_lossy())
         && let Ok(whole) = super::layer::gpkg_whole_tables(dataset)
     {
-        let brought: std::collections::HashSet<String> =
-            whole.features.iter().chain(whole.rasters.iter().map(|(name, _)| name)).map(|n| n.to_ascii_lowercase()).collect();
-        let names = whole.features.into_iter().chain(whole.rasters.into_iter().map(|(name, _)| name)).chain(whole.skipped).collect();
+        let brought: std::collections::HashSet<String> = whole
+            .features
+            .iter()
+            .chain(whole.rasters.iter().map(|(name, _)| name))
+            .chain(&whole.tables)
+            .map(|n| n.to_ascii_lowercase())
+            .collect();
+        let rasters = whole.rasters.into_iter().map(|(name, _)| name);
+        let names = whole.features.into_iter().chain(rasters).chain(whole.tables).chain(whole.skipped).collect();
         return Ok(Listed { names: Some(names), whole: brought });
     }
     // A geodatabase's tables, and a network dataset's internal ones, which aren't listed but

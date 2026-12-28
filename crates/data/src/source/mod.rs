@@ -465,6 +465,10 @@ pub(crate) fn number_text(
 /// standard requires, so [`not_utf8_note`] says why without a `.cpg` to point to.
 pub const GEOPACKAGE_TEXT: &str = "UTF-8 (GeoPackage)";
 
+/// The [`SourceInfo::format`] of a GeoPackage attribute table or view: rows without geometry, read
+/// whole as a standalone table.
+pub const GPKG_TABLE_FORMAT: &str = "GeoPackage table";
+
 /// A text field's value from bytes SQLite holds as text or as a blob: the text, or, when they
 /// aren't valid UTF-8, the text with U+FFFD in place of what isn't, counted in `not_utf8`
 /// ([`Batch::not_utf8`], said by [`not_utf8_note`]).

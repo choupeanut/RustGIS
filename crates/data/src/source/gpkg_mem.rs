@@ -9,12 +9,13 @@ use crate::{DataError, Feature, Field, FieldType, GeometryType, Result, Value, w
 use rustgis_geom::Extent;
 use std::ops::ControlFlow;
 
-/// A feature table of a GeoPackage held in memory.
+/// A feature table of a GeoPackage held in memory, or an attribute table.
 pub struct GpkgMemSource {
     info: SourceInfo,
     db: Db<Shared>,
     table: Table,
-    geom_col: usize,
+    /// `None` for an attribute table.
+    geom_col: Option<usize>,
     /// Column index of each field, in `info.fields` order.
     field_cols: Vec<usize>,
     reproject: Reproject,
@@ -98,6 +99,32 @@ pub fn layers(bytes: Shared) -> Result<Vec<String>> {
     Ok(names)
 }
 
+/// The attribute tables of a GeoPackage held in memory (sorted, as the desktop lists them).
+pub fn attribute_tables(bytes: Shared) -> Result<Vec<String>> {
+    let db = Db::open(bytes).map_err(err)?;
+    let schema = db.tables().map_err(err)?;
+    attribute_table_names(&db, &schema)
+}
+
+fn attribute_table_names(db: &Db<Shared>, schema: &[Table]) -> Result<Vec<String>> {
+    // One registered with a geometry column is a feature table, whatever its type says.
+    let registered: std::collections::HashSet<String> = meta_rows(db, schema, "gpkg_geometry_columns")?
+        .iter()
+        .filter_map(|row| text(get(row, "table_name")))
+        .map(|name| name.to_ascii_lowercase())
+        .collect();
+    let mut names: Vec<String> = meta_rows(db, schema, "gpkg_contents")?
+        .iter()
+        .filter_map(|row| {
+            let name = text(get(row, "table_name"))?;
+            let attributes = text(get(row, "data_type"))?.eq_ignore_ascii_case("attributes");
+            (attributes && !registered.contains(&name.to_ascii_lowercase())).then_some(name)
+        })
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
 /// The raster tables (`tiles` or `2d-gridded-coverage`) of a GeoPackage held in memory, sorted.
 pub fn raster_tables(bytes: Shared) -> Result<Vec<String>> {
     let db = Db::open(bytes).map_err(err)?;
@@ -125,7 +152,7 @@ pub fn raster_tables(bytes: Shared) -> Result<Vec<String>> {
     Ok(names)
 }
 
-/// Unsupported contents omitted when an uploaded GeoPackage is added as feature layers, by type.
+/// Unsupported contents omitted when an uploaded GeoPackage is added whole, by type.
 pub fn unsupported_table_counts(bytes: Shared) -> Result<Vec<(String, u64)>> {
     let db = Db::open(bytes).map_err(err)?;
     let schema = db.tables().map_err(err)?;
@@ -159,11 +186,9 @@ pub fn unsupported_table_counts(bytes: Shared) -> Result<Vec<(String, u64)>> {
             invalid = invalid.saturating_add(1);
             return ControlFlow::Continue(());
         };
-        if !registered.contains(&name.to_ascii_lowercase()) {
-            let kind = ["attributes", "features", "tiles", "2d-gridded-coverage"]
-                .into_iter()
-                .find(|known| kind.eq_ignore_ascii_case(known))
-                .unwrap_or("other");
+        if !registered.contains(&name.to_ascii_lowercase()) && !kind.eq_ignore_ascii_case("attributes") {
+            let kind =
+                ["features", "tiles", "2d-gridded-coverage"].into_iter().find(|known| kind.eq_ignore_ascii_case(known)).unwrap_or("other");
             *counts.entry(kind.to_string()).or_default() += 1;
         }
         ControlFlow::Continue(())
@@ -178,7 +203,8 @@ pub fn unsupported_table_counts(bytes: Shared) -> Result<Vec<(String, u64)>> {
 }
 
 impl GpkgMemSource {
-    /// Opens a feature table (default: the first) of the GeoPackage in `bytes`.
+    /// Opens a feature table (default: the first), or the attribute table `layer` names, of the
+    /// GeoPackage in `bytes`.
     pub fn open_shared(bytes: Shared, layer: Option<&str>) -> Result<Self> {
         let db = Db::open(bytes).map_err(err)?;
         // The schema, read once.
@@ -186,52 +212,72 @@ impl GpkgMemSource {
         let geometry_columns = meta_rows(&db, &schema, "gpkg_geometry_columns")?;
         let mut tables: Vec<String> = geometry_columns.iter().filter_map(|r| text(get(r, "table_name"))).collect();
         tables.sort();
-        let table_name = match layer {
-            Some(l) => tables
+        let attribute = match layer {
+            Some(l) if !tables.iter().any(|t| t.eq_ignore_ascii_case(l)) => {
+                attribute_table_names(&db, &schema)?.into_iter().find(|t| t.eq_ignore_ascii_case(l))
+            }
+            _ => None,
+        };
+        let is_attribute = attribute.is_some();
+        let table_name = match (attribute, layer) {
+            (Some(table), _) => table,
+            (None, Some(l)) => tables
                 .iter()
                 .find(|t| t.eq_ignore_ascii_case(l))
                 .cloned()
                 .ok_or_else(|| DataError::Format(format!("no feature table '{l}' (tables: {})", tables.join(", "))))?,
-            None => tables.first().cloned().ok_or_else(|| DataError::Format("the GeoPackage has no feature tables".into()))?,
+            (None, None) => tables.first().cloned().ok_or_else(|| DataError::Format("the GeoPackage has no feature tables".into()))?,
         };
         let mut notes = crate::loss::Notes::new();
         if layer.is_none() && tables.len() > 1 {
             notes.push(format!("the first of {} feature tables ({})", tables.len(), tables.join(", ")));
         }
-        let gc = geometry_columns
-            .iter()
-            .find(|r| text(get(r, "table_name")).is_some_and(|t| t == table_name))
-            .ok_or_else(|| DataError::Format("GeoPackage: the table's geometry column is missing".into()))?;
-        let geom = text(get(gc, "column_name")).unwrap_or_default();
-        let geom_type = text(get(gc, "geometry_type_name")).unwrap_or_default();
-        let srs_id = int(get(gc, "srs_id")).unwrap_or(0);
-        // The coordinate system, as the desktop reader decides it.
-        let srs = meta_rows(&db, &schema, "gpkg_spatial_ref_sys").unwrap_or_default();
-        let row = srs.iter().find(|r| int(get(r, "srs_id")) == Some(srs_id)).map(|r| super::GpkgSrs {
-            organization: text(get(r, "organization")),
-            code: int(get(r, "organization_coordsys_id")),
-            definition: text(get(r, "definition")),
-            definition_12_063: text(get(r, "definition_12_063")),
-            epoch: epoch(get(r, "epoch")),
-        });
-        let reproject = super::gpkg_reproject(srs_id, row, &mut notes)?;
+        // The geometry column, its declared type and its coordinate system.
+        let (geometry, reproject) = if is_attribute {
+            (None, Reproject::from_crs(crate::raster::Crs::LonLat, &mut notes))
+        } else {
+            let gc = geometry_columns
+                .iter()
+                .find(|r| text(get(r, "table_name")).is_some_and(|t| t == table_name))
+                .ok_or_else(|| DataError::Format("GeoPackage: the table's geometry column is missing".into()))?;
+            let geom = text(get(gc, "column_name")).unwrap_or_default();
+            let geom_type = text(get(gc, "geometry_type_name")).unwrap_or_default();
+            let srs_id = int(get(gc, "srs_id")).unwrap_or(0);
+            // The coordinate system, as the desktop reader decides it.
+            let srs = meta_rows(&db, &schema, "gpkg_spatial_ref_sys").unwrap_or_default();
+            let row = srs.iter().find(|r| int(get(r, "srs_id")) == Some(srs_id)).map(|r| super::GpkgSrs {
+                organization: text(get(r, "organization")),
+                code: int(get(r, "organization_coordsys_id")),
+                definition: text(get(r, "definition")),
+                definition_12_063: text(get(r, "definition_12_063")),
+                epoch: epoch(get(r, "epoch")),
+            });
+            (Some((geom, geom_type)), super::gpkg_reproject(srs_id, row, &mut notes)?)
+        };
 
         let table = schema
             .iter()
             .find(|t| t.name.eq_ignore_ascii_case(&table_name))
             .cloned()
             .ok_or_else(|| DataError::Format(format!("GeoPackage: no table '{table_name}' (views aren't read in the browser)")))?;
-        let geom_col = table
-            .columns
-            .iter()
-            .position(|c| c.name.eq_ignore_ascii_case(&geom))
-            .ok_or_else(|| DataError::Format(format!("GeoPackage: no column '{geom}' in {table_name}")))?;
+        let geom_col = match &geometry {
+            Some((geom, _)) => Some(
+                table
+                    .columns
+                    .iter()
+                    .position(|c| c.name.eq_ignore_ascii_case(geom))
+                    .ok_or_else(|| DataError::Format(format!("GeoPackage: no column '{geom}' in {table_name}")))?,
+            ),
+            None => None,
+        };
         let mut fields = Vec::new();
         let mut field_cols = Vec::new();
         // The columns with no field type (BLOB), which reading leaves out.
         let mut left_out = Vec::new();
         for (i, c) in table.columns.iter().enumerate() {
-            if i == geom_col || Some(i) == table.rowid_column {
+            // An attribute table's key, which others join to, is a field unless it is named `fid`.
+            let id_alone = Some(i) == table.rowid_column && (geom_col.is_some() || c.name.eq_ignore_ascii_case("fid"));
+            if Some(i) == geom_col || id_alone {
                 continue;
             }
             match super::gpkg_blob::field_type(&c.decl) {
@@ -247,6 +293,7 @@ impl GpkgMemSource {
             Some(Extent::new(real(get(r, "min_x"))?, real(get(r, "min_y"))?, real(get(r, "max_x"))?, real(get(r, "max_y"))?))
         });
         let count = db.count(table.root).map_err(err)?;
+        let geom_type = geometry.map(|(_, declared)| declared).unwrap_or_default();
         let geometry_type = match geom_type.to_ascii_uppercase().as_str() {
             "POINT" | "MULTIPOINT" => GeometryType::Point,
             "LINESTRING" | "MULTILINESTRING" | "CURVE" | "MULTICURVE" => GeometryType::Polyline,
@@ -255,7 +302,7 @@ impl GpkgMemSource {
         };
         let mut info = SourceInfo {
             name: table_name,
-            format: "GeoPackage",
+            format: if geom_col.is_some() { "GeoPackage" } else { super::GPKG_TABLE_FORMAT },
             geometry_type,
             fields,
             extent: Extent::EMPTY,
@@ -273,6 +320,9 @@ impl GpkgMemSource {
             ["of a type RustGIS has no field for was left out", "of types RustGIS has no field for were left out"],
         );
         let mut src = GpkgMemSource { info, db, table, geom_col, field_cols, reproject };
+        if src.geom_col.is_none() {
+            return Ok(src);
+        }
         // The extent the file declares, else the envelopes in the geometry headers.
         let native = match declared.filter(|e| !e.is_empty()) {
             Some(e) => e,
@@ -292,7 +342,7 @@ impl GpkgMemSource {
         let mut looked = 0;
         let _ = self.db.rows(&self.table, |_, r| {
             looked += 1;
-            if let Some(Val::Blob(b)) = r.get(self.geom_col)
+            if let Some(Val::Blob(b)) = self.geom_col.and_then(|c| r.get(c))
                 && let Some((_, body)) = super::gpkg_blob::split_blob(b)
                 && let Some(g) = wkb::decode(body)
             {
@@ -309,7 +359,7 @@ impl GpkgMemSource {
         let mut e = Extent::EMPTY;
         self.db
             .rows(&self.table, |_, r| {
-                if let Some(Val::Blob(b)) = r.get(self.geom_col)
+                if let Some(Val::Blob(b)) = self.geom_col.and_then(|c| r.get(c))
                     && let Some((env, body)) = super::gpkg_blob::split_blob(b)
                 {
                     match env {
@@ -402,7 +452,7 @@ impl FeatureSource for GpkgMemSource {
                     failed = Some(e);
                     return ControlFlow::Break(());
                 }
-                let blob = match r.get(self.geom_col) {
+                let blob = match self.geom_col.and_then(|c| r.get(c)) {
                     Some(Val::Blob(b)) if !super::gpkg_blob::is_whole_empty_blob(b) => b,
                     // A row without geometry (NULL, or an empty one) is kept in a whole read; it
                     // has no place to match an extent.
@@ -542,7 +592,7 @@ impl GpkgMemSource {
             }
             // The stored geometry of a feature that kept only some of its parts.
             let mut lossy = None;
-            let geometry = match r.get(self.geom_col) {
+            let geometry = match self.geom_col.and_then(|c| r.get(c)) {
                 Some(Val::Blob(b)) if !super::gpkg_blob::is_whole_empty_blob(b) => {
                     let Some((envelope, body)) = super::gpkg_blob::split_blob(b) else {
                         out.skipped += 1;
