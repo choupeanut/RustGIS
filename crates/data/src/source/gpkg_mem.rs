@@ -16,6 +16,8 @@ pub struct GpkgMemSource {
     table: Table,
     /// `None` for an attribute table.
     geom_col: Option<usize>,
+    /// For an attribute table with a single integer primary key, the column holding each row's id.
+    id_col: Option<usize>,
     /// Column index of each field, in `info.fields` order.
     field_cols: Vec<usize>,
     reproject: Reproject,
@@ -270,13 +272,15 @@ impl GpkgMemSource {
             ),
             None => None,
         };
+        let id_col = if geom_col.is_none() { table.int_pk } else { None };
         let mut fields = Vec::new();
         let mut field_cols = Vec::new();
         // The columns with no field type (BLOB), which reading leaves out.
         let mut left_out = Vec::new();
         for (i, c) in table.columns.iter().enumerate() {
             // An attribute table's key, which others join to, is a field unless it is named `fid`.
-            let id_alone = Some(i) == table.rowid_column && (geom_col.is_some() || c.name.eq_ignore_ascii_case("fid"));
+            let id_alone =
+                if geom_col.is_some() { Some(i) == table.rowid_column } else { Some(i) == id_col && c.name.eq_ignore_ascii_case("fid") };
             if Some(i) == geom_col || id_alone {
                 continue;
             }
@@ -336,7 +340,7 @@ impl GpkgMemSource {
             &left_out,
             ["of a type RustGIS has no field for was left out", "of types RustGIS has no field for were left out"],
         );
-        let mut src = GpkgMemSource { info, db, table, geom_col, field_cols, reproject };
+        let mut src = GpkgMemSource { info, db, table, geom_col, id_col, field_cols, reproject };
         if src.geom_col.is_none() {
             return Ok(src);
         }
@@ -475,8 +479,17 @@ impl FeatureSource for GpkgMemSource {
                     // has no place to match an extent.
                     Some(Val::Null | Val::Blob(_)) | None => {
                         if req.extent.is_none() && sample.wants() {
-                            let attrs = self.attrs(r, &mut unread_dates, &mut rounded_dates, &mut not_utf8);
-                            sample.keep((Feature::new(rowid as u64, None, attrs), false));
+                            match self.row_id(rowid, r) {
+                                Ok(Some(id)) => {
+                                    let attrs = self.attrs(r, &mut unread_dates, &mut rounded_dates, &mut not_utf8);
+                                    sample.keep((Feature::new(id, None, attrs), false));
+                                }
+                                Ok(None) => skipped += 1,
+                                Err(e) => {
+                                    failed = Some(e);
+                                    return ControlFlow::Break(());
+                                }
+                            }
                         }
                         return ControlFlow::Continue(());
                     }
@@ -666,6 +679,17 @@ impl GpkgMemSource {
                     return ControlFlow::Break(());
                 }
             }
+            let id = match self.row_id(rowid, r) {
+                Ok(Some(id)) => id,
+                Ok(None) => {
+                    out.skipped += 1;
+                    return ControlFlow::Continue(());
+                }
+                Err(e) => {
+                    failed = Some(e);
+                    return ControlFlow::Break(());
+                }
+            };
             let mut attrs = Vec::new();
             if attrs.try_reserve_exact(width).is_err() {
                 failed = Some(DataError::Format("not enough memory for the GeoPackage fields".into()));
@@ -673,7 +697,7 @@ impl GpkgMemSource {
             }
             self.fill_attrs(r, &mut out.unread_dates, &mut out.rounded_dates, &mut out.not_utf8, &mut attrs);
             out.matched += 1;
-            let feature = Feature::with_shape(rowid as u64, geometry, attrs);
+            let feature = Feature::with_shape(id, geometry, attrs);
             match super::split::push(&mut sink, feature, lossy.is_some(), lossy, live, true) {
                 Ok(lost) => {
                     part_kept += usize::from(lost);
@@ -695,6 +719,18 @@ impl GpkgMemSource {
         sink.finish()?;
         out.notes.extend(super::split::lost_note(&sink, part_kept));
         Ok(out)
+    }
+
+    /// Each row's id: the declared integer primary key for an attribute table that has one (matching
+    /// the desktop reader), else the scan's rowid or sequential row number. `None` skips a row whose
+    /// key is NULL; a non-integer key is an error.
+    fn row_id(&self, rowid: i64, r: &[Val]) -> Result<Option<u64>> {
+        let Some(col) = self.id_col else { return Ok(Some(rowid as u64)) };
+        match r.get(col) {
+            Some(Val::Int(n)) => Ok(Some(*n as u64)),
+            Some(Val::Null) | None => Ok(None),
+            Some(_) => Err(err(format!("non-integer primary key value in '{}'", self.info.name))),
+        }
     }
 
     /// A row's field values, in `info.fields` order, counting in `unread_dates` the dates that

@@ -23551,12 +23551,14 @@ fn a_qgis_projects_tables_take_no_map_layers_settings() {
     let notes = out["notes"].to_string();
     assert!(!notes.contains("wasn't added") && !notes.contains("dropped."), "{out}");
     assert_eq!(notes.matches("so it is a standalone table").count(), 2, "{out}");
-    assert!(notes.contains("a standalone table takes none"), "{out}");
+    assert!(notes.contains("not applied to the standalone table"), "{out}");
+    assert!(s.notices.iter().any(|n| n.text.contains("Imported 3 of 3 QGIS layers")), "{:?}", s.notices);
     // With no map layer before them.
     let (s, out) = import(&format!("{owners}{counts}"));
     assert_eq!((out["layers"].clone(), s.map().layers.len()), (json!([]), 0), "{out}");
     assert_eq!(tables(&s), ["Counts", "Owners"], "{out}");
     assert!(!out["notes"].to_string().contains("wasn't added"), "{out}");
+    assert!(s.notices.iter().any(|n| n.text.contains("Imported 2 of 2 QGIS layers")), "{:?}", s.notices);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -23616,6 +23618,51 @@ fn a_linked_geopackage_table_that_lost_its_geometry_is_not_reopened() {
         .unwrap();
     let e = saved.open().unwrap_err();
     assert!(e.contains("so it is a standalone table") && e.contains("Add Data"), "{e}");
+    drop((saved, s));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A desktop byte upload whose only feature view can't open still adds its readable attribute
+/// tables and reports the failed feature view with a notice (#6072).
+#[test]
+fn geopackage_bytes_keeps_attribute_tables_when_feature_view_fails() {
+    use rustgis_data::loss::LossCode;
+    let dir = std::env::temp_dir().join(format!("rustgis-gpkg-bad-view-bytes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mixed.gpkg");
+    world().run("share.exportLayer", &json!({"layer":"Cities", "path":path, "tableName":"places"})).unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE VIEW bad_view AS SELECT name, geom FROM places;
+         DELETE FROM gpkg_geometry_columns WHERE table_name = 'places';
+         DELETE FROM gpkg_contents WHERE table_name = 'places';
+         INSERT INTO gpkg_contents (table_name, data_type, srs_id) VALUES ('bad_view', 'features', 4326);
+         INSERT INTO gpkg_geometry_columns (table_name, column_name, geometry_type_name, srs_id, z, m) VALUES ('bad_view', 'geom', 'POINT', 4326, 0, 0);
+         CREATE TABLE owners (owner_id INTEGER PRIMARY KEY, name TEXT);
+         INSERT INTO owners VALUES (1, 'Ann');
+         INSERT INTO gpkg_contents (table_name, data_type) VALUES ('owners', 'attributes');",
+    )
+    .unwrap();
+    drop(conn);
+    let data = std::sync::Arc::new(std::fs::read(&path).unwrap());
+    let mut s = Session::new(Project::default());
+    crate::cmd::layer::add_source(&mut s, &json!({}), crate::cmd::layer::Origin::Bytes("mixed.gpkg", data.clone()), None).unwrap();
+    assert!(s.map().layers.is_empty());
+    assert_eq!(s.project.tables.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["owners"]);
+    let lost: Vec<_> = s.notices.iter().filter(|n| n.loss() == Some(LossCode::DroppedFeature)).collect();
+    assert_eq!(lost.len(), 1, "{:?}", s.notices);
+    assert!(lost[0].text.contains("bad_view") && lost[0].text.contains("Requirement 150"), "{}", lost[0].text);
+    // Explicitly asking for the broken feature view still fails.
+    let mut picked = Session::new(Project::default());
+    let err = crate::cmd::layer::add_source(
+        &mut picked,
+        &json!({"layer": "bad_view"}),
+        crate::cmd::layer::Origin::Bytes("mixed.gpkg", data),
+        None,
+    )
+    .unwrap_err();
+    assert!(err.contains("Requirement 150"), "{err}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

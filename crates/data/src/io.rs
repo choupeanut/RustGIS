@@ -8468,6 +8468,94 @@ pub fn read_zip_geotiff(zip_name: &str, bytes: &[u8], want: &str) -> Result<ZipG
 /// Most layers and standalone tables read together from one zip archive.
 pub const MAX_ZIP_LAYERS: usize = 32;
 
+/// Reads every feature and attribute table of a GeoPackage member inside a zip archive, up to
+/// `room` tables (feature tables first, excluding QGIS's `layer_styles`), skipping any unreadable
+/// table or view with a notice while still reading the rest.
+fn read_zip_gpkg(leaf: &str, bytes: &[u8], room: usize, overflow: &mut Vec<String>) -> Result<Vec<(Dataset, ReadReport)>> {
+    let mut out = Vec::new();
+    let mut feature_failures = Vec::new();
+    let mut attr_failures = Vec::new();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let upload = crate::source::gpkg::GpkgUpload::new(bytes)?;
+        let mut features = upload.feature_tables()?;
+        let mut attributes = upload.attribute_tables()?;
+        attributes.retain(|t| !crate::source::is_gpkg_style_table(t));
+        overflow.extend(features.split_off(features.len().min(room)));
+        let attr_room = room.saturating_sub(features.len());
+        overflow.extend(attributes.split_off(attributes.len().min(attr_room)));
+        for name in features {
+            crate::progress::check()?;
+            match upload.read_table(&name) {
+                Ok(read) => out.push(read),
+                Err(e @ DataError::Cancelled) => return Err(e),
+                Err(e) => feature_failures.push(format!("'{name}' ({e})")),
+            }
+        }
+        for name in attributes {
+            crate::progress::check()?;
+            match upload.read_table(&name) {
+                Ok(read) => out.push(read),
+                Err(e @ DataError::Cancelled) => return Err(e),
+                Err(e) => attr_failures.push(format!("'{name}' ({e})")),
+            }
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let shared = crate::source::Shared(std::sync::Arc::new(bytes.to_vec()));
+        let mut features = crate::source::gpkg_mem::layers(shared.clone())?;
+        let mut attributes = crate::source::gpkg_mem::attribute_tables(shared.clone())?;
+        attributes.retain(|t| !crate::source::is_gpkg_style_table(t));
+        overflow.extend(features.split_off(features.len().min(room)));
+        let attr_room = room.saturating_sub(features.len());
+        overflow.extend(attributes.split_off(attributes.len().min(attr_room)));
+        let read_one = |name: &str| {
+            let source = crate::source::gpkg_mem::GpkgMemSource::open_shared(shared.clone(), Some(name))?;
+            let (dataset, mut report) = crate::source::materialize(&source)?;
+            crate::source::say_skipped(&source, &mut report);
+            Ok((dataset, report))
+        };
+        for name in features {
+            crate::progress::check()?;
+            match read_one(&name) {
+                Ok(read) => out.push(read),
+                Err(e @ DataError::Cancelled) => return Err(e),
+                Err(e) => feature_failures.push(format!("'{name}' ({e})")),
+            }
+        }
+        for name in attributes {
+            crate::progress::check()?;
+            match read_one(&name) {
+                Ok(read) => out.push(read),
+                Err(e @ DataError::Cancelled) => return Err(e),
+                Err(e) => attr_failures.push(format!("'{name}' ({e})")),
+            }
+        }
+    }
+    let reasons: Vec<String> = [("feature", &feature_failures), ("attribute", &attr_failures)]
+        .into_iter()
+        .filter(|(_, failed)| !failed.is_empty())
+        .map(|(kind, failed)| {
+            const NAMED: usize = 5;
+            let count = failed.len();
+            let more = if count > NAMED { format!("; and {} more", count - NAMED) } else { String::new() };
+            let named = failed.iter().take(NAMED).map(String::as_str).collect::<Vec<_>>().join("; ");
+            format!("{count} {kind} table(s) not added: {named}{more}")
+        })
+        .collect();
+    if out.is_empty() {
+        let why = if reasons.is_empty() { "no feature or attribute tables".to_string() } else { reasons.join("; ") };
+        return Err(DataError::Format(format!("{leaf}: {why}")));
+    }
+    if let Some((_, report)) = out.first_mut() {
+        for reason in reasons {
+            report.messages.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, format!("{leaf}: {reason}")));
+        }
+    }
+    Ok(out)
+}
+
 /// A text table has matching CSV records, or an identifier-only header for an empty table.
 /// Read records rather than counting separators: quoted commas and embedded newlines belong
 /// to cells. A one-line prose readme with punctuation isn't an empty GTFS table.
@@ -9399,6 +9487,14 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
                 charge_retained_with(layers.iter().map(|l| &l.dataset), styles, leaf, budget).inspect_err(|_| member_overlays = None)?;
                 Ok(layers)
             })
+        } else if crate::raster::is_gpkg_name(leaf) {
+            let room = MAX_ZIP_LAYERS.saturating_sub(held(&out));
+            let mut overflow = Vec::new();
+            let result = read_zip_gpkg(leaf, &b, room, &mut overflow).map(plain);
+            for name in overflow {
+                skipped.push(format!("{n}: {name} (past the {MAX_ZIP_LAYERS}-layer limit)"));
+            }
+            result
         } else {
             read_bytes(leaf, &b).map(|r| plain(vec![r]))
         };

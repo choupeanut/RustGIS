@@ -6501,6 +6501,9 @@ pub(super) struct WholeGpkg {
     pub(super) rasters: Vec<(String, rustgis_data::raster::gpkg::RasterDataType)>,
     /// Its attribute tables and views, standalone tables, as far as the room those two leave.
     pub(super) tables: Vec<String>,
+    /// Attribute tables left out of a whole-file add (such as QGIS's `layer_styles`), still open by
+    /// name.
+    pub(super) hidden: Vec<String>,
     /// The tables it leaves out, with the number of all the tables when that is over the most.
     pub(super) skipped: Vec<String>,
     pub(super) total: Option<usize>,
@@ -6514,8 +6517,8 @@ pub(super) struct WholeGpkg {
 pub(super) fn gpkg_whole_tables(path: &Path) -> rustgis_data::Result<WholeGpkg> {
     let mut features = rustgis_data::source::layers(path)?;
     let rasters = rustgis_data::raster::gpkg::list_tables(path)?;
-    let mut tables = rustgis_data::source::gpkg::attribute_tables(path)?;
-    tables.retain(|t| !rustgis_data::source::is_gpkg_style_table(t));
+    let (hidden, mut tables): (Vec<_>, Vec<_>) =
+        rustgis_data::source::gpkg::attribute_tables(path)?.into_iter().partition(|t| rustgis_data::source::is_gpkg_style_table(t));
     let all_count = features.len() + rasters.len() + tables.len();
     let total = (all_count > MAX_TABLES).then_some(all_count);
     let mut skipped = features.split_off(features.len().min(MAX_TABLES));
@@ -6525,7 +6528,7 @@ pub(super) fn gpkg_whole_tables(path: &Path) -> rustgis_data::Result<WholeGpkg> 
     room -= brought.len();
     skipped.extend(left.map(|r| r.table_name));
     skipped.extend(tables.split_off(tables.len().min(room)));
-    Ok(WholeGpkg { features, rasters: brought, tables, skipped, total })
+    Ok(WholeGpkg { features, rasters: brought, tables, hidden, skipped, total })
 }
 
 /// The raster tables of a GeoPackage on disk read ahead of Add Data on the read thread
@@ -6706,6 +6709,9 @@ pub struct GpkgBytesRead {
     total: Option<usize>,
     skipped: Vec<String>,
     feature: Option<OpenedRead>,
+    /// Why opening the feature tables of a whole-file upload failed while rasters or attribute
+    /// tables are still there to add.
+    feature_error: Option<String>,
     rasters: Vec<GpkgRaster<rustgis_data::Result<rustgis_data::raster::Raster>>>,
     /// The attribute tables of a whole-file import, read, by name.
     tables: Vec<(String, rustgis_data::Result<(rustgis_data::Dataset, rustgis_data::ReadReport)>)>,
@@ -6728,6 +6734,7 @@ pub(super) fn read_gpkg_bytes(label: &str, bytes: &[u8], p: &Value, ahead: bool)
         total: None,
         skipped: Vec::new(),
         feature: None,
+        feature_error: None,
         rasters: Vec::new(),
         tables: Vec::new(),
     };
@@ -6771,12 +6778,31 @@ pub(super) fn read_gpkg_bytes(label: &str, bytes: &[u8], p: &Value, ahead: bool)
         }
     }
     if !features.is_empty() || picked_table {
-        let mut src = upload.open(selected).map_err(|e| match gpkg_contents_note(&read.contents) {
-            Some(note) => format!("{}; {note}", err(e)),
-            None => err(e),
-        })?;
-        let whole = if ahead { copied_read(&mut src, None, p, None) } else { None };
-        read.feature = Some((Box::new(src), whole));
+        match upload.open(selected) {
+            Ok(mut src) => {
+                let whole = if ahead { copied_read(&mut src, None, p, None) } else { None };
+                read.feature = Some((Box::new(src), whole));
+            }
+            // In a whole-file upload, a feature view that can't open doesn't throw away readable
+            // attribute or raster tables: record the failure so those still land with a notice.
+            Err(e)
+                if selected.is_none()
+                    && !matches!(e, rustgis_data::DataError::Cancelled)
+                    && (!read.tables.is_empty() || !read.rasters.is_empty()) =>
+            {
+                read.feature_error = Some(if features.len() == 1 {
+                    format!("1 feature table(s) not added: '{}' ({e})", features.first().map_or("", String::as_str))
+                } else {
+                    format!("{} feature table(s) not added: {e}", features.len())
+                });
+            }
+            Err(e) => {
+                return Err(match gpkg_contents_note(&read.contents) {
+                    Some(note) => format!("{}; {note}", err(e)),
+                    None => err(e),
+                });
+            }
+        }
     }
     Ok(read)
 }
@@ -7015,10 +7041,13 @@ fn add_source_prepared(
     // below, their names kept to say which of the two kinds failed.
     #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut uploaded_tables: Vec<(String, rustgis_data::Result<(rustgis_data::Dataset, rustgis_data::ReadReport)>)> = Vec::new();
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    let mut uploaded_feature_error: Option<String> = None;
     let mut attribute_names: Vec<String> = Vec::new();
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(read) = gpkg_bytes {
         uploaded_tables = read.tables;
+        uploaded_feature_error = read.feature_error;
         total = read.total;
         skipped = read.skipped;
         gpkg_raster_uploads = read.rasters;
@@ -7348,17 +7377,16 @@ fn add_source_prepared(
         }
     }
     // One notice for each kind, naming the first few.
-    let reasons: Vec<String> = [("feature", &table_failures), ("attribute", &unread_tables)]
-        .into_iter()
-        .filter(|(_, failed)| !failed.is_empty())
-        .map(|(kind, failed)| {
+    let mut reasons: Vec<String> = uploaded_feature_error.into_iter().collect();
+    reasons.extend([("feature", &table_failures), ("attribute", &unread_tables)].into_iter().filter(|(_, failed)| !failed.is_empty()).map(
+        |(kind, failed)| {
             const NAMED: usize = 5;
             let count = failed.len();
             let more = if count > NAMED { format!("; and {} more", count - NAMED) } else { String::new() };
             let named = failed.iter().take(NAMED).map(String::as_str).collect::<Vec<_>>().join("; ");
             format!("{count} {kind} table(s) not added: {named}{more}")
-        })
-        .collect();
+        },
+    ));
     if ids.is_empty() && table_ids.is_empty() && !has_rasters && !reasons.is_empty() {
         let reason = reasons.join("; ");
         return Err(match &attribute_note {

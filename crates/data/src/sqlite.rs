@@ -90,6 +90,9 @@ pub struct Table {
     pub columns: Vec<Column>,
     /// The `INTEGER PRIMARY KEY` column, which is the rowid (stored as NULL in the rows).
     pub rowid_column: Option<usize>,
+    /// A single-column primary key declared with an integer type (`INT`, `INTEGER`, …), on a
+    /// rowid or `WITHOUT ROWID` table alike.
+    pub int_pk: Option<usize>,
     /// For a `WITHOUT ROWID` table (stored as an index b-tree, primary key first), the column of
     /// each value in a stored row.
     pub stored_order: Option<Vec<usize>>,
@@ -489,6 +492,7 @@ impl<B: AsRef<[u8]>> Db<B> {
                             root,
                             columns: p.columns,
                             rowid_column: p.rowid_column,
+                            int_pk: p.int_pk,
                             stored_order: p.stored_order,
                         }),
                         Err(_) => err = Some(bad("a table's root page")),
@@ -685,6 +689,7 @@ pub fn parse_create_table(sql: &str) -> Result<(Vec<Column>, Option<usize>), Str
 struct Parsed {
     columns: Vec<Column>,
     rowid_column: Option<usize>,
+    int_pk: Option<usize>,
     stored_order: Option<Vec<usize>>,
 }
 
@@ -782,6 +787,14 @@ fn parse_table(sql: &str) -> Result<Parsed, String> {
     if columns.is_empty() {
         return Err("no columns".into());
     }
+    let single_pk = match &table_pk {
+        Some(names) => match names.as_slice() {
+            [name] => columns.iter().position(|c| c.name.eq_ignore_ascii_case(name)),
+            _ => None,
+        },
+        None => column_pk,
+    };
+    let int_pk = single_pk.filter(|&i| columns.get(i).is_some_and(|c| c.decl.to_ascii_uppercase().contains("INT")));
     if without_rowid {
         // Stored primary key first (in its order), then the other columns as declared; virtual
         // generated columns aren't stored.
@@ -792,14 +805,14 @@ fn parse_table(sql: &str) -> Result<Parsed, String> {
         .ok_or("a WITHOUT ROWID table without a readable primary key")?;
         let mut order = pk.clone();
         order.extend((0..columns.len()).filter(|i| !pk.contains(i) && columns.get(*i).is_some_and(|c| !c.generated)));
-        return Ok(Parsed { columns, rowid_column: None, stored_order: Some(order) });
+        return Ok(Parsed { columns, rowid_column: None, int_pk, stored_order: Some(order) });
     }
     if rowid_column.is_none()
         && let Some([pk]) = table_pk.as_deref()
     {
         rowid_column = columns.iter().position(|c| c.name.eq_ignore_ascii_case(pk) && c.decl.eq_ignore_ascii_case("INTEGER"));
     }
-    Ok(Parsed { columns, rowid_column, stored_order: None })
+    Ok(Parsed { columns, rowid_column, int_pk, stored_order: None })
 }
 
 /// The byte offsets of the parentheses around a statement's column list: the first `(` outside

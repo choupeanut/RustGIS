@@ -75,8 +75,9 @@ rather than data, is neither listed nor added with the file; `"layer"` still pic
 other unsupported GeoPackage contents are counted by type in one notice. The omission counts cover
 catalog entries without a registered geometry column; unknown content types are combined into one
 counted "other" group. Only contents registered in `gpkg_contents` are considered; arbitrary
-unregistered SQLite tables are ignored. Desktop uploads add their first feature table, with the
-existing note naming how many feature tables the file contains. Browser uploads with virtual
+unregistered SQLite tables are ignored. Desktop uploads add their first feature table (with the
+existing note naming how many feature tables the file contains), then raster and attribute tables
+within the 32-table limit. Browser uploads with virtual
 generated `table_name` or `data_type` catalog columns cannot be evaluated and are refused with an
 explanation; materialize these columns or select a table explicitly. A file containing only tile
 tables that can't be read is refused with the count. Selecting a table explicitly adds only that
