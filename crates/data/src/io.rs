@@ -8495,7 +8495,8 @@ pub const MAX_ZIP_LAYERS: usize = 32;
 /// `room` tables (feature tables first, QGIS's `layer_styles` only when picked), bounding and
 /// charging each table against the zip read's remaining memory `budget`, and skipping any
 /// unreadable table or view with a notice while still reading the rest. With a `pick`
-/// ([`picks_layer`]) only the tables it picks are read, and the others are named in `unpicked`.
+/// only the table of that name is read, as from the file unzipped, and the others are named in
+/// `unpicked`.
 fn read_zip_gpkg(
     leaf: &str,
     bytes: Vec<u8>,
@@ -8506,13 +8507,14 @@ fn read_zip_gpkg(
     unpicked: &mut Vec<String>,
 ) -> Result<Vec<(Dataset, ReadReport)>> {
     let mut picked = |mut tables: Vec<String>| {
-        let (read, named): (Vec<_>, Vec<_>) = tables.drain(..).partition(|t| pick.is_none_or(|want| picks_layer(t, want)));
+        let (read, named): (Vec<_>, Vec<_>) = tables.drain(..).partition(|t| pick.is_none_or(|want| t.eq_ignore_ascii_case(want)));
         unpicked.extend(named);
         read
     };
     let mut out = Vec::new();
     let mut feature_failures = Vec::new();
     let mut attr_failures = Vec::new();
+    let mut styles_left = false;
     let mut keep = |name: &str, read: Result<(Dataset, ReadReport)>, budget: &mut usize, failures: &mut Vec<String>| -> Result<()> {
         match read {
             Ok(read) => match charge_retained([&read.0], leaf, budget) {
@@ -8533,7 +8535,9 @@ fn read_zip_gpkg(
         let mut attributes = upload.attribute_tables()?;
         // QGIS's styles are added only by name.
         if pick.is_none() {
+            let listed = attributes.len();
             attributes.retain(|t| !crate::source::is_gpkg_style_table(t));
+            styles_left = attributes.len() < listed;
         }
         let mut attributes = picked(attributes);
         overflow.extend(features.split_off(features.len().min(room)));
@@ -8562,7 +8566,9 @@ fn read_zip_gpkg(
         let mut attributes = crate::source::gpkg_mem::attribute_tables(shared.clone())?;
         // QGIS's styles are added only by name.
         if pick.is_none() {
+            let listed = attributes.len();
             attributes.retain(|t| !crate::source::is_gpkg_style_table(t));
+            styles_left = attributes.len() < listed;
         }
         let mut attributes = picked(attributes);
         overflow.extend(features.split_off(features.len().min(room)));
@@ -8599,12 +8605,18 @@ fn read_zip_gpkg(
         .collect();
     // Nothing picked here isn't a failure of this member.
     if out.is_empty() && (!reasons.is_empty() || unpicked.is_empty()) {
-        let why = if reasons.is_empty() { "no feature or attribute tables".to_string() } else { reasons.join("; ") };
+        let mut why = if reasons.is_empty() { "no feature or attribute tables".to_string() } else { reasons.join("; ") };
+        if styles_left {
+            why = format!("{why}; {}", crate::source::GPKG_STYLES_LEFT_OUT);
+        }
         return Err(DataError::Format(format!("{leaf}: {why}")));
     }
     if let Some((_, report)) = out.first_mut() {
         for reason in reasons {
             report.messages.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, format!("{leaf}: {reason}")));
+        }
+        if styles_left {
+            report.messages.push(crate::loss::Note::plain(format!("{leaf}: {}", crate::source::GPKG_STYLES_LEFT_OUT)));
         }
     }
     Ok(out)
@@ -18080,7 +18092,8 @@ mod tests {
         let db = rusqlite::Connection::open(&path).unwrap();
         db.execute_batch(
             "CREATE TABLE b (fid INTEGER PRIMARY KEY);
-             INSERT INTO gpkg_contents (table_name, data_type) VALUES ('b', 'attributes');",
+             CREATE TABLE [old b] (fid INTEGER PRIMARY KEY);
+             INSERT INTO gpkg_contents (table_name, data_type) VALUES ('b', 'attributes'), ('old b', 'attributes');",
         )
         .unwrap();
         drop(db);
@@ -18094,7 +18107,7 @@ mod tests {
                 ZipLayerRead::Streamed(_) => panic!("a GeoPackage table is read whole"),
             }
         }
-        assert_eq!((read, named), (vec!["b".to_string()], vec!["a".to_string()]));
+        assert_eq!((read, named), (vec!["b".to_string()], vec!["a".to_string(), "old b".to_string()]));
     }
 
     #[test]

@@ -6797,6 +6797,8 @@ pub struct GpkgBytesRead {
     contents: Vec<(String, u64)>,
     total: Option<usize>,
     skipped: Vec<String>,
+    /// QGIS's table of layer styles was left out of a whole-file import.
+    styles_left: bool,
     feature: Option<OpenedRead>,
     /// Why opening the feature tables of a whole-file upload failed while rasters or attribute
     /// tables are still there to add.
@@ -6822,6 +6824,7 @@ pub(super) fn read_gpkg_bytes(label: &str, bytes: &[u8], p: &Value, ahead: bool)
         contents: Vec::new(),
         total: None,
         skipped: Vec::new(),
+        styles_left: false,
         feature: None,
         feature_error: None,
         rasters: Vec::new(),
@@ -6845,7 +6848,8 @@ pub(super) fn read_gpkg_bytes(label: &str, bytes: &[u8], p: &Value, ahead: bool)
     } else {
         read.contents = upload.unsupported_table_counts().map_err(err)?;
         let rasters = upload.raster_tables().map_err(err)?;
-        let attributes: Vec<String> = attributes.into_iter().filter(|t| !rustgis_data::source::is_gpkg_style_table(t)).collect();
+        let (styles, attributes): (Vec<_>, Vec<_>) = attributes.into_iter().partition(|t| rustgis_data::source::is_gpkg_style_table(t));
+        read.styles_left = !styles.is_empty();
         // Desktop byte imports add the first feature table, then as many rasters and then
         // attribute tables as there is room for.
         let room = MAX_TABLES.saturating_sub(usize::from(!features.is_empty()));
@@ -6918,6 +6922,12 @@ fn gpkg_contents_note(contents: &[(String, u64)]) -> Option<String> {
         })
         .collect();
     (!omitted.is_empty()).then(|| omitted.join("; "))
+}
+
+/// Adds to what a whole-file add omitted that QGIS's table of layer styles is among it.
+fn say_styles_left_out(note: &mut Option<String>) {
+    let styles = rustgis_data::source::GPKG_STYLES_LEFT_OUT;
+    *note = Some(note.take().map_or_else(|| styles.to_string(), |said| format!("{said}; {styles}")));
 }
 
 /// Says a `"crs"` given with a GeoPackage's raster tables was ignored: their coordinate system is
@@ -7126,7 +7136,7 @@ fn add_source_prepared(
         }
         _ => Vec::new(),
     };
-    let attribute_note = gpkg_contents_note(&contents);
+    let mut attribute_note = gpkg_contents_note(&contents);
     #[cfg(not(target_arch = "wasm32"))]
     let mut gpkg_raster_paths: Vec<(String, RasterDataType)> = Vec::new();
     #[cfg(not(target_arch = "wasm32"))]
@@ -7146,6 +7156,9 @@ fn add_source_prepared(
         uploaded_feature_error = read.feature_error;
         total = read.total;
         skipped = read.skipped;
+        if read.styles_left {
+            say_styles_left_out(&mut attribute_note);
+        }
         gpkg_raster_uploads = read.rasters;
         gpkg_bytes_has_features = read.feature.is_some();
         if let Some((source, rows)) = read.feature {
@@ -7160,6 +7173,9 @@ fn add_source_prepared(
             let whole = gpkg_whole_tables(Path::new(path)).map_err(err)?;
             total = whole.total;
             skipped = whole.skipped;
+            if !whole.hidden.is_empty() {
+                say_styles_left_out(&mut attribute_note);
+            }
             gpkg_raster_paths.extend(whole.rasters);
             attribute_names.clone_from(&whole.tables);
             whole.features.into_iter().chain(whole.tables).map(Some).collect()
@@ -7173,7 +7189,11 @@ fn add_source_prepared(
         (None, Origin::Bytes(name, bytes)) if rustgis_data::raster::is_gpkg_name(name) => {
             let mut all = source::gpkg_mem::layers(source::Shared(bytes.clone())).map_err(err)?;
             attribute_names = source::gpkg_mem::attribute_tables(source::Shared(bytes.clone())).map_err(err)?;
+            let listed = attribute_names.len();
             attribute_names.retain(|t| !source::is_gpkg_style_table(t));
+            if attribute_names.len() < listed {
+                say_styles_left_out(&mut attribute_note);
+            }
             all.extend(attribute_names.iter().cloned());
             if all.len() > MAX_TABLES {
                 total = Some(all.len());

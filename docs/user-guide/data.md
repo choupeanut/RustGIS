@@ -66,12 +66,14 @@ Geodatabase that RustGIS reads itself, with layers of several geometry types, ad
 first and its points last, so its points are drawn on top (in a geodatabase with feature
 datasets, within each dataset), and a KML's ground overlays go under them. A name given goes to the
 first map layer added, the bottom one (a standalone table only gets it when the file has no map
-layer). A GeoPackage adds its tables in name order, and a file read
+layer). A GeoPackage adds its feature tables, then its rasters and
+attribute tables, each in name order, and a file read
 through GDAL keeps its layers in the file's order and orders only the types within each layer.
 GeoPackage attribute tables and views (`attributes` in `gpkg_contents`) are added as standalone
 tables, after the feature and raster tables and within the same 32. One that can't be read is left
 out with a notice, and the rest are added. QGIS's `layer_styles` table, which holds its layer styles
-rather than data, is neither listed nor added with the file; `"layer"` still picks it. Tile and
+rather than data, is neither listed nor added with the file, which a notice says; `"layer"` still
+picks it. Tile and
 other unsupported GeoPackage contents are counted by type in one notice. The omission counts cover
 catalog entries without a registered geometry column; unknown content types are combined into one
 counted "other" group. Only contents registered in `gpkg_contents` are considered; arbitrary

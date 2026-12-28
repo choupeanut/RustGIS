@@ -23896,6 +23896,8 @@ fn qgis_layer_styles_are_added_only_by_name() {
         )
         .unwrap();
     let tables = |s: &Session| s.project.tables.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+    // Left out of a whole add, it is said once; picked, nothing is left out.
+    let said = |s: &Session| s.notices.iter().filter(|n| n.text.contains(rustgis_data::source::GPKG_STYLES_LEFT_OUT)).count();
     let listed = Session::new(Project::default()).run("info.fileLayers", &json!({"path": path})).unwrap();
     assert_eq!(listed["layers"], json!(["owners", "places"]));
     for bytes in [false, true] {
@@ -23910,6 +23912,7 @@ fn qgis_layer_styles_are_added_only_by_name() {
                 s.run("layer.addData", &p).unwrap();
             }
             assert_eq!(tables(&s), [expected], "bytes={bytes}: {:?}", s.notices);
+            assert_eq!(said(&s), usize::from(expected == "owners"), "bytes={bytes}: {:?}", s.notices);
         }
     }
     let zip = dir.join("styled.zip");
@@ -23918,6 +23921,7 @@ fn qgis_layer_styles_are_added_only_by_name() {
         let mut s = Session::new(Project::default());
         s.run("layer.addData", &p).unwrap();
         assert_eq!(tables(&s), [expected], "zipped: {:?}", s.notices);
+        assert_eq!(said(&s), usize::from(expected == "owners"), "zipped: {:?}", s.notices);
     }
     std::fs::remove_dir_all(dir).unwrap();
 }

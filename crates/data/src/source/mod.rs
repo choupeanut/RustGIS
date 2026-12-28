@@ -478,6 +478,9 @@ pub fn is_gpkg_style_table(name: &str) -> bool {
     name.eq_ignore_ascii_case("layer_styles")
 }
 
+/// Said of a GeoPackage added whole that has the table [`is_gpkg_style_table`] names.
+pub const GPKG_STYLES_LEFT_OUT: &str = "1 table of QGIS layer styles not added: \"layer\": \"layer_styles\" adds it";
+
 /// A text field's value from bytes SQLite holds as text or as a blob: the text, or, when they
 /// aren't valid UTF-8, the text with U+FFFD in place of what isn't, counted in `not_utf8`
 /// ([`Batch::not_utf8`], said by [`not_utf8_note`]).
