@@ -3961,7 +3961,7 @@ mod tests {
         }
 
         // A connection that saves has one client in its pool: its walk has another, and it reads
-        // and writes beside the walk.
+        // beside the walk.
         let src = find_table(&writer, &name).unwrap_or_else(|e| panic!("{e}"));
         let src = PostgisSource::open(writer.clone(), src, None, None).unwrap_or_else(|e| panic!("{e}"));
         src.visit_chunks(None, 64 * 1024, &mut |_| writer.with(|c| c.batch_execute("SELECT 1"))).unwrap_or_else(|e| panic!("{e}"));
@@ -5421,6 +5421,8 @@ mod tests {
         // A connection that saves: a pool of one client.
         let conn = Conn::new(cfg, tls, true, true, None);
         std::thread::scope(|s| {
+            // The closure's own, so a panic drops it and the walk isn't left connecting.
+            let listener = listener;
             let conn = &conn;
             let (held, holding) = std::sync::mpsc::channel();
             let (release, released) = std::sync::mpsc::channel::<()>();
@@ -5448,15 +5450,17 @@ mod tests {
                 let _ = stream.read_exact(&mut sql);
                 String::from_utf8_lossy(&sql).into_owned()
             });
-            // Refused from here on, and the slot freed, before anything can panic: the scope
-            // waits for the walk.
-            drop(listener);
+            // That connection is closed, which refuses it. The slot is freed before anything can
+            // panic: the scope waits for the walk.
             drop(release);
             assert!(holder.join().unwrap());
+            // The pool's client, which connects in turn: refused too.
+            let pooled = super::super::client_pool::accepted_within(&listener, Duration::from_secs(10)).map(drop).is_some();
+            drop(listener);
             let walked = walk.join().unwrap();
             let session = session.expect("the walk waited for the pool's one client without connecting on its own");
             assert!(session.contains("SET default_transaction_read_only = on"), "{session}");
-            // Refused its own, it used the pool's, whose connection is refused too.
+            assert!(pooled, "refused a client of its own, the walk didn't go on to the pool's");
             assert!(walked.is_err());
         });
     }

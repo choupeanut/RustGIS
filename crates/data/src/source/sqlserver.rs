@@ -1702,17 +1702,21 @@ mod tests {
             geodatabase_problem: Mutex::new(None),
         };
         std::thread::scope(|s| {
+            // The closure's own, so a panic drops it and the walk isn't left connecting.
+            let listener = listener;
             let held = conn.client.lock().unwrap();
             let walk =
                 std::thread::Builder::new().spawn_scoped(s, || conn.walk("SELECT 1", &[], Duration::from_secs(5), |_| Ok(()))).unwrap();
-            let connected = super::super::client_pool::accepted_within(&listener, Duration::from_secs(10)).is_some();
-            // Refused from here on, and the shared client let go, before anything can panic:
-            // the scope waits for the walk.
-            drop(listener);
+            // Each connection is closed as it comes, which refuses it.
+            let next = || super::super::client_pool::accepted_within(&listener, Duration::from_secs(10)).map(drop).is_some();
+            let own = next();
+            // Let go before anything can panic: the scope waits for the walk.
             drop(held);
+            let shared = next();
+            drop(listener);
             let walked = walk.join().unwrap();
-            assert!(connected, "the walk waited for the shared client without connecting on its own");
-            // Refused its own, it used the shared one, whose reconnect is refused too.
+            assert!(own, "the walk waited for the shared client without connecting on its own");
+            assert!(shared, "refused a client of its own, the walk didn't go on to the shared one");
             assert!(walked.is_err());
         });
     }

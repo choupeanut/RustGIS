@@ -356,16 +356,32 @@ impl Conn {
     }
 
     /// Stops the statement connection `id` is running (`KILL QUERY`, which a connection's own
-    /// user may run), from a connection of its own, opened for it and closed after. Returns true
-    /// if the kill succeeded, the connection's connect timeout bounding each step (connecting,
-    /// and the server's answer), so a walk lets go of its result after it, and the rest of that
-    /// result reads only until the statement stops. When no kill connection opens (the server
-    /// at its connection limit, say) or the kill fails, nothing is stopped: that result is read
-    /// to its end before the walk returns.
+    /// user may run), from a connection of its own, opened for it and closed after, the
+    /// connection's connect timeout bounding each step (connecting, and the server's answer).
+    /// When none opens (the server at its connection limit, say), the shared client sends it, if
+    /// it is open and no statement holds it, waiting for the answer as for any statement. Returns
+    /// true if the kill succeeded, so a walk lets go of its result after it, and the rest of that
+    /// result reads only until the statement stops. Otherwise nothing is stopped: that result is
+    /// read to its end before the walk returns.
     fn kill_query(&self, id: u32) -> bool {
         let cfg = self.reconnect_cfg();
-        connect_tls(&cfg, self.password.as_deref(), cfg.connect_timeout)
-            .is_ok_and(|(mut c, _)| c.query_drop(format!("KILL QUERY {id}")).is_ok())
+        let kill = format!("KILL QUERY {id}");
+        if let Ok((mut own, _)) = connect_tls(&cfg, self.password.as_deref(), cfg.connect_timeout) {
+            return own.query_drop(kill).is_ok();
+        }
+        // Never waited for: a walk on the shared client holds it itself.
+        let mut guard = match self.client.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        };
+        let Some(shared) = guard.as_mut() else { return false };
+        let sent = shared.query_drop(kill);
+        // As in `with`: a client left in an unknown state is let go.
+        if sent.as_ref().is_err_and(broken) {
+            *guard = None;
+        }
+        sent.is_ok()
     }
 }
 
@@ -1524,18 +1540,90 @@ mod tests {
             client: Mutex::new(None),
         };
         std::thread::scope(|s| {
+            // The closure's own, so a panic drops it and the walk isn't left connecting.
+            let listener = listener;
             let held = conn.client.lock().unwrap();
             let walk = std::thread::Builder::new().spawn_scoped(s, || conn.walk(|_| Ok(()))).unwrap();
-            let connected = super::super::client_pool::accepted_within(&listener, Duration::from_secs(10)).is_some();
-            // Refused from here on, and the shared client let go, before anything can panic:
-            // the scope waits for the walk.
-            drop(listener);
+            // Each connection is closed as it comes, which refuses it.
+            let next = || super::super::client_pool::accepted_within(&listener, Duration::from_secs(10)).map(drop).is_some();
+            let own = next();
+            // Let go before anything can panic: the scope waits for the walk.
             drop(held);
+            let shared = next();
+            drop(listener);
             let walked = walk.join().unwrap();
-            assert!(connected, "the walk waited for the shared client without connecting on its own");
-            // Refused its own, it used the shared one, whose reconnect is refused too.
+            assert!(own, "the walk waited for the shared client without connecting on its own");
+            assert!(shared, "refused a client of its own, the walk didn't go on to the shared one");
             assert!(walked.is_err());
         });
+    }
+
+    /// Sends `payload` as packet `seq` of the MySQL protocol.
+    fn send_packet(stream: &mut std::net::TcpStream, seq: u8, payload: &[u8]) {
+        use std::io::Write;
+        let len = u32::try_from(payload.len()).unwrap().to_le_bytes();
+        stream.write_all(&[&[len[0], len[1], len[2], seq], payload].concat()).unwrap();
+    }
+
+    /// The next packet's payload.
+    fn read_packet(stream: &mut std::net::TcpStream) -> Vec<u8> {
+        use std::io::Read;
+        let mut header = [0u8; 4];
+        stream.read_exact(&mut header).unwrap();
+        let mut payload = vec![0; u32::from_le_bytes([header[0], header[1], header[2], 0]) as usize];
+        stream.read_exact(&mut payload).unwrap();
+        payload
+    }
+
+    /// Signs a client in as a server with no password would, and answers the one question the
+    /// driver then asks, the largest packet.
+    fn sign_in(stream: &mut std::net::TcpStream) {
+        // Protocol 10: version, thread, scramble, capabilities (protocol 4.1, secure connection,
+        // plugin auth), character set, status, the rest of the scramble and the plugin's name.
+        let greeting =
+            b"\x0a8.4.0\0\x01\0\0\0abcdefgh\0\x01\xa2\x21\x02\0\x08\0\x15\0\0\0\0\0\0\0\0\0\0ijklmnopqrst\0mysql_native_password\0";
+        send_packet(stream, 0, greeting);
+        read_packet(stream);
+        send_packet(stream, 2, &[0, 0, 0, 2, 0, 0, 0]);
+        assert_eq!(read_packet(stream), b"\x03SELECT @@max_allowed_packet");
+        let end = [0xfe, 0, 0, 2, 0];
+        send_packet(stream, 1, &[1]);
+        send_packet(stream, 2, b"\x03def\0\0\0\x01m\0\x0c\x3f\0\x14\0\0\0\x08\0\0\0\0\0");
+        send_packet(stream, 3, &end);
+        send_packet(stream, 4, b"\x074194304");
+        send_packet(stream, 5, &end);
+    }
+
+    #[test]
+    fn a_kill_refused_a_connection_of_its_own_goes_on_the_idle_shared_client() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::Builder::new()
+            .spawn(move || {
+                let next = || super::super::client_pool::accepted_within(&listener, Duration::from_secs(10)).unwrap();
+                let mut shared = next();
+                sign_in(&mut shared);
+                // The kill's own connection, refused as at the server's connection limit.
+                drop(next());
+                let statement = read_packet(&mut shared);
+                send_packet(&mut shared, 1, &[0, 0, 0, 2, 0, 0, 0]);
+                statement
+            })
+            .unwrap();
+        let config = config(&format!("mysql://me@127.0.0.1:{port}/gis?ssl-mode=DISABLED&connect-timeout=5")).unwrap();
+        let (client, _) = connect_tls(&config, None, Duration::from_secs(10)).unwrap();
+        let conn = Conn {
+            config,
+            password: None,
+            server: Server::from_version("8.4.11"),
+            plain: std::sync::atomic::AtomicBool::new(true),
+            client: Mutex::new(Some(client)),
+        };
+        assert!(conn.kill_query(7), "no kill was sent");
+        assert_eq!(server.join().unwrap(), b"\x03KILL QUERY 7");
+        // Busy, the shared client is left alone (and nothing listens for a kill's own).
+        let _held = conn.client.lock().unwrap();
+        assert!(!conn.kill_query(7));
     }
 
     #[test]
