@@ -3173,6 +3173,34 @@ mod tests {
         }
     }
 
+    /// A virtual column computed from a column named `stored` is still virtual: the values after
+    /// it stay in their own fields.
+    #[test]
+    fn a_column_named_stored_doesnt_make_a_virtual_column_stored() {
+        use super::*;
+        use crate::source::gpkg_mem::GpkgMemSource;
+        use crate::source::materialize;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stored.gpkg");
+        write(&crate::Dataset::new("ours", GeometryType::None, vec![]), &path).unwrap();
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, stored INTEGER, twice INTEGER AS (stored * 2) VIRTUAL, label TEXT);
+                 INSERT INTO t (stored, label) VALUES (7, 'kept');
+                 INSERT INTO gpkg_contents (table_name, data_type) VALUES ('t', 'attributes');",
+            )
+            .unwrap();
+        let shared = crate::source::Shared(std::sync::Arc::new(std::fs::read(&path).unwrap()));
+        let desktop = GpkgSource::open(&path, Some("t")).unwrap();
+        let memory = GpkgMemSource::open_shared(shared, Some("t")).unwrap();
+        for (kind, source) in [("desktop", &desktop as &dyn FeatureSource), ("memory", &memory as &dyn FeatureSource)] {
+            let (read, _) = materialize(source).unwrap();
+            assert_eq!(read.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["id", "stored", "label"], "{kind}");
+            assert_eq!(read.value(0, 2).to_string(), "kept", "{kind}");
+        }
+    }
+
     /// A catalog name that isn't UTF-8 names no table: it is listed, so its loss is said, and
     /// doesn't stop the file's other tables being read.
     #[test]

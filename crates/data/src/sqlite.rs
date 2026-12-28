@@ -758,24 +758,31 @@ fn parse_table(sql: &str) -> Result<Parsed, String> {
         let words: Vec<String> = toks.iter().filter(|t| !t.quoted).map(|t| up(&t.text)).collect();
         let has = |w: &str| words.iter().any(|x| x == w);
         // A generated column: `GENERATED ALWAYS AS (…)` or `AS (…)` after the name, outside any
-        // parentheses (a CHECK's `CAST(x AS INT)` isn't one); stored only when declared STORED.
+        // parentheses (a CHECK's `CAST(x AS INT)` isn't one); stored only when `STORED` follows
+        // that expression's parentheses: anywhere else the word is a name.
         let mut depth = 0usize;
         let mut generated_kw = false;
+        let mut in_expression = false;
+        let mut stored = false;
         for (k, t) in toks.iter().enumerate().skip(1) {
             match (t.quoted, t.text.as_str()) {
                 (false, "(") => depth += 1,
-                (false, ")") => depth = depth.saturating_sub(1),
+                (false, ")") => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && std::mem::take(&mut in_expression) {
+                        stored = toks.get(k + 1).is_some_and(|n| !n.quoted && n.text.eq_ignore_ascii_case("STORED"));
+                    }
+                }
                 (false, w) if depth == 0 => {
                     let w = up(w);
-                    let next_open = toks.get(k + 1).is_some_and(|n| !n.quoted && n.text == "(");
-                    if w == "GENERATED" || (w == "AS" && next_open) {
-                        generated_kw = true;
-                    }
+                    let expression = w == "AS" && toks.get(k + 1).is_some_and(|n| !n.quoted && n.text == "(");
+                    in_expression |= expression;
+                    generated_kw |= expression || w == "GENERATED";
                 }
                 _ => {}
             }
         }
-        let generated = generated_kw && !has("STORED");
+        let generated = generated_kw && !stored;
         if has("PRIMARY") {
             column_pk = Some(columns.len());
         }
@@ -1143,6 +1150,38 @@ mod tests {
         let p = parse_table("CREATE TABLE shallow (data BLOB, z INTEGER, x INTEGER, y INTEGER, PRIMARY KEY (z ASC, x, y)) WITHOUT ROWID")
             .unwrap();
         assert_eq!(p.stored_order.as_deref(), Some(&[1, 2, 3, 0][..]));
+    }
+
+    /// `STORED` says how a generated column is kept only right after its `AS (…)`; anywhere else
+    /// it is a name or text, as a column called `stored` is.
+    #[test]
+    fn only_the_word_after_a_generated_expression_says_it_is_stored() {
+        let generated = |column: &str| {
+            let (cols, _) = parse_create_table(&format!("CREATE TABLE t (stored INT, {column})")).unwrap();
+            cols[1].generated
+        };
+        for column in [
+            "v INT AS (stored * 2) VIRTUAL",
+            "v INT AS (stored * 2)",
+            "v INT GENERATED ALWAYS AS (coalesce(stored, (0))) NOT NULL",
+            "v INT AS (stored) VIRTUAL CHECK (stored > 0)",
+            "v INT AS (stored) CONSTRAINT stored CHECK (v > 0)",
+            "v INT AS (stored) REFERENCES stored (id)",
+            "v TEXT AS (stored || ') STORED') VIRTUAL",
+        ] {
+            assert!(generated(column), "{column}");
+        }
+        for column in [
+            "v INT AS (stored * 2) STORED",
+            "v INT GENERATED ALWAYS AS (max(stored, (1))) stored NOT NULL",
+            "v INT AS (stored) /* kept */ STORED",
+            "v INT NOT NULL AS (stored) STORED CHECK (v > 0)",
+            "v TEXT DEFAULT 'AS (1)'",
+            "v TEXT DEFAULT 'stored'",
+            "v INT CHECK (stored > 0)",
+        ] {
+            assert!(!generated(column), "{column}");
+        }
     }
 
     #[test]
