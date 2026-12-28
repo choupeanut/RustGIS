@@ -2534,6 +2534,45 @@ pub fn decoded_bytes<R: Read + Seek>(input: R) -> Option<u64> {
     Some(stored.max(turned))
 }
 
+/// Peak bytes estimated for reading the TIFF's first image into memory, read from the header
+/// alone without decoding pixels; `None` when the header can't be read or has zero pixels.
+///
+/// Accounts for the decoded `f32` output bands (`width × height × bands × 4`) plus the larger of:
+/// - the live decoded chunk buffer held alongside the output bands during `decimate` (including
+///   both the raw chunk and its `f32` conversion when the sample format is not `Float32`; a
+///   single-strip image holds a full-image chunk alongside the output); and
+/// - the north-up `f32` output grid when the TIFF carries a rotated or skewed affine transform,
+///   since [`super::north_up`] keeps the source bands resident while allocating the resampled grid.
+pub fn peak_read_bytes<R: Read + Seek>(input: R) -> Option<u64> {
+    let mut l = Limits::default();
+    l.ifd_value_size = 1 << 20;
+    let mut dec = Decoder::new(reader(input).ok()?).ok()?.with_limits(l);
+    let (w, h) = dec.dimensions().ok()?;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let bands = samples(&mut dec);
+    let planar = dec.find_tag_unsigned::<u16>(Tag::PlanarConfiguration).ok().flatten() == Some(2);
+    let f32_bytes = std::mem::size_of::<f32>() as u64;
+    let raw_sample = sample_bytes(&mut dec) as u64;
+    let chunk_per_sample = if declared_type(&mut dec) == "Float32" { f32_bytes } else { raw_sample.saturating_add(f32_bytes) };
+    let output = u64::from(w).saturating_mul(u64::from(h)).saturating_mul(bands as u64).saturating_mul(f32_bytes);
+    let chunks = Chunks::new(&mut dec, w, h, bands, planar);
+    let chunk_pixels = u64::from(chunks.cw.min(w)).saturating_mul(u64::from(chunks.ch.min(h))).saturating_mul(chunks.samples as u64);
+    let chunk_live = chunk_pixels.saturating_mul(chunk_per_sample);
+    let decode_peak = output.saturating_add(chunk_live);
+    let resample_peak = geo_tags(&mut dec, None)
+        .ok()
+        .and_then(|g| g.affine)
+        .and_then(|affine| super::north_up_size(w, h, bands, affine, max_samples()).ok())
+        .map(|(ow, oh, ..)| {
+            let turned = u64::from(ow).saturating_mul(u64::from(oh)).saturating_mul(bands as u64).saturating_mul(f32_bytes);
+            output.saturating_add(turned)
+        })
+        .unwrap_or(0);
+    Some(decode_peak.max(resample_peak))
+}
+
 /// [`read`] from a file, decoding its strips or tiles on several threads.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_file(path: &std::path::Path, name: &str) -> Result<Raster> {
@@ -5000,6 +5039,55 @@ mod tests {
         let loaded = read(std::io::Cursor::new(&bytes), "rot").unwrap();
         assert_eq!((loaded.width, loaded.height), (3, 3));
         assert_eq!(decoded_bytes(std::io::Cursor::new(&bytes)), Some(3 * 3 * 4));
+    }
+
+    /// `peak_read_bytes` counts the live chunk buffer for single-strip layouts and both grids for
+    /// skewed GeoTIFFs, while `decoded_bytes` keeps its decoded-grid contract.
+    #[test]
+    fn peak_read_bytes_counts_single_strip_chunk_and_both_skewed_grids() {
+        use tiff::encoder::{TiffEncoder, colortype};
+
+        // Single-strip 8x8 Float32: output (256 B) + one full-image strip (256 B) = 512 B.
+        let mut single = std::io::Cursor::new(Vec::new());
+        {
+            let mut enc = TiffEncoder::new(&mut single).unwrap();
+            let mut img = enc.new_image::<colortype::Gray32Float>(8, 8).unwrap();
+            img.rows_per_strip(8).unwrap();
+            img.write_data(&vec![1.0f32; 64]).unwrap();
+        }
+        let single_bytes = single.into_inner();
+        assert_eq!(decoded_bytes(std::io::Cursor::new(&single_bytes)), Some(8 * 8 * 4));
+        assert_eq!(peak_read_bytes(std::io::Cursor::new(&single_bytes)), Some(2 * 8 * 8 * 4));
+
+        // 1-row-per-strip 8x8 Float32: output (256 B) + one 8-pixel row (32 B) = 288 B.
+        let mut striped = std::io::Cursor::new(Vec::new());
+        {
+            let mut enc = TiffEncoder::new(&mut striped).unwrap();
+            let mut img = enc.new_image::<colortype::Gray32Float>(8, 8).unwrap();
+            img.rows_per_strip(1).unwrap();
+            img.write_data(&vec![1.0f32; 64]).unwrap();
+        }
+        let striped_bytes = striped.into_inner();
+        assert_eq!(peak_read_bytes(std::io::Cursor::new(&striped_bytes)), Some(8 * 8 * 4 + 8 * 4));
+
+        // Skewed 1-row-per-strip 8x8 Float32 with affine (x0=10, xc=2, xr=0.5, y0=20, yc=0.5, yr=-2):
+        // north-up grid is 10x10; both source (8x8) and resampled (10x10) live together during resampling.
+        let mut skewed = std::io::Cursor::new(Vec::new());
+        {
+            let mut enc = TiffEncoder::new(&mut skewed).unwrap();
+            let mut img = enc.new_image::<colortype::Gray32Float>(8, 8).unwrap();
+            img.rows_per_strip(1).unwrap();
+            let matrix = [2.0, 0.5, 0.0, 10.0, 0.5, -2.0, 0.0, 20.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+            img.encoder().write_tag(Tag::ModelTransformationTag, &matrix[..]).unwrap();
+            img.write_data(&vec![1.0f32; 64]).unwrap();
+        }
+        let skewed_bytes = skewed.into_inner();
+        let loaded = read(std::io::Cursor::new(&skewed_bytes), "skew").unwrap();
+        let source = 8u64 * 8 * 4;
+        let turned = u64::from(loaded.width) * u64::from(loaded.height) * 4;
+        assert!(turned > source);
+        assert_eq!(decoded_bytes(std::io::Cursor::new(&skewed_bytes)), Some(turned));
+        assert_eq!(peak_read_bytes(std::io::Cursor::new(&skewed_bytes)), Some(source + turned));
     }
 
     /// An RGBA raster written as floats keeps how see-through each pixel is: its alpha is on the

@@ -502,19 +502,20 @@ fn is_geotiff(path: &Path) -> bool {
 }
 
 /// What a file of `len` bytes at `path` is estimated to take once read: for a GeoTIFF outside a
-/// geodatabase whose header reads, its decoded pixel bytes
-/// ([`rustgis_data::raster::geotiff::decoded_bytes`]) times 1.2 for measured read overhead
-/// (1.04x on 3-band bytes and 1.12x on float32), so a compressed GeoTIFF is sized by its pixels
-/// rather than its compressed file; otherwise `len` times [`read_tenths`] over ten, saturating.
+/// geodatabase whose header reads, [`rustgis_data::raster::geotiff::peak_read_bytes`] (the decoded
+/// `f32` bands plus the larger of the live chunk buffer and any rotated north-up grid) times 1.2
+/// for allocator and reader overhead (measured as 1.04x on uncompressed 3-band bytes and 1.12x on
+/// uncompressed float32, and applied as an assumption for compressed GeoTIFFs as well); otherwise
+/// `len` times [`read_tenths`] over ten, saturating.
 fn read_estimate(path: &Path, len: u64) -> u64 {
     if !in_geodatabase(path)
         && is_geotiff(path)
-        && let Some(decoded) = std::fs::File::open(path)
+        && let Some(peak) = rustgis_data::provenance::open(path)
             .ok()
-            .and_then(|file| rustgis_data::raster::geotiff::decoded_bytes(std::io::BufReader::new(file)))
+            .and_then(|file| rustgis_data::raster::geotiff::peak_read_bytes(std::io::BufReader::new(file)))
             .filter(|&n| n > 0)
     {
-        return decoded.saturating_mul(12) / 10;
+        return peak.saturating_mul(12) / 10;
     }
     len.saturating_mul(read_tenths(path)) / 10
 }
@@ -1746,8 +1747,9 @@ mod tests {
         let (disk, estimate) = read_sizes(&[&tif]).unwrap();
         assert_eq!(disk, bytes.len() as u64);
         assert!(disk < 10_000, "Deflate should compress a constant 512x512 raster well below 10 KB: {disk}");
-        let expected = (512u64 * 512 * 4) * 12 / 10;
-        assert_eq!(estimate, expected, "sized from decoded f32 pixels with 1.2x overhead, not 4.5x compressed disk size");
+        let peak = geotiff::peak_read_bytes(std::io::Cursor::new(&bytes)).unwrap();
+        assert!(peak >= 512 * 512 * 4, "peak covers at least the decoded f32 band: {peak}");
+        assert_eq!(estimate, peak * 12 / 10, "sized from peak_read_bytes with 1.2x overhead, not 4.5x compressed disk size");
         assert!(estimate > disk * 100, "compressed disk multiplier would drastically under-estimate");
         let _ = std::fs::remove_dir_all(&dir);
     }
