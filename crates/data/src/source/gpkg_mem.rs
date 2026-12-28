@@ -18,6 +18,9 @@ pub struct GpkgMemSource {
     geom_col: Option<usize>,
     /// For an attribute table with a single integer primary key, the column holding each row's id.
     id_col: Option<usize>,
+    /// True when an attribute rowid table has no key and columns take all three rowid aliases
+    /// (`rowid`, `_rowid_`, `oid`), so rows are numbered 1..=n in table order to match desktop.
+    number_rows: bool,
     /// Column index of each field, in `info.fields` order.
     field_cols: Vec<usize>,
     reproject: Reproject,
@@ -115,14 +118,27 @@ fn attribute_table_names(db: &Db<Shared>, schema: &[Table]) -> Result<Vec<String
         .filter_map(|row| text(get(row, "table_name")))
         .map(|name| name.to_ascii_lowercase())
         .collect();
-    let mut names: Vec<String> = meta_rows(db, schema, "gpkg_contents")?
+    let table = schema
         .iter()
-        .filter_map(|row| {
-            let name = text(get(row, "table_name"))?;
-            let attributes = text(get(row, "data_type"))?.eq_ignore_ascii_case("attributes");
-            (attributes && !registered.contains(&name.to_ascii_lowercase())).then_some(name)
-        })
-        .collect();
+        .find(|t| t.name.eq_ignore_ascii_case("gpkg_contents"))
+        .ok_or_else(|| DataError::Format("not a GeoPackage: no gpkg_contents table".into()))?;
+    let name_col = table.columns.iter().position(|c| c.name.eq_ignore_ascii_case("table_name"));
+    let kind_col = table.columns.iter().position(|c| c.name.eq_ignore_ascii_case("data_type"));
+    let (Some(name_col), Some(kind_col)) = (name_col, kind_col) else {
+        return Ok(Vec::new());
+    };
+    let mut names = Vec::new();
+    // Stream in place: a large contents catalog need not be materialized to find attribute tables.
+    db.rows(table, |_, row| {
+        if let (Some(name), Some(kind)) = (row.get(name_col).and_then(Val::text), row.get(kind_col).and_then(Val::text))
+            && kind.eq_ignore_ascii_case("attributes")
+            && !registered.contains(&name.to_ascii_lowercase())
+        {
+            names.push(name.into_owned());
+        }
+        ControlFlow::Continue(())
+    })
+    .map_err(err)?;
     names.sort();
     Ok(names)
 }
@@ -273,6 +289,9 @@ impl GpkgMemSource {
             None => None,
         };
         let id_col = if geom_col.is_none() { table.int_pk } else { None };
+        let rowid_shadowed =
+            ["rowid", "_rowid_", "oid"].iter().all(|alias| table.columns.iter().any(|c| c.name.eq_ignore_ascii_case(alias)));
+        let number_rows = geom_col.is_none() && id_col.is_none() && table.stored_order.is_none() && rowid_shadowed;
         let mut fields = Vec::new();
         let mut field_cols = Vec::new();
         // The columns with no field type (BLOB), which reading leaves out.
@@ -340,7 +359,7 @@ impl GpkgMemSource {
             &left_out,
             ["of a type RustGIS has no field for was left out", "of types RustGIS has no field for were left out"],
         );
-        let mut src = GpkgMemSource { info, db, table, geom_col, id_col, field_cols, reproject };
+        let mut src = GpkgMemSource { info, db, table, geom_col, id_col, number_rows, field_cols, reproject };
         if src.geom_col.is_none() {
             return Ok(src);
         }
@@ -466,9 +485,12 @@ impl FeatureSource for GpkgMemSource {
         let (mut skipped, mut unread_dates, mut rounded_dates, mut not_utf8) = (0, Vec::new(), Vec::new(), Vec::new());
         let mut infinite_zm = 0u64;
         let mut failed = None;
+        let mut seq = 0i64;
         crate::progress::begin(self.info.count.and_then(|n| usize::try_from(n).ok()).unwrap_or(0));
         self.db
             .rows(&self.table, |rowid, r| {
+                seq = seq.saturating_add(1);
+                let row_key = if self.number_rows { seq } else { rowid };
                 if let Err(e) = crate::progress::step(1) {
                     failed = Some(e);
                     return ControlFlow::Break(());
@@ -479,7 +501,7 @@ impl FeatureSource for GpkgMemSource {
                     // has no place to match an extent.
                     Some(Val::Null | Val::Blob(_)) | None => {
                         if req.extent.is_none() && sample.wants() {
-                            match self.row_id(rowid, r) {
+                            match self.row_id(row_key, r) {
                                 Ok(Some(id)) => {
                                     let attrs = self.attrs(r, &mut unread_dates, &mut rounded_dates, &mut not_utf8);
                                     sample.keep((Feature::new(id, None, attrs), false));
@@ -614,8 +636,11 @@ impl GpkgMemSource {
         let check_scan = workspace.map(|_| &check_scan as &dyn Fn(usize) -> std::result::Result<(), String>);
         let mut failed = None;
         let mut part_kept = 0usize;
+        let mut seq = 0i64;
         crate::progress::begin(self.info.count.and_then(|n| usize::try_from(n).ok()).unwrap_or(0));
         let scanned = self.db.rows_storage(&self.table, check_scan, |rowid, r, decoder| {
+            seq = seq.saturating_add(1);
+            let row_key = if self.number_rows { seq } else { rowid };
             if let Err(e) = crate::progress::step(1) {
                 failed = Some(e);
                 return ControlFlow::Break(());
@@ -679,7 +704,7 @@ impl GpkgMemSource {
                     return ControlFlow::Break(());
                 }
             }
-            let id = match self.row_id(rowid, r) {
+            let id = match self.row_id(row_key, r) {
                 Ok(Some(id)) => id,
                 Ok(None) => {
                     out.skipped += 1;

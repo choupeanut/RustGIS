@@ -6771,9 +6771,16 @@ pub(super) fn read_gpkg_bytes(label: &str, bytes: &[u8], p: &Value, ahead: bool)
             let result = upload.read_raster(&rt.table_name);
             read.rasters.push((rt.table_name, rt.data_type, result));
         }
+        // Bound all attribute tables materialized up front against one shared read budget.
+        let reserved = rustgis_data::source::read_budget::reserve();
+        let mut left = reserved.bytes();
         for name in attributes.into_iter().take(table_room) {
             rustgis_data::progress::check().map_err(err)?;
-            let result = upload.read_table(&name);
+            let refusal = format!("{label}: '{name}' exceeds the remaining memory budget ({left} bytes)");
+            let result = upload.read_table_up_to(&name, left, &refusal);
+            if let Ok((ds, _)) = &result {
+                left = left.saturating_sub(ds.features.held_bytes() as u64);
+            }
             read.tables.push((name, result));
         }
     }
@@ -7296,16 +7303,21 @@ fn add_source_prepared(
                 false,
             );
         } else {
-            let (ds, mut report) = table_whole
-                .take()
-                .unwrap_or_else(|| {
-                    let path = match &origin {
-                        Origin::Path(path) => Some(*path),
-                        _ => None,
-                    };
-                    materialize_copy(src.as_ref(), p, path)
-                })
-                .map_err(err)?;
+            let read = table_whole.take().unwrap_or_else(|| {
+                let path = match &origin {
+                    Origin::Path(path) => Some(*path),
+                    _ => None,
+                };
+                materialize_copy(src.as_ref(), p, path)
+            });
+            let (ds, mut report) = match read {
+                Ok(read) => read,
+                Err(e) if skips_unopened && !matches!(e, rustgis_data::DataError::Cancelled) => {
+                    table_failures.push(format!("'{}' ({e})", info.name));
+                    continue;
+                }
+                Err(e) => return Err(err(e)),
+            };
             // The rows skipped while it was read, said as its other messages are: read here, or
             // ahead of the command (the desktop app's way), from the source opened with it.
             source::say_skipped(src.as_ref(), &mut report);

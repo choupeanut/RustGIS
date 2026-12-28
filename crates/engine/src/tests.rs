@@ -23663,6 +23663,66 @@ fn geopackage_bytes_keeps_attribute_tables_when_feature_view_fails() {
     )
     .unwrap_err();
     assert!(err.contains("Requirement 150"), "{err}");
+
+    // A feature table that opens cleanly but fails during row read (text in an INT PRIMARY KEY)
+    // still lets readable attribute tables land on a whole-file import (both bytes and path).
+    let decode_path = dir.join("bad_row.gpkg");
+    world().run("share.exportLayer", &json!({"layer":"Cities", "path":decode_path, "tableName":"places"})).unwrap();
+    let conn = rusqlite::Connection::open(&decode_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE broken (id INT PRIMARY KEY, geom BLOB);
+         INSERT INTO broken SELECT 'not_an_int', geom FROM places LIMIT 1;
+         DELETE FROM gpkg_geometry_columns WHERE table_name = 'places';
+         DELETE FROM gpkg_contents WHERE table_name = 'places';
+         INSERT INTO gpkg_contents (table_name, data_type, srs_id) VALUES ('broken', 'features', 4326);
+         INSERT INTO gpkg_geometry_columns (table_name, column_name, geometry_type_name, srs_id, z, m) VALUES ('broken', 'geom', 'POINT', 4326, 0, 0);
+         CREATE TABLE owners (owner_id INTEGER PRIMARY KEY, name TEXT);
+         INSERT INTO owners VALUES (1, 'Ann');
+         INSERT INTO gpkg_contents (table_name, data_type) VALUES ('owners', 'attributes');",
+    )
+    .unwrap();
+    drop(conn);
+    for bytes in [false, true] {
+        let mut s = Session::new(Project::default());
+        if bytes {
+            let raw = std::sync::Arc::new(std::fs::read(&decode_path).unwrap());
+            crate::cmd::layer::add_source(&mut s, &json!({}), crate::cmd::layer::Origin::Bytes("bad_row.gpkg", raw), None).unwrap();
+        } else {
+            s.run("layer.addData", &json!({"path": decode_path})).unwrap();
+        }
+        assert!(s.map().layers.is_empty(), "bytes={bytes}");
+        assert_eq!(s.project.tables.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["owners"], "bytes={bytes}");
+        assert!(
+            s.notices.iter().any(|n| n.loss() == Some(LossCode::DroppedFeature) && n.text.contains("broken")),
+            "bytes={bytes}: {:?}",
+            s.notices
+        );
+    }
+
+    // A GeoPackage inside a zip loads its feature and attribute tables, skips layer_styles, and
+    // reports unreadable views with DroppedFeature.
+    let zip_gpkg = dir.join("inside.gpkg");
+    world().run("share.exportLayer", &json!({"layer":"Cities", "path":zip_gpkg, "tableName":"places"})).unwrap();
+    let conn = rusqlite::Connection::open(&zip_gpkg).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE owners (owner_id INTEGER PRIMARY KEY, name TEXT);
+         INSERT INTO owners VALUES (7, 'Ann');
+         CREATE TABLE layer_styles (id INTEGER PRIMARY KEY, f_table_name TEXT);
+         INSERT INTO layer_styles VALUES (1, 'places');
+         CREATE VIEW bad_attr AS SELECT name, owner_id FROM owners;
+         INSERT INTO gpkg_contents (table_name, data_type) VALUES
+             ('owners', 'attributes'), ('layer_styles', 'attributes'), ('bad_attr', 'attributes');",
+    )
+    .unwrap();
+    drop(conn);
+    let zip_path = dir.join("bundle.zip");
+    let zip_bytes = rustgis_data::zip::write(&[("inside.gpkg".to_string(), std::fs::read(&zip_gpkg).unwrap())]).unwrap();
+    std::fs::write(&zip_path, zip_bytes).unwrap();
+    let mut zs = Session::new(Project::default());
+    zs.run("layer.addData", &json!({"path": zip_path})).unwrap();
+    assert_eq!(zs.map().layers.len(), 1);
+    assert_eq!(zs.project.tables.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["owners"]);
+    assert!(zs.notices.iter().any(|n| n.loss() == Some(LossCode::DroppedFeature) && n.text.contains("bad_attr")), "{:?}", zs.notices);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

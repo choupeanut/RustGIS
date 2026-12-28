@@ -197,6 +197,16 @@ impl GpkgUpload {
         })
     }
 
+    /// As [`Self::read_table`], refusing a table whose rows exceed `budget` bytes with `refusal`.
+    pub fn read_table_up_to(&self, name: &str, budget: u64, refusal: &str) -> Result<(crate::Dataset, crate::ReadReport)> {
+        crate::provenance::without(|| {
+            let source = GpkgSource::open(self.copy.path(), Some(name))?;
+            let (dataset, mut report) = super::materialize_up_to(&source, budget, refusal)?;
+            super::say_skipped(&source, &mut report);
+            Ok((dataset, report))
+        })
+    }
+
     pub fn raster_tables(&self) -> Result<Vec<crate::raster::gpkg::RasterTableInfo>> {
         crate::raster::gpkg::list_tables_conn(&self.conn)
     }
@@ -3010,7 +3020,8 @@ mod tests {
              CREATE TABLE shadow_text (rowid TEXT, n TEXT);
              INSERT INTO shadow_text VALUES ('x', 'a'), ('y', 'b');
              CREATE TABLE shadow_all (rowid TEXT, _rowid_ TEXT, oid TEXT, n TEXT);
-             INSERT INTO shadow_all VALUES ('r1', 'u1', 'o1', 'a'), ('r2', 'u2', 'o2', 'b');
+             INSERT INTO shadow_all VALUES ('r1', 'u1', 'o1', 'a'), ('r2', 'u2', 'o2', 'drop'), ('r3', 'u3', 'o3', 'b');
+             DELETE FROM shadow_all WHERE rowid = 'r2';
              CREATE TABLE wor_fid (fid INTEGER PRIMARY KEY, n TEXT) WITHOUT ROWID;
              INSERT INTO wor_fid VALUES (7, 'a'), (9, 'b');
              CREATE TABLE int_fid (fid INT PRIMARY KEY, n TEXT);

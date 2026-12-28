@@ -8469,15 +8469,35 @@ pub fn read_zip_geotiff(zip_name: &str, bytes: &[u8], want: &str) -> Result<ZipG
 pub const MAX_ZIP_LAYERS: usize = 32;
 
 /// Reads every feature and attribute table of a GeoPackage member inside a zip archive, up to
-/// `room` tables (feature tables first, excluding QGIS's `layer_styles`), skipping any unreadable
-/// table or view with a notice while still reading the rest.
-fn read_zip_gpkg(leaf: &str, bytes: &[u8], room: usize, overflow: &mut Vec<String>) -> Result<Vec<(Dataset, ReadReport)>> {
+/// `room` tables (feature tables first, excluding QGIS's `layer_styles`), bounding and charging
+/// each table against the zip read's remaining memory `budget`, and skipping any unreadable table
+/// or view with a notice while still reading the rest.
+fn read_zip_gpkg(
+    leaf: &str,
+    bytes: Vec<u8>,
+    room: usize,
+    budget: &mut usize,
+    overflow: &mut Vec<String>,
+) -> Result<Vec<(Dataset, ReadReport)>> {
     let mut out = Vec::new();
     let mut feature_failures = Vec::new();
     let mut attr_failures = Vec::new();
+    let mut keep = |name: &str, read: Result<(Dataset, ReadReport)>, budget: &mut usize, failures: &mut Vec<String>| -> Result<()> {
+        match read {
+            Ok(read) => match charge_retained([&read.0], leaf, budget) {
+                Ok(()) => out.push(read),
+                Err(e) => failures.push(format!("'{name}' ({e})")),
+            },
+            Err(e @ DataError::Cancelled) => return Err(e),
+            Err(e) => failures.push(format!("'{name}' ({e})")),
+        }
+        Ok(())
+    };
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let upload = crate::source::gpkg::GpkgUpload::new(bytes)?;
+        let upload = crate::source::gpkg::GpkgUpload::new(&bytes)?;
+        // Free the inflated member bytes before materializing its tables.
+        drop(bytes);
         let mut features = upload.feature_tables()?;
         let mut attributes = upload.attribute_tables()?;
         attributes.retain(|t| !crate::source::is_gpkg_style_table(t));
@@ -8486,51 +8506,45 @@ fn read_zip_gpkg(leaf: &str, bytes: &[u8], room: usize, overflow: &mut Vec<Strin
         overflow.extend(attributes.split_off(attributes.len().min(attr_room)));
         for name in features {
             crate::progress::check()?;
-            match upload.read_table(&name) {
-                Ok(read) => out.push(read),
-                Err(e @ DataError::Cancelled) => return Err(e),
-                Err(e) => feature_failures.push(format!("'{name}' ({e})")),
-            }
+            let allowance = *budget;
+            let refusal = format!("{leaf}: '{name}' exceeds the {allowance}-byte remaining memory budget; import a smaller file");
+            let read = upload.read_table_up_to(&name, allowance as u64, &refusal);
+            keep(&name, read, budget, &mut feature_failures)?;
         }
         for name in attributes {
             crate::progress::check()?;
-            match upload.read_table(&name) {
-                Ok(read) => out.push(read),
-                Err(e @ DataError::Cancelled) => return Err(e),
-                Err(e) => attr_failures.push(format!("'{name}' ({e})")),
-            }
+            let allowance = *budget;
+            let refusal = format!("{leaf}: '{name}' exceeds the {allowance}-byte remaining memory budget; import a smaller file");
+            let read = upload.read_table_up_to(&name, allowance as u64, &refusal);
+            keep(&name, read, budget, &mut attr_failures)?;
         }
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let shared = crate::source::Shared(std::sync::Arc::new(bytes.to_vec()));
+        // Take ownership of the inflated bytes without making a second copy.
+        let shared = crate::source::Shared(std::sync::Arc::new(bytes));
         let mut features = crate::source::gpkg_mem::layers(shared.clone())?;
         let mut attributes = crate::source::gpkg_mem::attribute_tables(shared.clone())?;
         attributes.retain(|t| !crate::source::is_gpkg_style_table(t));
         overflow.extend(features.split_off(features.len().min(room)));
         let attr_room = room.saturating_sub(features.len());
         overflow.extend(attributes.split_off(attributes.len().min(attr_room)));
-        let read_one = |name: &str| {
+        let read_one = |name: &str, allowance: usize| {
+            let refusal = format!("{leaf}: '{name}' exceeds the {allowance}-byte remaining memory budget; import a smaller file");
             let source = crate::source::gpkg_mem::GpkgMemSource::open_shared(shared.clone(), Some(name))?;
-            let (dataset, mut report) = crate::source::materialize(&source)?;
+            let (dataset, mut report) = crate::source::materialize_up_to(&source, allowance as u64, &refusal)?;
             crate::source::say_skipped(&source, &mut report);
             Ok((dataset, report))
         };
         for name in features {
             crate::progress::check()?;
-            match read_one(&name) {
-                Ok(read) => out.push(read),
-                Err(e @ DataError::Cancelled) => return Err(e),
-                Err(e) => feature_failures.push(format!("'{name}' ({e})")),
-            }
+            let read = read_one(&name, *budget);
+            keep(&name, read, budget, &mut feature_failures)?;
         }
         for name in attributes {
             crate::progress::check()?;
-            match read_one(&name) {
-                Ok(read) => out.push(read),
-                Err(e @ DataError::Cancelled) => return Err(e),
-                Err(e) => attr_failures.push(format!("'{name}' ({e})")),
-            }
+            let read = read_one(&name, *budget);
+            keep(&name, read, budget, &mut attr_failures)?;
         }
     }
     let reasons: Vec<String> = [("feature", &feature_failures), ("attribute", &attr_failures)]
@@ -9490,7 +9504,7 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
         } else if crate::raster::is_gpkg_name(leaf) {
             let room = MAX_ZIP_LAYERS.saturating_sub(held(&out));
             let mut overflow = Vec::new();
-            let result = read_zip_gpkg(leaf, &b, room, &mut overflow).map(plain);
+            let result = read_zip_gpkg(leaf, b, room, budget, &mut overflow).map(plain);
             for name in overflow {
                 skipped.push(format!("{n}: {name} (past the {MAX_ZIP_LAYERS}-layer limit)"));
             }
