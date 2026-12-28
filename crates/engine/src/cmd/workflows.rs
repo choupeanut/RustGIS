@@ -2205,14 +2205,22 @@ pub(crate) fn ahead_on_copy_with_sql(
             let mut ran = super::gp::ran_ahead(&mut copy);
             ran.retained = Some(retained);
             ran.item = item;
-            // Only prepare trailing SQL when the copy prefix finished cleanly or stopped at the
-            // first non-copy line (`NOT_AHEAD`), never after an earlier prefix error (#4846).
-            let prefix_reached_tail = match &prefix {
-                Ok(_) => true,
-                Err(e) => e == super::gp::NOT_AHEAD,
+            // A script's trailing SQL is prepared only when the copy prefix finished cleanly or
+            // stopped at the first non-copy line (`NOT_AHEAD`), never after an earlier prefix
+            // error (#4846). A task's queries read nothing its other steps make, so those the
+            // copy didn't run are prepared whatever stopped it, except after a failed one (#5670).
+            let wanted = if command == "task.run" {
+                !ran.sql_steps.iter().any(|(_, query)| query.is_err())
+            } else {
+                match &prefix {
+                    Ok(_) => true,
+                    Err(e) => e == super::gp::NOT_AHEAD,
+                }
             };
-            if prefix_reached_tail && !trailing_sql.is_empty() {
-                ran.sql_steps = prepare_sql_steps(trailing_sql);
+            let left: Vec<_> = trailing_sql.into_iter().filter(|(n, _)| ran.sql_steps.iter().all(|(run, _)| run != n)).collect();
+            if wanted && !left.is_empty() {
+                let held = ran.sql_steps.iter().fold(0usize, |total, (_, query)| total.saturating_add(query.materialized_bytes()));
+                ran.sql_steps.extend(prepare_sql_steps_holding(left, held));
             }
             ran
         })
@@ -2270,7 +2278,7 @@ pub(crate) fn with_sql_prepare_budget<T>(limit: usize, f: impl FnOnce() -> T) ->
 /// and a 1 GiB ceiling (bounding queued worker retention on large machines so a script of many
 /// non-streamed queries cannot exhaust RAM before landing).
 #[cfg(not(target_arch = "wasm32"))]
-fn sql_prepare_budget() -> usize {
+pub(crate) fn sql_prepare_budget() -> usize {
     #[cfg(test)]
     if let Some(limit) = SQL_PREPARE_BUDGET.with(std::cell::Cell::get) {
         return limit;
@@ -2297,8 +2305,26 @@ pub(crate) fn prepare_sql_steps(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+/// [`prepare_sql_steps`] when earlier queries' results already hold `held` bytes of the budget.
+fn prepare_sql_steps_holding(
+    specs: Vec<(usize, super::layer::SqlSpec)>,
+    held: usize,
+) -> std::collections::VecDeque<(usize, super::layer::PreparedSql)> {
+    prepare_sql_steps_after(specs, held, super::layer::run_sql_spec)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn prepare_sql_steps_with(
     specs: Vec<(usize, super::layer::SqlSpec)>,
+    run_spec: impl FnMut(super::layer::SqlSpec) -> super::layer::PreparedSql,
+) -> std::collections::VecDeque<(usize, super::layer::PreparedSql)> {
+    prepare_sql_steps_after(specs, 0, run_spec)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn prepare_sql_steps_after(
+    specs: Vec<(usize, super::layer::SqlSpec)>,
+    held: usize,
     mut run_spec: impl FnMut(super::layer::SqlSpec) -> super::layer::PreparedSql,
 ) -> std::collections::VecDeque<(usize, super::layer::PreparedSql)> {
     rustgis_data::source::duckdb::with_local_passwords(|| {
@@ -2312,7 +2338,7 @@ pub(crate) fn prepare_sql_steps_with(
                 super::exports::mib(budget),
             ))
         };
-        let mut held_bytes = 0usize;
+        let mut held_bytes = held;
         let mut done = std::collections::VecDeque::with_capacity(specs.len());
         for (idx, spec) in specs {
             if rustgis_data::progress::check().is_err() {
