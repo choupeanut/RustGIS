@@ -13923,6 +13923,8 @@ fn world_with_items() -> Session {
 
 /// `command` run ahead on a thread of its own, then landed with the window's thread refusing what
 /// it wasn't given, as the desktop does: the Simulation and what reads its points are taken (#5670).
+/// The points are made once, on that thread: the Simulation's own read ahead (#5622) isn't started
+/// inside the run's, and its points aren't made again when the run lands.
 #[cfg(not(target_arch = "wasm32"))]
 fn takes_its_simulation(command: &str, p: &Value) {
     use rustgis_analysis::control::Control;
@@ -13930,12 +13932,17 @@ fn takes_its_simulation(command: &str, p: &Value) {
     let (layers, depth) = (s.map().layers.len(), s.undo_depth());
     let read = crate::cmd::reads::read_ahead(&mut s, command, p).unwrap();
     assert!(read.reads(), "{command} has work for a thread of its own");
-    let read = std::thread::spawn(move || read.run(&Control::new())).join().unwrap().unwrap();
+    let made = || crate::cmd::workflows::POINTS_MADE.with(std::cell::Cell::get);
+    let (read, made_ahead) = std::thread::spawn(move || (read.run(&Control::new()), made())).join().unwrap();
+    let read = read.unwrap();
+    assert_eq!(made_ahead, 1, "{command}: the points are made on the thread of its own");
     assert_eq!(s.map().layers.len(), layers, "nothing is added before it lands");
     crate::cmd::layer::add_dataset(&mut s, rustgis_data::Dataset::new("other", rustgis_data::GeometryType::Point, vec![]));
     s.statistics_need_read_ahead(true);
+    let made_before = made();
     let answer = crate::cmd::reads::read_land(&mut s, read).unwrap();
     assert!(answer.get("error").is_none(), "{answer}");
+    assert_eq!(made(), made_before, "{command}: the points aren't made again as it lands");
     assert_eq!(s.map().layers.len(), layers + 2);
     assert!(s.map().layer_by_name("Dots").unwrap().selection.len() > 1, "Find Similar selected on the points added: {answer}");
     assert_eq!(s.undo_depth(), depth + 1);

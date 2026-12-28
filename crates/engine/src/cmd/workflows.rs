@@ -5558,8 +5558,16 @@ struct SimulateAhead {
     created_layer: Option<(u32, u64)>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread made a Simulation's points, for a test that a run ahead takes them.
+    pub(crate) static POINTS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl SimulateAhead {
     fn make(input: SimulateInput) -> Self {
+        #[cfg(test)]
+        POINTS_MADE.with(|made| made.set(made.get() + 1));
         let done = rustgis_data::raster::crs::on_worker(|| simulate_here(&input));
         Self {
             input,
