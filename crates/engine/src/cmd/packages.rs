@@ -486,10 +486,9 @@ fn planned() -> u64 {
     memory::share(memory::physical(), memory::held(), memory::available()).unwrap_or(floor)
 }
 
-/// What a file not measured takes once read, in tenths of its size on disk: 4 times, a generous
-/// guess kept for a File Geodatabase's files, rasters, compressed files and any format not listed
-/// in [`read_tenths`] (#4648). A package refused that would fit can still be added a dataset at a
-/// time.
+/// What a file not measured takes once read, in tenths of its size on disk: 4 times, a guess kept
+/// for any format [`read_tenths`] doesn't list, such as another raster format or a zip (#4648). A
+/// package refused that would fit can still be added a dataset at a time.
 const UNMEASURED_TENTHS: u64 = 40;
 
 /// What a file of `len` bytes at `path` is estimated to take once read: `len` times
@@ -498,13 +497,21 @@ fn read_estimate(path: &Path, len: u64) -> u64 {
     len.saturating_mul(read_tenths(path)) / 10
 }
 
-/// What the file at `path` takes once read, in tenths of its size on disk, from its extension.
-/// Measured with `cargo xtask memory --formats` (the peak of reading the file alone in the command
-/// line, over an idle process's, over the file's size): the highest of a wide table (60,000 rows of
-/// 60 fields) and a narrow one (90,000 bare points), rounded up to 0.5. Measured on Linux with the
-/// dev build of `rustgis-cli`; two runs of the wide table agreed within 0.03. The numbers are not
-/// checked by a test, so a change to them is a re-measurement.
+/// What the file at `path` takes once read, in tenths of its size on disk, from its extension, or
+/// for a File Geodatabase's files from the folder they are in. Measured with
+/// `cargo xtask memory --formats` (the peak of reading a dataset alone in the command line, over an
+/// idle process's, over its size): the highest of a wide table (60,000 rows of 60 fields) and a
+/// narrow one (90,000 bare points; 900,000 for a geodatabase), rounded up to 0.5. For GeoTIFF, the
+/// highest of three bands of bytes and one of floats, each 8,000 pixels square and uncompressed:
+/// every GeoTIFF gets that figure, so a compressed one can take more. The geodatabases measured are
+/// the ones that command writes: points without the indexes ArcGIS adds, no lines, polygons or
+/// rasters. Measured on Linux with the dev build of `rustgis-cli`. No test measures them again, so
+/// a change to them is a re-measurement.
 fn read_tenths(path: &Path) -> u64 {
+    // Whatever its files are named, a geodatabase was measured as the whole folder.
+    if path.parent().and_then(Path::extension).is_some_and(|e| e.eq_ignore_ascii_case("gdb")) {
+        return 50;
+    }
     match path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).as_deref() {
         Some("csv") => 155,
         Some("geojson") => 35,
@@ -513,6 +520,7 @@ fn read_tenths(path: &Path) -> u64 {
         Some("fgb") => 35,
         Some("parquet" | "geoparquet") => 145,
         Some("kml") => 110,
+        Some("tif" | "tiff") => 45,
         _ => UNMEASURED_TENTHS,
     }
 }
@@ -1660,10 +1668,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rustgis-package-unmeasured-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("empty.gdb")).unwrap();
-        std::fs::write(dir.join("a.tif"), vec![0u8; 1000]).unwrap();
+        std::fs::write(dir.join("a.img"), vec![0u8; 1000]).unwrap();
         std::fs::write(dir.join("b.geojson"), vec![0u8; 1000]).unwrap();
-        let (tif, geojson, empty) = (dir.join("a.tif"), dir.join("b.geojson"), dir.join("empty.gdb"));
-        assert_eq!(read_sizes(&[&tif]).unwrap(), (1000, 4000), "a raster is not measured");
+        let (img, geojson, empty) = (dir.join("a.img"), dir.join("b.geojson"), dir.join("empty.gdb"));
+        assert_eq!(read_sizes(&[&img]).unwrap(), (1000, 4000), "a raster other than GeoTIFF is not measured");
         assert_eq!(read_sizes(&[&empty]).unwrap(), (0, 0));
         let (disk, estimate) = read_sizes(&[&geojson]).unwrap();
         assert_eq!(disk, 1000);
@@ -1674,6 +1682,26 @@ mod tests {
         // A hostile length saturates rather than overflowing.
         assert_eq!(read_estimate(Path::new("a.csv"), u64::MAX), u64::MAX / 10);
         assert_eq!(read_estimate(Path::new("a.csv"), 0), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A geodatabase's files and a GeoTIFF are sized by what they were measured to take, not the
+    /// 4 times of what isn't measured (#5088): 5 and 4.5 times their size.
+    #[test]
+    fn a_geodatabase_and_a_geotiff_are_sized_by_their_measured_memory() {
+        let dir = scratch("package-gdb-tif-sizes");
+        for folder in ["d.gdb", "D2.GDB", "plain"] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+            std::fs::write(dir.join(folder).join("a00000001.gdbtable"), vec![0u8; 1000]).unwrap();
+        }
+        for name in ["a.tif", "b.TIFF"] {
+            std::fs::write(dir.join(name), vec![0u8; 1000]).unwrap();
+        }
+        assert_eq!(read_sizes(&[&dir.join("d.gdb")]).unwrap(), (1000, 5000));
+        assert_eq!(read_sizes(&[&dir.join("D2.GDB")]).unwrap(), (1000, 5000), "in any case");
+        assert_eq!(read_sizes(&[&dir.join("plain")]).unwrap(), (1000, 4000), "the same file outside a geodatabase");
+        assert_eq!(read_sizes(&[&dir.join("a.tif")]).unwrap(), (1000, 4500));
+        assert_eq!(read_sizes(&[&dir.join("b.TIFF")]).unwrap(), (1000, 4500));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
