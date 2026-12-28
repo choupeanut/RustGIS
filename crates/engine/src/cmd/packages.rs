@@ -491,9 +491,31 @@ fn planned() -> u64 {
 /// package refused that would fit can still be added a dataset at a time.
 const UNMEASURED_TENTHS: u64 = 40;
 
-/// What a file of `len` bytes at `path` is estimated to take once read: `len` times
-/// [`read_tenths`] over ten, saturating.
+/// Whether `path` lies directly inside a File Geodatabase (`.gdb`) folder.
+fn in_geodatabase(path: &Path) -> bool {
+    path.parent().and_then(Path::extension).is_some_and(|e| e.eq_ignore_ascii_case("gdb"))
+}
+
+/// Whether `path` is named as a GeoTIFF (`.tif` or `.tiff`, in any case).
+fn is_geotiff(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff"))
+}
+
+/// What a file of `len` bytes at `path` is estimated to take once read: for a GeoTIFF outside a
+/// geodatabase whose header reads, its decoded pixel bytes
+/// ([`rustgis_data::raster::geotiff::decoded_bytes`]) times 1.2 for measured read overhead
+/// (1.04x on 3-band bytes and 1.12x on float32), so a compressed GeoTIFF is sized by its pixels
+/// rather than its compressed file; otherwise `len` times [`read_tenths`] over ten, saturating.
 fn read_estimate(path: &Path, len: u64) -> u64 {
+    if !in_geodatabase(path)
+        && is_geotiff(path)
+        && let Some(decoded) = std::fs::File::open(path)
+            .ok()
+            .and_then(|file| rustgis_data::raster::geotiff::decoded_bytes(std::io::BufReader::new(file)))
+            .filter(|&n| n > 0)
+    {
+        return decoded.saturating_mul(12) / 10;
+    }
     len.saturating_mul(read_tenths(path)) / 10
 }
 
@@ -501,15 +523,17 @@ fn read_estimate(path: &Path, len: u64) -> u64 {
 /// for a File Geodatabase's files from the folder they are in. Measured with
 /// `cargo xtask memory --formats` (the peak of reading a dataset alone in the command line, over an
 /// idle process's, over its size): the highest of a wide table (60,000 rows of 60 fields) and a
-/// narrow one (90,000 bare points; 900,000 for a geodatabase), rounded up to 0.5. For GeoTIFF, the
-/// highest of three bands of bytes and one of floats, each 8,000 pixels square and uncompressed:
-/// every GeoTIFF gets that figure, so a compressed one can take more. The geodatabases measured are
-/// the ones that command writes: points without the indexes ArcGIS adds, no lines, polygons or
-/// rasters. Measured on Linux with the dev build of `rustgis-cli`. No test measures them again, so
-/// a change to them is a re-measurement.
+/// narrow one (90,000 bare points; 900,000 for a geodatabase), rounded up to 0.5. For GeoTIFF,
+/// [`read_estimate`] sizes readable files from their header's decoded pixel bytes and falls back to
+/// this uncompressed figure (the highest of three bands of bytes and one of floats, each 8,000
+/// pixels square) when a header can't be read. The geodatabases measured are the ones that command
+/// writes: points without the indexes ArcGIS adds, no lines, polygons or rasters. Measured on Linux
+/// with the dev build of `rustgis-cli`. No test measures them again, so a change to them is a
+/// re-measurement.
 fn read_tenths(path: &Path) -> u64 {
-    // Whatever its files are named, a geodatabase was measured as the whole folder.
-    if path.parent().and_then(Path::extension).is_some_and(|e| e.eq_ignore_ascii_case("gdb")) {
+    // Whatever its files are named, a geodatabase was measured as the whole folder on point
+    // classes; lines, polygons and rasters inside it share this 5x figure.
+    if in_geodatabase(path) {
         return 50;
     }
     match path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).as_deref() {
@@ -526,7 +550,7 @@ fn read_tenths(path: &Path) -> u64 {
 }
 
 /// The bytes the datasets at `paths` take on disk, each file counted once, and what they are
-/// estimated to take once read ([`read_tenths`] of each file): a folder's files (a geodatabase's),
+/// estimated to take once read ([`read_estimate`] of each file): a folder's files (a geodatabase's),
 /// or a file with its companions beside it (such as a Shapefile's `.dbf`). Each folder is listed
 /// at most once; Cancel is looked at between them.
 fn read_sizes(paths: &[&Path]) -> Result<(u64, u64), String> {
@@ -534,8 +558,9 @@ fn read_sizes(paths: &[&Path]) -> Result<(u64, u64), String> {
     let mut counted: HashSet<PathBuf> = HashSet::new();
     let (mut total, mut estimated) = (0u64, 0u64);
     let mut add = |path: PathBuf, len: u64| {
-        let each = read_estimate(&path, len);
-        if counted.insert(path) {
+        if !counted.contains(&path) {
+            let each = read_estimate(&path, len);
+            counted.insert(path);
             total = total.saturating_add(len);
             estimated = estimated.saturating_add(each);
         }
@@ -1702,6 +1727,28 @@ mod tests {
         assert_eq!(read_sizes(&[&dir.join("plain")]).unwrap(), (1000, 4000), "the same file outside a geodatabase");
         assert_eq!(read_sizes(&[&dir.join("a.tif")]).unwrap(), (1000, 4500));
         assert_eq!(read_sizes(&[&dir.join("b.TIFF")]).unwrap(), (1000, 4500));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A compressed GeoTIFF is sized from its header's decoded pixels rather than its small
+    /// compressed file on disk, so a high-ratio raster cannot slip past the package budget.
+    #[test]
+    fn a_compressed_geotiff_is_sized_from_its_decoded_pixels() {
+        use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+
+        let dir = scratch("package-compressed-geotiff");
+        let transform = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.001, pixel_height: -0.001 };
+        let wgs84 = Crs::from_epsg(4326).unwrap();
+        let raster = Raster::new("flat", 512, 512, vec![vec![42.0; 512 * 512]], transform, wgs84, None, ColorHint::Gray, "UInt8").unwrap();
+        let bytes = geotiff::write(&raster, 0).unwrap();
+        let tif = dir.join("compressed.tif");
+        std::fs::write(&tif, &bytes).unwrap();
+        let (disk, estimate) = read_sizes(&[&tif]).unwrap();
+        assert_eq!(disk, bytes.len() as u64);
+        assert!(disk < 10_000, "Deflate should compress a constant 512x512 raster well below 10 KB: {disk}");
+        let expected = (512u64 * 512 * 4) * 12 / 10;
+        assert_eq!(estimate, expected, "sized from decoded f32 pixels with 1.2x overhead, not 4.5x compressed disk size");
+        assert!(estimate > disk * 100, "compressed disk multiplier would drastically under-estimate");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
