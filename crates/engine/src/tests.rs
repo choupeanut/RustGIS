@@ -23912,6 +23912,13 @@ fn qgis_layer_styles_are_added_only_by_name() {
             assert_eq!(tables(&s), [expected], "bytes={bytes}: {:?}", s.notices);
         }
     }
+    let zip = dir.join("styled.zip");
+    std::fs::write(&zip, rustgis_data::zip::write(&[("styled.gpkg".into(), std::fs::read(&path).unwrap())]).unwrap()).unwrap();
+    for (p, expected) in [(json!({"path": zip}), "owners"), (json!({"path": zip, "layer": "LAYER_STYLES"}), "layer_styles")] {
+        let mut s = Session::new(Project::default());
+        s.run("layer.addData", &p).unwrap();
+        assert_eq!(tables(&s), [expected], "zipped: {:?}", s.notices);
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 

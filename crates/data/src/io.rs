@@ -8492,10 +8492,10 @@ pub fn read_zip_geotiff(zip_name: &str, bytes: &[u8], want: &str) -> Result<ZipG
 pub const MAX_ZIP_LAYERS: usize = 32;
 
 /// Reads every feature and attribute table of a GeoPackage member inside a zip archive, up to
-/// `room` tables (feature tables first, excluding QGIS's `layer_styles`), bounding and charging
-/// each table against the zip read's remaining memory `budget`, and skipping any unreadable table
-/// or view with a notice while still reading the rest. With a `pick` ([`picks_layer`]) only the
-/// tables it picks are read, and the others are named in `unpicked`.
+/// `room` tables (feature tables first, QGIS's `layer_styles` only when picked), bounding and
+/// charging each table against the zip read's remaining memory `budget`, and skipping any
+/// unreadable table or view with a notice while still reading the rest. With a `pick`
+/// ([`picks_layer`]) only the tables it picks are read, and the others are named in `unpicked`.
 fn read_zip_gpkg(
     leaf: &str,
     bytes: Vec<u8>,
@@ -8531,7 +8531,10 @@ fn read_zip_gpkg(
         drop(bytes);
         let mut features = picked(upload.feature_tables()?);
         let mut attributes = upload.attribute_tables()?;
-        attributes.retain(|t| !crate::source::is_gpkg_style_table(t));
+        // QGIS's styles are added only by name.
+        if pick.is_none() {
+            attributes.retain(|t| !crate::source::is_gpkg_style_table(t));
+        }
         let mut attributes = picked(attributes);
         overflow.extend(features.split_off(features.len().min(room)));
         let attr_room = room.saturating_sub(features.len());
@@ -8557,7 +8560,10 @@ fn read_zip_gpkg(
         let shared = crate::source::Shared(std::sync::Arc::new(bytes));
         let mut features = picked(crate::source::gpkg_mem::layers(shared.clone())?);
         let mut attributes = crate::source::gpkg_mem::attribute_tables(shared.clone())?;
-        attributes.retain(|t| !crate::source::is_gpkg_style_table(t));
+        // QGIS's styles are added only by name.
+        if pick.is_none() {
+            attributes.retain(|t| !crate::source::is_gpkg_style_table(t));
+        }
         let mut attributes = picked(attributes);
         overflow.extend(features.split_off(features.len().min(room)));
         let attr_room = room.saturating_sub(features.len());

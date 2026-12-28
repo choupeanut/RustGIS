@@ -1478,6 +1478,7 @@ impl GpkgSource {
         let width = fields.len();
         let mut out = Batch { complete: true, ..Batch::default() };
         let counts = sink.reserve_counts(width, [&mut out.unread_dates, &mut out.rounded_dates, &mut out.not_utf8], cache_bytes)?;
+        // An attribute table has no geometry column to check, and no column is named "".
         let guarded = workspace.is_some() && can_guard_row_lengths(conn, &self.table, self.geom.as_deref().unwrap_or_default())?;
         if let Some(check) = workspace {
             let names = fields
