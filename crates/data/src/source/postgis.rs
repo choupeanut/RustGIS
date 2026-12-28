@@ -304,7 +304,8 @@ type HostPasswords = std::collections::BTreeMap<(String, u16), String>;
 /// A connection to a server, shared by every layer read from it (a database of many tables
 /// shouldn't take as many of its connections): a small pool of clients
 /// ([`Pool::read_size`], one for a connection that saves), each statement or transaction on one
-/// of them, so a slow read holds up the other layers only when every client is busy.
+/// of them, so a slow read holds up the other layers only when every client is busy. A walk of a
+/// pool of one has a client of its own ([`Conn::walk`]).
 pub struct Conn {
     config: postgres::Config,
     host_passwords: HostPasswords,
@@ -537,22 +538,28 @@ impl Conn {
     /// idle shows when the transaction begins, and only then is `f` run on a new one: once `f`
     /// ran, running it again would hand on rows twice.
     ///
-    /// The walk holds its client from the pool until it ends, as one long read does: on an
-    /// editable connection (a pool of one) another read or an edit waits for it. Its snapshot
-    /// holds back vacuum of the rows it can see until it ends. A client whose walk failed isn't
-    /// given back: a cancel request sent for it may still reach its next statement.
+    /// A pool of one (a connection that saves, or one thread) opens another client for the walk,
+    /// read only and closed after it, so its other reads and saves go on. When none opens (the
+    /// server at its connection limit, say), and on a larger pool, the walk holds its client from
+    /// the pool until it ends, as one long read does. Its snapshot holds back vacuum of the rows
+    /// it can see until it ends. A client whose walk failed isn't given back: a cancel request
+    /// sent for it may still reach its next statement.
     /// `f` is told whether the walk's client is unencrypted.
     fn walk<T>(&self, mut f: impl FnMut(&mut postgres::Transaction<'_>, bool) -> Result<T>) -> Result<T> {
+        if self.clients.most() == 1 {
+            let own = open_client(&self.reconnect_cfg(), &self.host_passwords, &self.tls, false)
+                .and_then(|(client, plain)| self.admit(plain).map(|()| (client, plain)));
+            // Cancel set while connecting: no statement is sent.
+            crate::progress::check()?;
+            if let Ok((mut client, plain)) = own {
+                return self.walk_on(&mut client, plain, &mut f).unwrap_or_else(|e| Err(self.redact(err(e))));
+            }
+        }
         let mut lease = self.lease()?;
         for attempt in 0..2 {
             let ran = {
                 let leased = lease.client.as_mut().ok_or_else(|| DataError::Format("not connected".into()))?;
-                let plain = leased.plain;
-                match leased.client.build_transaction().isolation_level(postgres::IsolationLevel::RepeatableRead).read_only(true).start() {
-                    // A walk that failed is rolled back as `t` goes, before its client is let go.
-                    Ok(mut t) => Ok(f(&mut t, plain).and_then(|r| t.commit().map(|()| r).map_err(|e| self.redact(err(e))))),
-                    Err(e) => Err(e),
-                }
+                self.walk_on(&mut leased.client, leased.plain, &mut f)
             };
             let e = match ran {
                 Ok(r) => {
@@ -572,6 +579,19 @@ impl Conn {
             lease = self.lease()?;
         }
         Err(DataError::Format("not connected".into()))
+    }
+
+    /// Runs `f` on `client` in one read-only snapshot, for [`Conn::walk`]: the outer error when it
+    /// couldn't begin, so `f` never ran.
+    fn walk_on<T>(
+        &self,
+        client: &mut postgres::Client,
+        plain: bool,
+        f: &mut impl FnMut(&mut postgres::Transaction<'_>, bool) -> Result<T>,
+    ) -> std::result::Result<Result<T>, postgres::Error> {
+        let mut t = client.build_transaction().isolation_level(postgres::IsolationLevel::RepeatableRead).read_only(true).start()?;
+        // A walk that failed is rolled back as `t` goes, before its client is let go.
+        Ok(f(&mut t, plain).and_then(|r| t.commit().map(|()| r).map_err(|e| self.redact(err(e)))))
     }
 }
 
@@ -3940,6 +3960,12 @@ mod tests {
             assert_eq!(src.read(&Request::all()).unwrap_or_else(|e| panic!("{e}")).features.len(), 5000, "{relation}");
         }
 
+        // A connection that saves has one client in its pool: its walk has another, and it reads
+        // and writes beside the walk.
+        let src = find_table(&writer, &name).unwrap_or_else(|e| panic!("{e}"));
+        let src = PostgisSource::open(writer.clone(), src, None, None).unwrap_or_else(|e| panic!("{e}"));
+        src.visit_chunks(None, 64 * 1024, &mut |_| writer.with(|c| c.batch_execute("SELECT 1"))).unwrap_or_else(|e| panic!("{e}"));
+
         // Walked whole, then cancelled after its first rows, which stops the walk there and the
         // statement on the server.
         let big = find_table(&conn, &format!("{name}_big")).unwrap_or_else(|e| panic!("{e}"));
@@ -5384,6 +5410,55 @@ mod tests {
         server.join().unwrap();
         let msg = err.to_string();
         assert!(msg.contains("authentication error"), "expected auth error, got: {msg}");
+    }
+
+    #[test]
+    fn a_walk_on_a_one_client_connection_opens_a_read_only_one() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (cfg, tls) = config(&format!("host=127.0.0.1 port={port} user=me dbname=gis sslmode=disable connect_timeout=5")).unwrap();
+        // A connection that saves: a pool of one client.
+        let conn = Conn::new(cfg, tls, true, true, None);
+        std::thread::scope(|s| {
+            let conn = &conn;
+            let (held, holding) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            // Takes the pool's one slot and keeps it until released, as a busy client would.
+            let holder = std::thread::Builder::new()
+                .spawn_scoped(s, move || {
+                    let taken = conn.clients.take(|| {
+                        let _ = held.send(());
+                        let _ = released.recv();
+                        Err(DataError::Format("released".into()))
+                    });
+                    taken.is_err()
+                })
+                .unwrap();
+            holding.recv().unwrap();
+            let walk = std::thread::Builder::new().spawn_scoped(s, move || conn.walk(|_, _| Ok(()))).unwrap();
+            // The walk's own connection: what it sends to set up its session.
+            let session = super::super::client_pool::accepted_within(&listener, Duration::from_secs(10)).map(|mut stream| {
+                read_startup(&mut stream);
+                let _ = stream.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 0, b'Z', 0, 0, 0, 5, b'I']);
+                let mut header = [0u8; 5];
+                let _ = stream.read_exact(&mut header);
+                let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+                let mut sql = vec![0u8; len.saturating_sub(4).min(4096)];
+                let _ = stream.read_exact(&mut sql);
+                String::from_utf8_lossy(&sql).into_owned()
+            });
+            // Refused from here on, and the slot freed, before anything can panic: the scope
+            // waits for the walk.
+            drop(listener);
+            drop(release);
+            assert!(holder.join().unwrap());
+            let walked = walk.join().unwrap();
+            let session = session.expect("the walk waited for the pool's one client without connecting on its own");
+            assert!(session.contains("SET default_transaction_read_only = on"), "{session}");
+            // Refused its own, it used the pool's, whose connection is refused too.
+            assert!(walked.is_err());
+        });
     }
 
     #[test]

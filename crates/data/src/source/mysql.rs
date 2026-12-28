@@ -216,7 +216,8 @@ impl Server {
 }
 
 /// A connection to a server, shared by every layer read from it. Its statements run one at a
-/// time: a slow read holds up the other layers of that server until it ends or times out.
+/// time: a slow read holds up the other layers of that server until it ends or times out. A walk
+/// has a client of its own ([`Conn::walk`]).
 pub struct Conn {
     config: Config,
     password: Option<String>,
@@ -289,12 +290,14 @@ impl Conn {
     /// in cleartext; whether it is encrypted is kept for the next one.
     fn reopen(&self) -> Result<mysql::Conn> {
         let ((client, _), plain) = open_client(&self.reconnect_cfg(), self.password.as_deref())?;
-        if plain && !self.is_plain() {
+        if !plain {
+            // Never back to unencrypted, so clients opened at once can't undo it.
+            self.plain.store(false, std::sync::atomic::Ordering::Release);
+        } else if !self.is_plain() {
             return Err(DataError::Format(
                 "the server no longer offers TLS: connect again with Home › Add › Add Data › Database… to accept that".into(),
             ));
         }
-        self.plain.store(plain, std::sync::atomic::Ordering::Release);
         Ok(client)
     }
 
@@ -323,11 +326,20 @@ impl Conn {
 }
 
 impl Conn {
-    /// Runs `f` once on the client, for a walk that hands on rows as it reads them and so can't
-    /// run again: a connection that dropped while idle is found by a ping first and opened again.
-    /// It holds the connection's one client throughout, so reads of the server's other layers
-    /// wait for it. A client that fails is let go, the next statement connecting again.
+    /// Runs `f` once, for a walk that hands on rows as it reads them and so can't run again, on a
+    /// client of its own, opened for it and closed after, so the server's other layers read
+    /// meanwhile. When none opens (the server at its connection limit, say), `f` runs on the
+    /// shared client, which those reads then wait for: a shared client that dropped while idle is
+    /// found by a ping first and opened again, and one that fails is let go, the next statement
+    /// connecting again.
     fn walk<T>(&self, f: impl FnOnce(&mut mysql::Conn) -> Result<T>) -> Result<T> {
+        let redact = |e: DataError| e.redact_secret(self.password.as_deref().unwrap_or(""));
+        if let Ok(mut own) = self.reopen() {
+            // Cancel set while connecting: no statement is sent.
+            crate::progress::check()?;
+            return f(&mut own).map_err(redact);
+        }
+        crate::progress::check()?;
         let mut guard = self.client.lock().unwrap_or_else(|e| e.into_inner());
         if guard.as_mut().is_some_and(|c| c.ping().is_err()) {
             *guard = None;
@@ -336,7 +348,7 @@ impl Conn {
             *guard = Some(self.reopen()?);
         }
         let client = guard.as_mut().ok_or_else(|| DataError::Format("not connected".into()))?;
-        let r = f(client).map_err(|e| e.redact_secret(self.password.as_deref().unwrap_or("")));
+        let r = f(client).map_err(redact);
         if r.is_err() {
             *guard = None;
         }
@@ -1393,13 +1405,13 @@ impl MysqlSource {
     /// gives (a table without a key is numbered in that statement). The session's statement
     /// timeout is lifted for it. Counts rows and checks Cancel as each arrives; on Cancel, or a
     /// visit that fails, the statement is stopped on the server ([`Conn::kill_query`]) before its
-    /// result is let go. It holds the connection's one client throughout ([`Conn::walk`]). A
-    /// server that waits for RustGIS longer than its `net_write_timeout` (a visit that stalls),
-    /// or that sends nothing for the client's read timeout (150 seconds, as a large table
-    /// without a key or a view is numbered before its first row), ends the walk with an error,
-    /// never with rows left out. Cancel is looked at before the statement is sent, but not while
-    /// it waits for its first row: a Cancel pressed while the server numbers a table without a
-    /// key or a view waits for that row (up to the read timeout) before the statement is stopped.
+    /// result is let go. It runs on a client of its own ([`Conn::walk`]). A server that waits for
+    /// RustGIS longer than its `net_write_timeout` (a visit that stalls), or that sends nothing for
+    /// the client's read timeout (150 seconds, as a large table without a key or a view is
+    /// numbered before its first row), ends the walk with an error,
+    /// never with rows left out. Cancel is looked at before the statement is sent, but not while it
+    /// waits for its first row: a Cancel pressed while the server numbers a table without a key or
+    /// a view waits for that row (up to the read timeout) before the statement is stopped.
     fn walk_rows(&self, extent: Option<Extent>, mut sink: super::chunk_memory::ReadRows<'_>) -> Result<Batch> {
         // First, before the client is taken: a walk cancelled before it starts sends nothing, and
         // a Cancel neither waits for a reconnect nor lets go of a healthy client, as an error
@@ -1498,6 +1510,32 @@ mod tests {
         assert_eq!(c.connect_timeout, CONNECT_TIMEOUT);
         // A user is always set (the client's default is the login name).
         assert!(!config("mysql://h").map(|c| c.user).unwrap_or_default().is_empty());
+    }
+
+    #[test]
+    fn a_walk_connects_on_its_own_while_the_shared_client_is_busy() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let conn = Conn {
+            config: config(&format!("mysql://me@127.0.0.1:{port}/gis?ssl-mode=DISABLED&connect-timeout=5")).unwrap(),
+            password: None,
+            server: Server::from_version("8.4.11"),
+            plain: std::sync::atomic::AtomicBool::new(true),
+            client: Mutex::new(None),
+        };
+        std::thread::scope(|s| {
+            let held = conn.client.lock().unwrap();
+            let walk = std::thread::Builder::new().spawn_scoped(s, || conn.walk(|_| Ok(()))).unwrap();
+            let connected = super::super::client_pool::accepted_within(&listener, Duration::from_secs(10)).is_some();
+            // Refused from here on, and the shared client let go, before anything can panic:
+            // the scope waits for the walk.
+            drop(listener);
+            drop(held);
+            let walked = walk.join().unwrap();
+            assert!(connected, "the walk waited for the shared client without connecting on its own");
+            // Refused its own, it used the shared one, whose reconnect is refused too.
+            assert!(walked.is_err());
+        });
     }
 
     #[test]
@@ -1842,6 +1880,8 @@ mod tests {
             let (mut ids, mut chunks) = (Vec::new(), 0);
             let batch = src
                 .visit_chunks(None, 64 * 1024, &mut |chunk| {
+                    // The walk has a client of its own: the connection reads beside it.
+                    conn.with(|c| c.query_drop("SELECT 1"))?;
                     chunks += 1;
                     ids.extend(chunk.iter().map(|f| f.id));
                     Ok(())
