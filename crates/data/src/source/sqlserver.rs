@@ -1724,6 +1724,9 @@ mod tests {
             // Each walk connection is closed as it comes, which refuses it.
             let next = || super::super::client_pool::accepted_within(&listener, Duration::from_secs(10)).map(drop).is_some();
             let own = next();
+            // Confirm the shared operation was still pending when the walk connected on its own,
+            // distinguishing concurrent `block_on` from a sequential timeout fallback.
+            let shared_still_pending = !shared.is_finished();
             // Unblock the shared client before anything can panic: the scope waits for both threads.
             drop(shared_stream);
             let shared_res = shared.join().unwrap();
@@ -1731,6 +1734,7 @@ mod tests {
             drop(listener);
             let walked = walk.join().unwrap();
             assert!(own, "the walk waited for the shared client without connecting on its own");
+            assert!(shared_still_pending, "shared client finished before the walk connected on its own");
             assert!(fallback, "refused a client of its own, the walk didn't go on to the shared one");
             assert!(shared_res.is_err());
             assert!(walked.is_err());
