@@ -18,7 +18,7 @@ pub struct GpkgMemSource {
     geom_col: Option<usize>,
     /// For an attribute table with a single integer primary key, the column holding each row's id.
     id_col: Option<usize>,
-    /// True when an attribute rowid table has no key and columns take all three rowid aliases
+    /// True when a rowid table has no integer key and columns take all three rowid aliases
     /// (`rowid`, `_rowid_`, `oid`), so rows are numbered 1..=n in table order to match desktop.
     number_rows: bool,
     /// Column index of each field, in `info.fields` order.
@@ -104,7 +104,9 @@ pub fn layers(bytes: Shared) -> Result<Vec<String>> {
     Ok(names)
 }
 
-/// The attribute tables of a GeoPackage held in memory (sorted, as the desktop lists them).
+/// The attribute tables of a GeoPackage held in memory (sorted, as the desktop lists them), then
+/// the entries that aren't tables of the file. Those, views among them, can't be read here: last,
+/// they take no table's room when a file holds more than are added at once, and are still said.
 pub fn attribute_tables(bytes: Shared) -> Result<Vec<String>> {
     let db = Db::open(bytes).map_err(err)?;
     let schema = db.tables().map_err(err)?;
@@ -129,7 +131,12 @@ fn attribute_table_names(db: &Db<Shared>, schema: &[Table]) -> Result<Vec<String
     };
     let mut names = Vec::new();
     // Stream in place: a large contents catalog need not be materialized to find attribute tables.
+    let mut cancelled = Ok(());
     db.rows(table, |_, row| {
+        cancelled = crate::progress::check();
+        if cancelled.is_err() {
+            return ControlFlow::Break(());
+        }
         if let (Some(name), Some(kind)) = (row.get(name_col).and_then(Val::text), row.get(kind_col).and_then(Val::text))
             && kind.eq_ignore_ascii_case("attributes")
             && !registered.contains(&name.to_ascii_lowercase())
@@ -139,7 +146,9 @@ fn attribute_table_names(db: &Db<Shared>, schema: &[Table]) -> Result<Vec<String
         ControlFlow::Continue(())
     })
     .map_err(err)?;
-    names.sort();
+    cancelled?;
+    let stored: std::collections::HashSet<String> = schema.iter().map(|t| t.name.to_ascii_lowercase()).collect();
+    names.sort_by_cached_key(|name| (!stored.contains(&name.to_ascii_lowercase()), name.clone()));
     Ok(names)
 }
 
@@ -291,7 +300,7 @@ impl GpkgMemSource {
         let id_col = if geom_col.is_none() { table.int_pk } else { None };
         let rowid_shadowed =
             ["rowid", "_rowid_", "oid"].iter().all(|alias| table.columns.iter().any(|c| c.name.eq_ignore_ascii_case(alias)));
-        let number_rows = geom_col.is_none() && id_col.is_none() && table.stored_order.is_none() && rowid_shadowed;
+        let number_rows = table.int_pk.is_none() && table.stored_order.is_none() && rowid_shadowed;
         let mut fields = Vec::new();
         let mut field_cols = Vec::new();
         // The columns with no field type (BLOB), which reading leaves out.

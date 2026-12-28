@@ -1831,7 +1831,8 @@ pub fn materialize_up_to(src: &dyn FeatureSource, budget: u64, refusal: &str) ->
     let in_parts = src.visits_chunks() || src.visits_extent_chunks();
     let values = if in_parts { 0 } else { info.fields.len().saturating_mul(std::mem::size_of::<crate::Value>()) };
     let row = std::mem::size_of::<Feature>().saturating_add(values);
-    if let Some(rows) = info.count.map(|n| n.saturating_mul(row as u64)).filter(|&rows| rows > budget) {
+    let over = |rows: &u64| *rows > budget && !fits_despite_count(src, budget, row as u64);
+    if let Some(rows) = info.count.map(|n| n.saturating_mul(row as u64)).filter(over) {
         return Err(needing(DataError::Format(refusal.to_string()), Need::AtLeast(rows)));
     }
     if src.remote().is_some() && !src.visits_extent_chunks() {
@@ -1841,6 +1842,13 @@ pub fn materialize_up_to(src: &dyn FeatureSource, budget: u64, refusal: &str) ->
         )));
     }
     materialize_within(src, Some((budget, refusal)))
+}
+
+/// Whether a source whose count is past `budget` has no more rows of `row` bytes than fit it: one
+/// that says its count may be wrong (a GeoPackage's kept count, [`FeatureSource::holds_more_than`])
+/// is asked, so a count left too high by another program doesn't refuse a table that fits.
+fn fits_despite_count(src: &dyn FeatureSource, budget: u64, row: u64) -> bool {
+    src.holds_more_than(budget / row.max(1)) == Some(false)
 }
 
 /// A complete read. A caller's own limit includes its refusal text and covers sources that can
@@ -2238,7 +2246,7 @@ fn read_chunks(src: &dyn FeatureSource, budget: u64, refusal: Option<&str>) -> R
     let no_memory = || DataError::Format(format!("{}: not enough memory to read the whole layer", info.name));
     // A count that alone is too many rows is refused before reading. It isn't trusted to size the
     // rows: a file's header can claim any count.
-    if let Some(rows) = info.count.and_then(|n| rows_past_budget(n, budget)) {
+    if let Some(rows) = info.count.and_then(|n| rows_past_budget(n, budget)).filter(|_| !fits_despite_count(src, budget, row_bytes)) {
         return Err(needing(too_large(), Need::AtLeast(rows)));
     }
     let builder = crate::columns::ReadBuilder::new(&info.fields);

@@ -108,7 +108,10 @@ fn attribute_table_names(conn: &Connection) -> Result<Vec<String>> {
         "SELECT table_name FROM gpkg_contents WHERE typeof(table_name) = 'text' AND lower(data_type) = 'attributes'{without_geometry} ORDER BY table_name"
     );
     let mut st = conn.prepare(&sql).map_err(not_gpkg)?;
-    let rows = st.query_map([], |r| r.get::<_, String>(0)).map_err(err)?;
+    // A name that isn't UTF-8 is listed with U+FFFD, as the in-memory reader lists it: no table has
+    // that name, so it is said when it can't be opened, and the file's other tables are still read.
+    let name = |r: &rusqlite::Row<'_>| Ok(String::from_utf8_lossy(r.get_ref(0)?.as_bytes()?).into_owned());
+    let rows = st.query_map([], name).map_err(err)?;
     rows.collect::<std::result::Result<Vec<String>, _>>().map_err(err)
 }
 
@@ -965,7 +968,7 @@ impl GpkgSource {
     /// table itself (its primary key), as the in-memory reader numbers them, never in that of an
     /// index covering the columns.
     fn table_ref(&self) -> String {
-        let numbered = self.geom.is_none() && self.pk.is_none() && matches!(self.row_order, RowOrder::Scan);
+        let numbered = self.pk.is_none() && matches!(self.row_order, RowOrder::Scan);
         let hint = if numbered { " NOT INDEXED" } else { "" };
         format!("{}{hint}", quote(&self.table))
     }
@@ -978,8 +981,9 @@ impl GpkgSource {
             // columns take all three rowid names), its rows numbered as they are read, as the
             // in-memory reader numbers them.
             (None, RowOrder::Rowid(rowid)) => rowid.into(),
-            (None, RowOrder::Scan) if self.geom.is_none() => "row_number() OVER ()".into(),
-            (None, _) => "rowid".into(),
+            (None, RowOrder::Scan) => "row_number() OVER ()".into(),
+            // A view read by its column named `rowid`.
+            (None, RowOrder::Key) => "rowid".into(),
         };
         let mut cols = vec![id, self.geometry_sql()];
         cols.extend(fields.iter().map(|f| quote(&f.name)));
@@ -2918,9 +2922,13 @@ mod tests {
         drop(db);
         let shared = || Shared(std::sync::Arc::new(std::fs::read(&path).unwrap()));
 
-        let names = ["gone", "keyless", "ours", "owners"];
-        assert_eq!(attribute_tables(&path).unwrap(), names);
-        assert_eq!(gpkg_mem::attribute_tables(shared()).unwrap(), names);
+        assert_eq!(attribute_tables(&path).unwrap(), ["gone", "keyless", "ours", "owners"]);
+        // What isn't a table comes last where it can't be read, so it takes no table's room.
+        assert_eq!(gpkg_mem::attribute_tables(shared()).unwrap(), ["keyless", "ours", "owners", "gone"]);
+        {
+            let _cancel = crate::progress::install(Some(crate::progress::tests::Counted::cancelling_after(0)));
+            assert!(matches!(gpkg_mem::attribute_tables(shared()), Err(DataError::Cancelled)));
+        }
         // None of them is a feature table, nor counted as something left out.
         assert!(crate::source::layers(&path).unwrap().is_empty());
         assert!(unsupported_table_counts(&path).unwrap().is_empty());
@@ -3052,6 +3060,99 @@ mod tests {
                 assert_eq!(table.features.iter().map(|f| f.id).collect::<Vec<_>>(), ids, "{name} ({kind})");
             }
         }
+    }
+
+    /// A feature table without a key, whose columns take all three rowid names, has its rows
+    /// numbered in both readers: its `rowid` column is data.
+    #[test]
+    fn a_keyless_feature_table_with_columns_named_as_its_rowid_numbers_its_rows() {
+        use super::*;
+        use crate::source::gpkg_mem::GpkgMemSource;
+        use crate::source::{Shared, materialize};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keyless.gpkg");
+        let mut ds = crate::Dataset::new("pts", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+        for i in 0..3 {
+            ds.push_next(Some(crate::Geometry::Point(crate::Coord::new(f64::from(i), 1.0))), vec![Value::Int(i64::from(i))]);
+        }
+        write(&ds, &path).unwrap();
+        let db = Connection::open(&path).unwrap();
+        for (table, decl, value) in [("ints", "INTEGER", "5"), ("texts", "TEXT", "'x'")] {
+            db.execute_batch(&format!(
+                "CREATE TABLE {table} (rowid {decl}, _rowid_ {decl}, oid {decl}, geom BLOB, n INTEGER);
+                 INSERT INTO {table} SELECT {value}, {value}, {value}, geom, n FROM pts;
+                 DELETE FROM {table} WHERE n = 1;
+                 INSERT INTO gpkg_contents (table_name, data_type, srs_id) VALUES ('{table}', 'features', 4326);
+                 INSERT INTO gpkg_geometry_columns VALUES ('{table}', 'geom', 'POINT', 4326, 0, 0);"
+            ))
+            .unwrap();
+        }
+        drop(db);
+        let bytes = Shared(std::sync::Arc::new(std::fs::read(&path).unwrap()));
+        for table in ["ints", "texts"] {
+            let desktop = GpkgSource::open(&path, Some(table)).unwrap();
+            let memory = GpkgMemSource::open_shared(bytes.clone(), Some(table)).unwrap();
+            for (kind, source) in [("desktop", &desktop as &dyn FeatureSource), ("memory", &memory as &dyn FeatureSource)] {
+                let (read, _) = materialize(source).unwrap();
+                let rows: Vec<_> = read.features.iter().enumerate().map(|(r, f)| (f.id, read.value(r, 3).to_string())).collect();
+                assert_eq!(rows, [(1, "0".to_string()), (2, "2".to_string())], "{table} ({kind})");
+            }
+        }
+    }
+
+    /// The count GDAL keeps can be past a table's rows: a table that fits the budget is read, and
+    /// one whose rows don't is still refused.
+    #[test]
+    fn a_kept_count_past_the_rows_refuses_no_table_that_fits() {
+        use super::*;
+        use crate::source::materialize_up_to;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kept.gpkg");
+        let mut ds = crate::Dataset::new("owners", GeometryType::None, vec![Field::new("n", FieldType::Integer)]);
+        ds.push_next(None, vec![Value::Int(7)]);
+        write(&ds, &path).unwrap();
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "DROP TABLE IF EXISTS gpkg_ogr_contents;
+             CREATE TABLE gpkg_ogr_contents (table_name TEXT NOT NULL PRIMARY KEY, feature_count INTEGER DEFAULT NULL);
+             CREATE TRIGGER trigger_insert_feature_count_owners AFTER INSERT ON owners BEGIN UPDATE gpkg_ogr_contents SET feature_count = feature_count + 1 WHERE lower(table_name) = lower('owners'); END;
+             CREATE TRIGGER trigger_delete_feature_count_owners AFTER DELETE ON owners BEGIN UPDATE gpkg_ogr_contents SET feature_count = feature_count - 1 WHERE lower(table_name) = lower('owners'); END;
+             INSERT INTO gpkg_ogr_contents VALUES ('owners', 1000000000);",
+        )
+        .unwrap();
+        let budget = 32 << 20;
+        let read = || materialize_up_to(&GpkgSource::open(&path, Some("owners")).unwrap(), budget, "too large");
+        assert_eq!(GpkgSource::open(&path, Some("owners")).unwrap().info().count, Some(1_000_000_000));
+        assert_eq!(read().unwrap().0.features.len(), 1);
+        db.execute_batch(
+            "WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM i WHERE n < 1000000) INSERT INTO owners (n) SELECT n FROM i;",
+        )
+        .unwrap();
+        let error = read().unwrap_err().to_string();
+        assert!(error.contains("too large"), "{error}");
+    }
+
+    /// A catalog name that isn't UTF-8 names no table: it is listed, so its loss is said, and
+    /// doesn't stop the file's other tables being read.
+    #[test]
+    fn a_catalog_name_that_is_not_utf8_leaves_the_other_tables() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("names.gpkg");
+        let mut ds = crate::Dataset::new("owners", GeometryType::None, vec![Field::new("n", FieldType::Integer)]);
+        ds.push_next(None, vec![Value::Int(7)]);
+        write(&ds, &path).unwrap();
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("INSERT INTO gpkg_contents (table_name, data_type) VALUES (CAST(x'7AFF' AS TEXT), 'attributes');")
+            .unwrap();
+        assert_eq!(attribute_tables(&path).unwrap(), ["owners", "z\u{FFFD}"]);
+        let shared = crate::source::Shared(std::sync::Arc::new(std::fs::read(&path).unwrap()));
+        assert_eq!(crate::source::gpkg_mem::attribute_tables(shared).unwrap(), ["owners", "z\u{FFFD}"]);
+        assert!(GpkgSource::open(&path, Some("owners")).is_ok());
+        assert!(GpkgSource::open(&path, Some("z\u{FFFD}")).is_err());
     }
 
     #[test]
