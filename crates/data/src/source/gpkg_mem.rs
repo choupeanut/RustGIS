@@ -292,7 +292,18 @@ impl GpkgMemSource {
         let declared = contents.iter().find(|r| text(get(r, "table_name")).is_some_and(|t| t == table_name)).and_then(|r| {
             Some(Extent::new(real(get(r, "min_x"))?, real(get(r, "min_y"))?, real(get(r, "max_x"))?, real(get(r, "max_y"))?))
         });
-        let count = db.count(table.root).map_err(err)?;
+        let count = if table.stored_order.is_none() {
+            db.count(table.root).map_err(err)?
+        } else {
+            // A WITHOUT ROWID table is stored as an index, which only a scan counts.
+            let mut rows = 0u64;
+            db.rows(&table, |_, _| {
+                rows = rows.saturating_add(1);
+                ControlFlow::Continue(())
+            })
+            .map_err(err)?;
+            rows
+        };
         let geom_type = geometry.map(|(_, declared)| declared).unwrap_or_default();
         let geometry_type = match geom_type.to_ascii_uppercase().as_str() {
             "POINT" | "MULTIPOINT" => GeometryType::Point,

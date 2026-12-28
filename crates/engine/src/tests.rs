@@ -23508,6 +23508,117 @@ fn geopackage_attribute_tables_are_past_the_limit_last() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A QGIS project's layer without geometry comes in as a standalone table: the layer added before
+/// it doesn't take its visibility or filter, and it isn't said to have failed (#6072).
+#[test]
+fn a_qgis_projects_tables_take_no_map_layers_settings() {
+    let dir = std::env::temp_dir().join(format!("rustgis-qgis-tables-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("q.gpkg");
+    world().run("share.exportLayer", &json!({"layer":"Cities", "path":path, "tableName":"places"})).unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE owners (owner_id INTEGER PRIMARY KEY, name TEXT);
+             INSERT INTO owners VALUES (7, 'Ann'), (9, 'Bo');
+             INSERT INTO gpkg_contents (table_name, data_type) VALUES ('owners', 'attributes');",
+        )
+        .unwrap();
+    std::fs::write(dir.join("counts.csv"), "kind,total\na,1\n").unwrap();
+    let layer = |id: &str, name: &str, geometry: &str, source: &str, provider: &str| {
+        format!(
+            r#"<maplayer type="vector" geometry="{geometry}"><id>{id}</id><layername>{name}</layername><datasource>{source}</datasource><provider>{provider}</provider></maplayer>"#
+        )
+    };
+    let owners = layer("t", "Owners", "No geometry", r#"./q.gpkg|layername=owners|subset="name" = 'Ann'"#, "ogr");
+    let csv = format!("file://{}?type=csv&amp;geomType=none", dir.join("counts.csv").display());
+    let counts = layer("c", "Counts", "No geometry", &csv, "delimitedtext");
+    let places = layer("p", "Places", "Point", "./q.gpkg|layername=places", "ogr");
+    let tree = r#"<layer-tree-group><layer-tree-layer id="t" name="Owners" checked="Qt::Unchecked"/><layer-tree-layer id="c" name="Counts" checked="Qt::Unchecked"/><layer-tree-layer id="p" name="Places" checked="Qt::Checked"/></layer-tree-group>"#;
+    let import = |layers: &str| {
+        let text = format!("<qgis>{tree}<projectlayers>{layers}</projectlayers></qgis>");
+        let mut s = Session::new(Project::default());
+        let out = s.run("project.importQgis", &json!({"text": text, "dir": dir.display().to_string()})).unwrap();
+        (s, out)
+    };
+    let tables = |s: &Session| s.project.tables.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+    let (s, out) = import(&format!("{owners}{counts}{places}"));
+    assert_eq!(out["layers"], json!(["Places"]), "{out}");
+    assert_eq!(tables(&s), ["Counts", "Owners"], "{out}");
+    let l = &s.map().layers[0];
+    assert!(l.visible && l.definition_query.is_none(), "{} {:?} {out}", l.visible, l.definition_query);
+    let notes = out["notes"].to_string();
+    assert!(!notes.contains("wasn't added") && !notes.contains("dropped."), "{out}");
+    assert_eq!(notes.matches("so it is a standalone table").count(), 2, "{out}");
+    assert!(notes.contains("a standalone table takes none"), "{out}");
+    // With no map layer before them.
+    let (s, out) = import(&format!("{owners}{counts}"));
+    assert_eq!((out["layers"].clone(), s.map().layers.len()), (json!([]), 0), "{out}");
+    assert_eq!(tables(&s), ["Counts", "Owners"], "{out}");
+    assert!(!out["notes"].to_string().contains("wasn't added"), "{out}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// QGIS keeps its layer styles in `layer_styles`, registered as attributes: it isn't listed or
+/// added with the whole file, and opens by name (#6072).
+#[test]
+fn qgis_layer_styles_are_added_only_by_name() {
+    let dir = std::env::temp_dir().join(format!("rustgis-gpkg-styles-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("styled.gpkg");
+    world().run("share.exportLayer", &json!({"layer":"Cities", "path":path, "tableName":"places"})).unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE layer_styles (id INTEGER PRIMARY KEY, f_table_name TEXT);
+             INSERT INTO layer_styles VALUES (1, 'places');
+             CREATE TABLE owners (id INTEGER PRIMARY KEY, name TEXT);
+             INSERT INTO gpkg_contents (table_name, data_type) VALUES ('layer_styles', 'attributes'), ('owners', 'attributes');",
+        )
+        .unwrap();
+    let tables = |s: &Session| s.project.tables.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+    let listed = Session::new(Project::default()).run("info.fileLayers", &json!({"path": path})).unwrap();
+    assert_eq!(listed["layers"], json!(["owners", "places"]));
+    for bytes in [false, true] {
+        for (p, expected) in [(json!({}), "owners"), (json!({"layer": "LAYER_STYLES"}), "layer_styles")] {
+            let mut s = Session::new(Project::default());
+            if bytes {
+                let data = std::sync::Arc::new(std::fs::read(&path).unwrap());
+                crate::cmd::layer::add_source(&mut s, &p, crate::cmd::layer::Origin::Bytes("styled.gpkg", data), None).unwrap();
+            } else {
+                let mut p = p.clone();
+                p["path"] = json!(path);
+                s.run("layer.addData", &p).unwrap();
+            }
+            assert_eq!(tables(&s), [expected], "bytes={bytes}: {:?}", s.notices);
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A GeoPackage layer read in place whose table has since become an attribute table isn't reopened
+/// as rows without places: it says so, and how to add it now (#6072).
+#[test]
+fn a_linked_geopackage_table_that_lost_its_geometry_is_not_reopened() {
+    let dir = std::env::temp_dir().join(format!("rustgis-gpkg-lost-geometry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("pts.gpkg");
+    world().run("share.exportLayer", &json!({"layer":"Cities", "path":path, "tableName":"places"})).unwrap();
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path, "stream": true})).unwrap();
+    let mut saved = s.map().layers.iter().find(|l| l.is_streamed()).expect("a linked layer").source.clone().unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("DELETE FROM gpkg_geometry_columns; UPDATE gpkg_contents SET data_type = 'attributes';")
+        .unwrap();
+    let e = saved.open().unwrap_err();
+    assert!(e.contains("so it is a standalone table") && e.contains("Add Data"), "{e}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A GeoPackage's attribute tables and views are standalone tables (#6072).
 #[test]
 fn geopackage_attribute_tables_and_views_are_added_as_standalone_tables() {

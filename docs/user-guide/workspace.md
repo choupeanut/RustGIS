@@ -356,8 +356,11 @@ layer comes in empty with its fields, as QGIS opens it (QGIS doesn't save its fe
 virtual layer that selects every column of one file's layer (`SELECT * FROM t`, with or without
 a `WHERE` clause, its fields named with or without the table, or no query) comes in as that
 layer, the clause its filter; another query, or one on a layer that isn't a file's (a memory,
-CSV, database or web layer), is noted. Vector tiles are drawn in RustGIS's colours, noted: QGIS's own vector tile style (and a
-MapLibre style it was made from) isn't read. A PostGIS or SQL Server table isn't connected to on
+CSV, database or web layer), is noted. A layer without geometry (a GeoPackage attribute table, a
+CSV without coordinates) comes in as a standalone table, noted; its filter and other layer
+settings aren't applied. Vector tiles are drawn in RustGIS's colours, noted: QGIS's own vector
+tile style (and a MapLibre
+style it was made from) isn't read. A PostGIS or SQL Server table isn't connected to on
 import. On the desktop, the notes name a saved connection to its database to log in to and add
 the table from: one already saved, else one made from the project's (without its password, at
 most 16 an import). Undo leaves it saved. A connection by service name, or with values an

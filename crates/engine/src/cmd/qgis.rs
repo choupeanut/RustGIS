@@ -742,7 +742,9 @@ fn add_styled_layer(
                     return Ok(None);
                 }
             }
-            s.run_part("layer.addData", &q)?;
+            if only_tables(&s.run_part("layer.addData", &q)?, layer, report) {
+                return Ok(None);
+            }
             if let Some((notes, reader_notifies)) = crs_notes_to_report {
                 report_crs_note_with(report, name, "its coordinate system", &notes, reader_notifies);
             }
@@ -781,7 +783,9 @@ fn add_styled_layer(
             } else if let Some(c) = crs.as_deref() {
                 q["crs"] = json!(c);
             }
-            s.run_part("layer.addData", &q)?;
+            if only_tables(&s.run_part("layer.addData", &q)?, layer, report) {
+                return Ok(None);
+            }
         }
         Source::Xyz { url, zmin, zmax, vector, style } => {
             // An overlay, as a WMS layer is, so web layers keep the tree's order between them.
@@ -1141,6 +1145,20 @@ fn add_styled_layer(
     layer.style.check_merged(l, name, report);
     bind_time(l, name, layer.style.time.as_deref(), report);
     Ok(Some(added_name))
+}
+
+/// Whether `layer.addData`'s answer is standalone tables and no map layer (data without
+/// geometry), said under the layer's name: its settings then go on no layer.
+fn only_tables(added: &Value, layer: &qgis::ProjectLayer, report: &mut Report) -> bool {
+    let only =
+        added["layer"].is_null() && added.get("onOtherMaps").is_none() && (added.get("table").is_some() || added.get("tables").is_some());
+    if only {
+        report.approximated(&layer.name, "the layer: it has no geometry, so it is a standalone table");
+        if let Some(q) = &layer.definition_query {
+            report.skipped(&layer.name, format!("its filter `{q}`: a standalone table takes none"));
+        }
+    }
+    only
 }
 
 /// That `service.add` added a map layer (now the active one), which the layer's settings go on:

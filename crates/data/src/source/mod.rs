@@ -469,6 +469,12 @@ pub const GEOPACKAGE_TEXT: &str = "UTF-8 (GeoPackage)";
 /// whole as a standalone table.
 pub const GPKG_TABLE_FORMAT: &str = "GeoPackage table";
 
+/// Whether an attribute table is where QGIS keeps a GeoPackage's layer styles: not data, so it is
+/// neither listed nor added with the whole file, only by name.
+pub fn is_gpkg_style_table(name: &str) -> bool {
+    name.eq_ignore_ascii_case("layer_styles")
+}
+
 /// A text field's value from bytes SQLite holds as text or as a blob: the text, or, when they
 /// aren't valid UTF-8, the text with U+FFFD in place of what isn't, counted in `not_utf8`
 /// ([`Batch::not_utf8`], said by [`not_utf8_note`]).

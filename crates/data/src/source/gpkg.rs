@@ -944,7 +944,15 @@ impl GpkgSource {
 
     /// The key, the geometry and `fields`.
     fn select_list_of(&self, fields: &[Field]) -> String {
-        let mut cols = vec![self.pk.as_deref().map(quote).unwrap_or_else(|| "rowid".into()), self.geometry_sql()];
+        let id = match (&self.pk, self.row_order) {
+            (Some(pk), _) => quote(pk),
+            // An attribute table without one key column: its rowid, or, without rowids, its
+            // rows numbered as they are read, as the in-memory reader numbers them.
+            (None, RowOrder::Rowid(rowid)) if self.geom.is_none() => rowid.into(),
+            (None, RowOrder::Scan) if self.geom.is_none() => "row_number() OVER ()".into(),
+            (None, _) => "rowid".into(),
+        };
+        let mut cols = vec![id, self.geometry_sql()];
         cols.extend(fields.iter().map(|f| quote(&f.name)));
         cols.join(", ")
     }
@@ -1769,16 +1777,20 @@ struct Columns {
 fn read_columns(conn: &Connection, table: &str, geom: Option<&str>, view_key: Option<&str>) -> Result<Columns> {
     let mut read = Columns { pk: None, key_columns: 0, fields: Vec::new(), left_out: Vec::new() };
     let mut st = conn.prepare(&format!("PRAGMA table_info({})", quote(table))).map_err(err)?;
-    let cols = st
+    let cols: Vec<_> = st
         .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?.unwrap_or_default(), r.get::<_, i64>(5)?)))
-        .map_err(err)?;
-    for c in cols.filter_map(std::result::Result::ok) {
-        let (name, decl, is_pk) = c;
-        read.key_columns += usize::from(is_pk > 0);
+        .map_err(err)?
+        .filter_map(std::result::Result::ok)
+        .collect();
+    read.key_columns = cols.iter().filter(|c| c.2 > 0).count();
+    // A part of a longer key repeats, so it can't number an attribute table's rows.
+    let single_key = geom.is_some() || read.key_columns == 1;
+    for (name, decl, is_pk) in cols {
         if geom.is_some_and(|g| name.eq_ignore_ascii_case(g)) {
             continue;
         }
-        let key = view_key == Some(name.as_str()) || is_pk == 1 && read.pk.is_none() && decl.to_ascii_uppercase().contains("INT");
+        let key =
+            view_key == Some(name.as_str()) || single_key && is_pk == 1 && read.pk.is_none() && decl.to_ascii_uppercase().contains("INT");
         if key {
             read.pk = Some(name.clone());
             if geom.is_some() || name.eq_ignore_ascii_case("fid") {
@@ -2893,6 +2905,50 @@ mod tests {
         // Only a feature table is edited as a layer.
         let refused = edit::EditTable::open(&path, "owners").err().unwrap().to_string();
         assert!(refused.contains("no feature table 'owners'"), "{refused}");
+    }
+
+    #[test]
+    fn attribute_tables_keyed_by_several_columns_give_each_row_its_own_id() {
+        use super::*;
+        use crate::source::gpkg_mem::GpkgMemSource;
+        use crate::source::{Shared, materialize};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys.gpkg");
+        let ds = crate::Dataset::new("ours", GeometryType::None, vec![Field::new("name", FieldType::Text)]);
+        write(&ds, &path).unwrap();
+        let db = Connection::open(&path).unwrap();
+        // `fid` as part of a longer key is data, not the rows' numbers.
+        db.execute_batch(
+            "CREATE TABLE pairs (fid INTEGER, b TEXT, PRIMARY KEY (fid, b));
+             INSERT INTO pairs VALUES (1, 'x'), (1, 'y'), (2, 'x');
+             CREATE TABLE tight (a INTEGER, b INTEGER, PRIMARY KEY (a, b)) WITHOUT ROWID;
+             INSERT INTO tight VALUES (1, 1), (1, 2), (2, 1);
+             CREATE TABLE words (word TEXT PRIMARY KEY, n INTEGER) WITHOUT ROWID;
+             INSERT INTO words VALUES ('a', 1), ('b', 2), ('c', 3);
+             INSERT INTO gpkg_contents (table_name, data_type) VALUES ('pairs', 'attributes'), ('tight', 'attributes'), ('words', 'attributes');",
+        )
+        .unwrap();
+        drop(db);
+        let shared = || Shared(std::sync::Arc::new(std::fs::read(&path).unwrap()));
+        for (name, fields) in [("pairs", ["fid", "b"]), ("tight", ["a", "b"]), ("words", ["word", "n"])] {
+            let desktop = GpkgSource::open(&path, Some(name)).unwrap();
+            let memory = GpkgMemSource::open_shared(shared(), Some(name)).unwrap();
+            let sources: [&dyn FeatureSource; 2] = [&desktop, &memory];
+            let mut rows = Vec::new();
+            for source in sources {
+                assert_eq!(source.info().fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), fields, "{name}");
+                let (table, _) = materialize(source).unwrap();
+                let mut ids = table.features.iter().map(|f| f.id).collect::<Vec<_>>();
+                assert_eq!(ids.len(), 3, "{name}");
+                ids.sort_unstable();
+                ids.dedup();
+                assert_eq!(ids.len(), 3, "{name}: each row its own id");
+                let cells = (0..3).map(|r| (table.value(r, 0), table.value(r, 1))).collect::<Vec<_>>();
+                rows.push(format!("{cells:?}"));
+            }
+            assert_eq!(rows[0], rows[1], "{name}");
+        }
     }
 
     #[test]

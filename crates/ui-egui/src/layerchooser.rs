@@ -722,8 +722,8 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
 /// Copy into the project or link to the file (#2350), with what each means: a linked layer is
 /// read in place, so editing it or defining its projection asks for Load All Features first.
 /// While the question is unanswered for a file of several tables ([`Link::tables`]), and it starts
-/// at "Link to the file" for a rule that would link some table, the dialog says each table follows
-/// its own size (#2977).
+/// at "Link to the file" for a rule that would link some table, the dialog says each layer follows
+/// its own size (#2977); a standalone table is always copied.
 fn link_choice(ui: &mut egui::Ui, link: &mut Link, t: &Tokens) {
     let dim = |text: &str| egui::RichText::new(text.to_string()).color(t.text_dim);
     ui.add_enabled_ui(link.copy, |ui| {
@@ -741,7 +741,7 @@ fn link_choice(ui: &mut egui::Ui, link: &mut Link, t: &Tokens) {
     );
     if link.tables && link.rule && !link.answered {
         ui.add(
-            egui::Label::new(dim(tl!("Until you choose, each table follows its own size: large ones are linked, small ones copied.")))
+            egui::Label::new(dim(tl!("Until you choose, each layer follows its own size: large ones are linked, small ones copied.")))
                 .wrap(),
         );
     }
@@ -1201,13 +1201,13 @@ mod tests {
     }
 
     /// A GeoPackage whose question starts at "Link to the file" for a rule that links some table
-    /// says, until the user answers, that each table follows its own size (#2977), with the list of
+    /// says, until the user answers, that each layer follows its own size (#2977), with the list of
     /// tables or without it (Ask Which Layers to Add off); a file answered, one that copies all,
     /// and a file of one table say nothing of the kind.
     #[test]
-    fn a_link_question_says_each_table_follows_its_size_until_answered() {
+    fn a_link_question_says_each_layer_follows_its_size_until_answered() {
         use egui_kittest::kittest::Queryable;
-        const NOTE: &str = "Until you choose, each table follows its own size: large ones are linked, small ones copied.";
+        const NOTE: &str = "Until you choose, each layer follows its own size: large ones are linked, small ones copied.";
         // Whether the note is there before the answer and after a click on Link.
         let shown = |listing: Value, pick: bool| {
             let mut h = harness(RustGisApp::new(Session::new(Project::default())));

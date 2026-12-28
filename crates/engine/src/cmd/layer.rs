@@ -6336,7 +6336,8 @@ pub(crate) fn listed_layers(s: &mut Session, p: &Value) -> CmdResult {
                         layers.push(rt.table_name);
                     }
                 }
-                layers.extend(rustgis_data::source::gpkg::attribute_tables(Path::new(path)).map_err(err)?);
+                let tables = rustgis_data::source::gpkg::attribute_tables(Path::new(path)).map_err(err)?;
+                layers.extend(tables.into_iter().filter(|t| !rustgis_data::source::is_gpkg_style_table(t)));
                 layers.sort();
             }
             layers
@@ -6514,6 +6515,7 @@ pub(super) fn gpkg_whole_tables(path: &Path) -> rustgis_data::Result<WholeGpkg> 
     let mut features = rustgis_data::source::layers(path)?;
     let rasters = rustgis_data::raster::gpkg::list_tables(path)?;
     let mut tables = rustgis_data::source::gpkg::attribute_tables(path)?;
+    tables.retain(|t| !rustgis_data::source::is_gpkg_style_table(t));
     let all_count = features.len() + rasters.len() + tables.len();
     let total = (all_count > MAX_TABLES).then_some(all_count);
     let mut skipped = features.split_off(features.len().min(MAX_TABLES));
@@ -6747,6 +6749,7 @@ pub(super) fn read_gpkg_bytes(label: &str, bytes: &[u8], p: &Value, ahead: bool)
     } else {
         read.contents = upload.unsupported_table_counts().map_err(err)?;
         let rasters = upload.raster_tables().map_err(err)?;
+        let attributes: Vec<String> = attributes.into_iter().filter(|t| !rustgis_data::source::is_gpkg_style_table(t)).collect();
         // Desktop byte imports add the first feature table, then as many rasters and then
         // attribute tables as there is room for.
         let room = MAX_TABLES.saturating_sub(usize::from(!features.is_empty()));
@@ -7045,6 +7048,7 @@ fn add_source_prepared(
         (None, Origin::Bytes(name, bytes)) if rustgis_data::raster::is_gpkg_name(name) => {
             let mut all = source::gpkg_mem::layers(source::Shared(bytes.clone())).map_err(err)?;
             attribute_names = source::gpkg_mem::attribute_tables(source::Shared(bytes.clone())).map_err(err)?;
+            attribute_names.retain(|t| !source::is_gpkg_style_table(t));
             all.extend(attribute_names.iter().cloned());
             if all.len() > MAX_TABLES {
                 total = Some(all.len());
