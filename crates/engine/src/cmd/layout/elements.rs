@@ -1434,9 +1434,9 @@ fn same_place(a: &Coord, b: &Coord) -> bool {
 /// that `where` matches among those drawn (#5194): its parts in order, each starting where the
 /// last ended.
 ///
-/// Runs on the UI thread with the command, as a frame shaped by a layer's polygons reads them
-/// (`say_frame_shape`): one pass of the filter over the layer's rows, which looks at Cancel, and
-/// one feature copied, of at most [`MAX_SECTION_VERTICES`](rustgis_map::layout::MAX_SECTION_VERTICES).
+/// Runs on the UI thread with the command, which can't add the section without these vertices: one
+/// pass of the filter over the layer's rows, which looks at Cancel, and one feature copied, of at
+/// most [`MAX_SECTION_VERTICES`](rustgis_map::layout::MAX_SECTION_VERTICES).
 fn feature_path(p: &Value, frame: Option<(&Map, f64)>) -> Result<Vec<Coord>, String> {
     use rustgis_data::{Geometry, GeometryType};
     use rustgis_map::layout::MAX_SECTION_VERTICES;
@@ -1594,7 +1594,7 @@ pub(in crate::cmd::layout) fn say_section_not_drawn(s: &mut Session, li: usize, 
     let gaps = rustgis_render::layout::sections_not_drawn(l, &s.project.maps);
     let gap = gaps.into_iter().filter(|g| g.frame == frame && g.section == name).map(|g| (g, 1)).collect();
     if let Some(note) = rustgis_render::layout::sections_notice(&gap, 1) {
-        s.warn(note);
+        s.say_warning(note);
     }
 }
 
