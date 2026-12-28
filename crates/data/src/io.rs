@@ -8490,14 +8490,22 @@ pub const MAX_ZIP_LAYERS: usize = 32;
 /// Reads every feature and attribute table of a GeoPackage member inside a zip archive, up to
 /// `room` tables (feature tables first, excluding QGIS's `layer_styles`), bounding and charging
 /// each table against the zip read's remaining memory `budget`, and skipping any unreadable table
-/// or view with a notice while still reading the rest.
+/// or view with a notice while still reading the rest. With a `pick` ([`picks_layer`]) only the
+/// tables it picks are read, and the others are named in `unpicked`.
 fn read_zip_gpkg(
     leaf: &str,
     bytes: Vec<u8>,
     room: usize,
     budget: &mut usize,
     overflow: &mut Vec<String>,
+    pick: Option<&str>,
+    unpicked: &mut Vec<String>,
 ) -> Result<Vec<(Dataset, ReadReport)>> {
+    let mut picked = |mut tables: Vec<String>| {
+        let (read, named): (Vec<_>, Vec<_>) = tables.drain(..).partition(|t| pick.is_none_or(|want| picks_layer(t, want)));
+        unpicked.extend(named);
+        read
+    };
     let mut out = Vec::new();
     let mut feature_failures = Vec::new();
     let mut attr_failures = Vec::new();
@@ -8517,9 +8525,10 @@ fn read_zip_gpkg(
         let upload = crate::source::gpkg::GpkgUpload::new(&bytes)?;
         // Free the inflated member bytes before materializing its tables.
         drop(bytes);
-        let mut features = upload.feature_tables()?;
+        let mut features = picked(upload.feature_tables()?);
         let mut attributes = upload.attribute_tables()?;
         attributes.retain(|t| !crate::source::is_gpkg_style_table(t));
+        let mut attributes = picked(attributes);
         overflow.extend(features.split_off(features.len().min(room)));
         let attr_room = room.saturating_sub(features.len());
         overflow.extend(attributes.split_off(attributes.len().min(attr_room)));
@@ -8542,9 +8551,10 @@ fn read_zip_gpkg(
     {
         // Take ownership of the inflated bytes without making a second copy.
         let shared = crate::source::Shared(std::sync::Arc::new(bytes));
-        let mut features = crate::source::gpkg_mem::layers(shared.clone())?;
+        let mut features = picked(crate::source::gpkg_mem::layers(shared.clone())?);
         let mut attributes = crate::source::gpkg_mem::attribute_tables(shared.clone())?;
         attributes.retain(|t| !crate::source::is_gpkg_style_table(t));
+        let mut attributes = picked(attributes);
         overflow.extend(features.split_off(features.len().min(room)));
         let attr_room = room.saturating_sub(features.len());
         overflow.extend(attributes.split_off(attributes.len().min(attr_room)));
@@ -8577,7 +8587,8 @@ fn read_zip_gpkg(
             format!("{count} {kind} table(s) not added: {named}{more}")
         })
         .collect();
-    if out.is_empty() {
+    // Nothing picked here isn't a failure of this member.
+    if out.is_empty() && (!reasons.is_empty() || unpicked.is_empty()) {
         let why = if reasons.is_empty() { "no feature or attribute tables".to_string() } else { reasons.join("; ") };
         return Err(DataError::Format(format!("{leaf}: {why}")));
     }
@@ -9523,7 +9534,9 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
         } else if crate::raster::is_gpkg_name(leaf) {
             let room = MAX_ZIP_LAYERS.saturating_sub(held(&out));
             let mut overflow = Vec::new();
-            let result = read_zip_gpkg(leaf, b, room, budget, &mut overflow).map(plain);
+            let mut unpicked = Vec::new();
+            let result = read_zip_gpkg(leaf, b, room, budget, &mut overflow, pick, &mut unpicked).map(plain);
+            out.extend(unpicked.into_iter().map(|name| ZipLayerRead::Unpicked { name, notes: crate::loss::Notes::new() }));
             for name in overflow {
                 skipped.push(format!("{n}: {name} (past the {MAX_ZIP_LAYERS}-layer limit)"));
             }
@@ -18041,6 +18054,34 @@ mod tests {
             assert_eq!(clean.len(), 2);
             assert!(clean.iter().all(|(_, report)| report.messages.is_empty()));
         }
+    }
+
+    /// A named add reads only that table of a zipped GeoPackage, so the others can't take its
+    /// place in the layer limit or the memory budget.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_picked_zipped_geopackage_table_is_the_only_one_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.gpkg");
+        crate::source::gpkg::write(&Dataset::new("a", GeometryType::None, vec![]), &path).unwrap();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE b (fid INTEGER PRIMARY KEY);
+             INSERT INTO gpkg_contents (table_name, data_type) VALUES ('b', 'attributes');",
+        )
+        .unwrap();
+        drop(db);
+        let zip = crate::zip::write(&[("t.gpkg".into(), std::fs::read(&path).unwrap())]).unwrap();
+        let layers = read_zip_layers_picked("tables.zip", &zip, &CsvOptions::default(), None, "b").unwrap();
+        let (mut read, mut named) = (Vec::new(), Vec::new());
+        for layer in layers {
+            match layer {
+                ZipLayerRead::Whole(l) => read.push(l.dataset.name.clone()),
+                ZipLayerRead::Unpicked { name, .. } => named.push(name),
+                ZipLayerRead::Streamed(_) => panic!("a GeoPackage table is read whole"),
+            }
+        }
+        assert_eq!((read, named), (vec!["b".to_string()], vec!["a".to_string()]));
     }
 
     #[test]
