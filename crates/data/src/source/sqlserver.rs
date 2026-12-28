@@ -505,7 +505,9 @@ impl Conn {
     fn walk(&self, sql: &str, params: &[&str], idle: Duration, mut row: impl FnMut(Row) -> Result<()>) -> Result<()> {
         let secret = self.password.as_deref().unwrap_or("");
         // Tokio lets threads `block_on` one current-thread runtime at once, so a shared client's
-        // statements run beside this one.
+        // statements run beside this one. `open_on` doesn't check Cancel during sign-in (bounded
+        // by `connect_timeout`); `progress::check()` runs right after so no statement is sent if
+        // Cancel was pressed meanwhile.
         if let Ok((mut own, ..)) = open_on(&self.rt, &self.config, self.password.as_deref()) {
             crate::progress::check()?;
             return self.walk_on(&mut own, sql, params, idle, &mut row).map_err(|failed| {
@@ -1688,6 +1690,7 @@ mod tests {
 
     #[test]
     fn a_walk_connects_on_its_own_while_the_shared_client_is_busy() {
+        use std::io::Read;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let conn = Conn {
@@ -1704,19 +1707,32 @@ mod tests {
         std::thread::scope(|s| {
             // The closure's own, so a panic drops it and the walk isn't left connecting.
             let listener = listener;
-            let held = conn.client.lock().unwrap();
-            let walk =
-                std::thread::Builder::new().spawn_scoped(s, || conn.walk("SELECT 1", &[], Duration::from_secs(5), |_| Ok(()))).unwrap();
-            // Each connection is closed as it comes, which refuses it.
+            let conn = &conn;
+            // Drive `self.rt.block_on` on the shared client while it waits for the server to
+            // reply, proving the walk's own `open_on(&self.rt, ...)` runs concurrently rather
+            // than blocking behind the shared client's `block_on`.
+            let shared = std::thread::Builder::new().spawn_scoped(s, move || conn.query_within("SELECT 1", &[], 10)).unwrap();
+            let mut shared_stream =
+                super::super::client_pool::accepted_within(&listener, Duration::from_secs(10)).expect("shared client didn't connect");
+            // Wait until the shared client has sent TDS prelogin and is parked inside `rt.block_on`.
+            let mut prelogin = [0u8; 1];
+            let _ = shared_stream.read(&mut prelogin);
+
+            let walk = std::thread::Builder::new()
+                .spawn_scoped(s, move || conn.walk("SELECT 1", &[], Duration::from_secs(5), |_| Ok(())))
+                .unwrap();
+            // Each walk connection is closed as it comes, which refuses it.
             let next = || super::super::client_pool::accepted_within(&listener, Duration::from_secs(10)).map(drop).is_some();
             let own = next();
-            // Let go before anything can panic: the scope waits for the walk.
-            drop(held);
-            let shared = next();
+            // Unblock the shared client before anything can panic: the scope waits for both threads.
+            drop(shared_stream);
+            let shared_res = shared.join().unwrap();
+            let fallback = next();
             drop(listener);
             let walked = walk.join().unwrap();
             assert!(own, "the walk waited for the shared client without connecting on its own");
-            assert!(shared, "refused a client of its own, the walk didn't go on to the shared one");
+            assert!(fallback, "refused a client of its own, the walk didn't go on to the shared one");
+            assert!(shared_res.is_err());
             assert!(walked.is_err());
         });
     }
@@ -2251,7 +2267,10 @@ mod tests {
             let (mut ids, mut chunks) = (Vec::new(), 0);
             let batch = src
                 .visit_chunks(None, 64 * 1024, &mut |chunk| {
-                    // The walk has a client of its own: the connection reads beside it.
+                    // The walk has a client of its own: the connection reads beside it. Check
+                    // non-blockingly first so a fallback to the shared client fails instead of
+                    // deadlocking inside the callback.
+                    assert!(conn.client.try_lock().is_ok(), "{relation}: walk fell back to the shared client");
                     conn.query("SELECT 1", &[])?;
                     chunks += 1;
                     ids.extend(chunk.iter().map(|f| f.id));

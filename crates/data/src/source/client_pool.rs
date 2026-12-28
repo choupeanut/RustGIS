@@ -62,6 +62,12 @@ impl<C: Client> Pool<C> {
         self.most
     }
 
+    /// How many clients are currently leased or being connected.
+    #[cfg(test)]
+    pub(super) fn out(&self) -> usize {
+        self.lock().out
+    }
+
     /// The pool's own lock (a test holds it to show it isn't waited for).
     pub(super) fn lock(&self) -> MutexGuard<'_, Slots<C>> {
         self.slots.lock().unwrap_or_else(|e| e.into_inner())

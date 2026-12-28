@@ -547,12 +547,22 @@ impl Conn {
     /// `f` is told whether the walk's client is unencrypted.
     fn walk<T>(&self, mut f: impl FnMut(&mut postgres::Transaction<'_>, bool) -> Result<T>) -> Result<T> {
         if self.clients.most() == 1 {
+            // `open_client` is synchronous and doesn't check Cancel during sign-in:
+            // `connect_timeout` bounds TCP connect, not a silent peer that accepts and says
+            // nothing (which holds the read until the connection drops). `progress::check()` runs
+            // as soon as it returns so no statement is sent if Cancel was pressed meanwhile.
             let own = open_client(&self.reconnect_cfg(), &self.host_passwords, &self.tls, false)
                 .and_then(|(client, plain)| self.admit(plain).map(|()| (client, plain)));
-            // Cancel set while connecting: no statement is sent.
             crate::progress::check()?;
             if let Ok((mut client, plain)) = own {
-                return self.walk_on(&mut client, plain, &mut f).unwrap_or_else(|e| Err(self.redact(err(e))));
+                let expected = self.cached_server_identity();
+                match self.walk_on_own(&mut client, plain, expected.as_deref(), &mut f) {
+                    Ok(Some(r)) => return r,
+                    // Dedicated client reached a different backend or could not verify the cached
+                    // server identity: discard it and fall back to the pooled client.
+                    Ok(None) => {}
+                    Err(e) => return Err(self.redact(err(e))),
+                }
             }
         }
         let mut lease = self.lease()?;
@@ -592,6 +602,27 @@ impl Conn {
         let mut t = client.build_transaction().isolation_level(postgres::IsolationLevel::RepeatableRead).read_only(true).start()?;
         // A walk that failed is rolled back as `t` goes, before its client is let go.
         Ok(f(&mut t, plain).and_then(|r| t.commit().map(|()| r).map_err(|e| self.redact(err(e)))))
+    }
+
+    /// Runs `f` on a dedicated walk client in one read-only snapshot, verifying the client's
+    /// server identity inside the transaction when the connection has a cached identity. Returns
+    /// `Ok(None)` when the identity mismatches or cannot be established, so the caller can discard
+    /// the dedicated client and fall back to the pool.
+    fn walk_on_own<T>(
+        &self,
+        client: &mut postgres::Client,
+        plain: bool,
+        expected_server_id: Option<&str>,
+        f: &mut impl FnMut(&mut postgres::Transaction<'_>, bool) -> Result<T>,
+    ) -> std::result::Result<Option<Result<T>>, postgres::Error> {
+        let mut t = client.build_transaction().isolation_level(postgres::IsolationLevel::RepeatableRead).read_only(true).start()?;
+        if let Some(expected) = expected_server_id
+            && server_identity_on(&mut t).ok().flatten().as_deref() != Some(expected)
+        {
+            return Ok(None);
+        }
+        // A walk that failed is rolled back as `t` goes, before its client is let go.
+        Ok(Some(f(&mut t, plain).and_then(|r| t.commit().map(|()| r).map_err(|e| self.redact(err(e))))))
     }
 }
 
@@ -3961,10 +3992,15 @@ mod tests {
         }
 
         // A connection that saves has one client in its pool: its walk has another, and it reads
-        // beside the walk.
+        // beside the walk. Check non-blockingly first so a fallback to the sole pooled client
+        // fails instead of deadlocking inside the callback.
         let src = find_table(&writer, &name).unwrap_or_else(|e| panic!("{e}"));
         let src = PostgisSource::open(writer.clone(), src, None, None).unwrap_or_else(|e| panic!("{e}"));
-        src.visit_chunks(None, 64 * 1024, &mut |_| writer.with(|c| c.batch_execute("SELECT 1"))).unwrap_or_else(|e| panic!("{e}"));
+        src.visit_chunks(None, 64 * 1024, &mut |_| {
+            assert_eq!(writer.clients.out(), 0, "walk fell back to the pool's sole client");
+            writer.with(|c| c.batch_execute("SELECT 1"))
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
 
         // Walked whole, then cancelled after its first rows, which stops the walk there and the
         // statement on the server.
@@ -5462,6 +5498,152 @@ mod tests {
             assert!(session.contains("SET default_transaction_read_only = on"), "{session}");
             assert!(pooled, "refused a client of its own, the walk didn't go on to the pool's");
             assert!(walked.is_err());
+        });
+    }
+
+    /// Writes a PostgreSQL wire message with type `tag` and `body`.
+    fn pg_msg(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(5 + body.len());
+        out.push(tag);
+        out.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// Reads the next PostgreSQL frontend message `(tag, payload)` from `stream`.
+    fn pg_read_msg(stream: &mut std::net::TcpStream) -> Option<(u8, Vec<u8>)> {
+        use std::io::Read;
+        let mut hdr = [0u8; 5];
+        stream.read_exact(&mut hdr).ok()?;
+        let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+        let mut body = vec![0u8; len.saturating_sub(4)];
+        stream.read_exact(&mut body).ok()?;
+        Some((hdr[0], body))
+    }
+
+    /// Serves a fake PostgreSQL session that answers session setup, transactions,
+    /// `pg_control_system()` with `(sys_id, db_name)`, and extended-query cleanup.
+    fn serve_pg_identity(stream: &mut std::net::TcpStream, sys_id: &str, db_name: &str) {
+        use std::io::Write;
+        read_startup(stream);
+        let _ = stream.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 0, b'Z', 0, 0, 0, 5, b'I']);
+        let mut in_tx = false;
+        while let Some((tag, body)) = pg_read_msg(stream) {
+            match tag {
+                b'Q' => {
+                    let sql = String::from_utf8_lossy(&body);
+                    let reply = if sql.contains("START TRANSACTION") || sql.contains("BEGIN") {
+                        in_tx = true;
+                        b"START TRANSACTION\0".as_slice()
+                    } else if sql.contains("COMMIT") {
+                        in_tx = false;
+                        b"COMMIT\0".as_slice()
+                    } else if sql.contains("ROLLBACK") {
+                        in_tx = false;
+                        b"ROLLBACK\0".as_slice()
+                    } else {
+                        b"SET\0".as_slice()
+                    };
+                    let mut out = pg_msg(b'C', reply);
+                    out.extend_from_slice(&pg_msg(b'Z', &[if in_tx { b'T' } else { b'I' }]));
+                    let _ = stream.write_all(&out);
+                }
+                b'P' => {
+                    let _ = stream.write_all(&pg_msg(b'1', &[]));
+                }
+                b'D' => {
+                    let mut row_desc = 2u16.to_be_bytes().to_vec();
+                    for name in [b"system_identifier\0".as_slice(), b"current_database\0".as_slice()] {
+                        row_desc.extend_from_slice(name);
+                        row_desc.extend_from_slice(&0u32.to_be_bytes()); // table oid
+                        row_desc.extend_from_slice(&0u16.to_be_bytes()); // column attr
+                        row_desc.extend_from_slice(&25u32.to_be_bytes()); // TEXT oid
+                        row_desc.extend_from_slice(&(-1i16).to_be_bytes()); // typlen
+                        row_desc.extend_from_slice(&(-1i32).to_be_bytes()); // typmod
+                        row_desc.extend_from_slice(&0u16.to_be_bytes()); // text format
+                    }
+                    let mut out = pg_msg(b't', &0u16.to_be_bytes());
+                    out.extend_from_slice(&pg_msg(b'T', &row_desc));
+                    let _ = stream.write_all(&out);
+                }
+                b'B' => {
+                    let _ = stream.write_all(&pg_msg(b'2', &[]));
+                }
+                b'E' => {
+                    let mut row = 2u16.to_be_bytes().to_vec();
+                    for val in [sys_id.as_bytes(), db_name.as_bytes()] {
+                        row.extend_from_slice(&(val.len() as i32).to_be_bytes());
+                        row.extend_from_slice(val);
+                    }
+                    let mut out = pg_msg(b'D', &row);
+                    out.extend_from_slice(&pg_msg(b'C', b"SELECT 1\0"));
+                    let _ = stream.write_all(&out);
+                }
+                b'C' => {
+                    let _ = stream.write_all(&pg_msg(b'3', &[]));
+                }
+                b'S' => {
+                    let _ = stream.write_all(&pg_msg(b'Z', &[if in_tx { b'T' } else { b'I' }]));
+                }
+                b'X' => break,
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn a_walk_client_on_another_server_falls_back_to_the_pool() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (cfg, tls) = config(&format!("host=127.0.0.1 port={port} user=me dbname=gis sslmode=disable connect_timeout=5")).unwrap();
+        let conn = Conn::new(cfg, tls, true, true, None);
+        *conn.server_id.lock().unwrap() = Some(Some("111:gis".into()));
+
+        // Mismatch: dedicated client lands on cluster 222 while cached identity is 111.
+        // The walk must not invoke `f` on cluster 222 and must fall back to the pool.
+        let called = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            let listener = &listener;
+            let conn = &conn;
+            let called = &called;
+            let server = std::thread::Builder::new()
+                .spawn_scoped(s, move || {
+                    let mut own = super::super::client_pool::accepted_within(listener, Duration::from_secs(10)).unwrap();
+                    serve_pg_identity(&mut own, "222", "gis");
+                    drop(own);
+                    // Fallback pooled client connects next; refuse it to confirm fallback happened.
+                    super::super::client_pool::accepted_within(listener, Duration::from_secs(10)).map(drop).is_some()
+                })
+                .unwrap();
+            let res = conn.walk(|_, _| {
+                called.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            });
+            assert!(server.join().unwrap(), "mismatched dedicated client did not fall back to the pool");
+            assert_eq!(called.load(Ordering::SeqCst), 0, "callback must not run on a mismatched server");
+            assert!(res.is_err());
+        });
+
+        // Match: dedicated client reports 111:gis and runs `f` without touching the pool.
+        std::thread::scope(|s| {
+            let listener = &listener;
+            let conn = &conn;
+            let called = &called;
+            let server = std::thread::Builder::new()
+                .spawn_scoped(s, move || {
+                    let mut own = super::super::client_pool::accepted_within(listener, Duration::from_secs(10)).unwrap();
+                    serve_pg_identity(&mut own, "111", "gis");
+                    drop(own);
+                })
+                .unwrap();
+            let res = conn.walk(|_, _| {
+                called.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            });
+            server.join().unwrap();
+            assert!(res.is_ok(), "{res:?}");
+            assert_eq!(called.load(Ordering::SeqCst), 1);
+            assert_eq!(conn.clients.out(), 0);
         });
     }
 

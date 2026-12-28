@@ -215,6 +215,12 @@ impl Server {
     }
 }
 
+/// The shared client, and whether it was opened without TLS.
+struct SharedClient {
+    conn: mysql::Conn,
+    plain: bool,
+}
+
 /// A connection to a server, shared by every layer read from it. Its statements run one at a
 /// time: a slow read holds up the other layers of that server until it ends or times out. A walk
 /// has a client of its own ([`Conn::walk`]).
@@ -225,7 +231,7 @@ pub struct Conn {
     /// Whether the connection isn't encrypted (`DISABLED`, or `PREFERRED` when the server offered
     /// no TLS).
     plain: std::sync::atomic::AtomicBool,
-    client: Mutex<Option<mysql::Conn>>,
+    client: Mutex<Option<SharedClient>>,
 }
 
 fn err(e: mysql::Error) -> DataError {
@@ -288,7 +294,7 @@ impl Conn {
     /// A new client in place of one that dropped. An encrypted `Prefer` session reconnects as
     /// `Require`, so the driver never falls back to sending the password or session statements
     /// in cleartext; whether it is encrypted is kept for the next one.
-    fn reopen(&self) -> Result<mysql::Conn> {
+    fn reopen(&self) -> Result<(mysql::Conn, bool)> {
         let ((client, _), plain) = open_client(&self.reconnect_cfg(), self.password.as_deref())?;
         if !plain {
             // Never back to unencrypted, so clients opened at once can't undo it.
@@ -298,7 +304,7 @@ impl Conn {
                 "the server no longer offers TLS: connect again with Home › Add › Add Data › Database… to accept that".into(),
             ));
         }
-        Ok(client)
+        Ok((client, plain))
     }
 
     /// Runs `f` with the client, connecting again when the connection dropped: a drop shows only
@@ -306,10 +312,16 @@ impl Conn {
     fn with<T>(&self, mut f: impl FnMut(&mut mysql::Conn) -> std::result::Result<T, mysql::Error>) -> Result<T> {
         let mut guard = self.client.lock().unwrap_or_else(|e| e.into_inner());
         for attempt in 0..2 {
-            if guard.is_none() {
-                *guard = Some(self.reopen()?);
+            // A shared client opened in cleartext is retired once another client upgraded this
+            // connection to TLS, so later reads don't reuse plaintext while `is_plain()` is false.
+            if guard.as_ref().is_some_and(|c| c.plain && !self.is_plain()) {
+                *guard = None;
             }
-            let client = guard.as_mut().ok_or_else(|| DataError::Format("not connected".into()))?;
+            if guard.is_none() {
+                let (conn, plain) = self.reopen()?;
+                *guard = Some(SharedClient { conn, plain });
+            }
+            let client = &mut guard.as_mut().ok_or_else(|| DataError::Format("not connected".into()))?.conn;
             match f(client) {
                 Ok(v) => return Ok(v),
                 Err(e) if attempt == 0 && dropped(&e) => *guard = None,
@@ -334,20 +346,23 @@ impl Conn {
     /// connecting again.
     fn walk<T>(&self, f: impl FnOnce(&mut mysql::Conn) -> Result<T>) -> Result<T> {
         let redact = |e: DataError| e.redact_secret(self.password.as_deref().unwrap_or(""));
-        if let Ok(mut own) = self.reopen() {
-            // Cancel set while connecting: no statement is sent.
+        // `reopen()` is synchronous and doesn't check Cancel during sign-in (`connect_timeout`
+        // bounds TCP connect; a silent peer holds the read up to the 150 s read timeout).
+        // `progress::check()` runs right after so no statement is sent if Cancel was pressed.
+        if let Ok((mut own, _)) = self.reopen() {
             crate::progress::check()?;
             return f(&mut own).map_err(redact);
         }
         crate::progress::check()?;
         let mut guard = self.client.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.as_mut().is_some_and(|c| c.ping().is_err()) {
+        if guard.as_ref().is_some_and(|c| c.plain && !self.is_plain()) || guard.as_mut().is_some_and(|c| c.conn.ping().is_err()) {
             *guard = None;
         }
         if guard.is_none() {
-            *guard = Some(self.reopen()?);
+            let (conn, plain) = self.reopen()?;
+            *guard = Some(SharedClient { conn, plain });
         }
-        let client = guard.as_mut().ok_or_else(|| DataError::Format("not connected".into()))?;
+        let client = &mut guard.as_mut().ok_or_else(|| DataError::Format("not connected".into()))?.conn;
         let r = f(client).map_err(redact);
         if r.is_err() {
             *guard = None;
@@ -359,10 +374,10 @@ impl Conn {
     /// user may run), from a connection of its own, opened for it and closed after, the
     /// connection's connect timeout bounding each step (connecting, and the server's answer).
     /// When none opens (the server at its connection limit, say), the shared client sends it, if
-    /// it is open and no statement holds it, waiting for the answer as for any statement. Returns
-    /// true if the kill succeeded, so a walk lets go of its result after it, and the rest of that
-    /// result reads only until the statement stops. Otherwise nothing is stopped: that result is
-    /// read to its end before the walk returns.
+    /// it is open and no statement holds it, waiting for the answer as for any statement (up to
+    /// the 150 s read timeout). Returns true if the kill succeeded, so a walk lets go of its
+    /// result after it, and the rest of that result reads only until the statement stops.
+    /// Otherwise nothing is stopped: that result is read to its end before the walk returns.
     fn kill_query(&self, id: u32) -> bool {
         let cfg = self.reconnect_cfg();
         let kill = format!("KILL QUERY {id}");
@@ -375,8 +390,13 @@ impl Conn {
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return false,
         };
+        if guard.as_ref().is_some_and(|c| c.plain && !self.is_plain()) {
+            // Don't send a query over a plaintext shared client once the connection upgraded to TLS.
+            *guard = None;
+            return false;
+        }
         let Some(shared) = guard.as_mut() else { return false };
-        let sent = shared.query_drop(kill);
+        let sent = shared.conn.query_drop(kill);
         // As in `with`: a client left in an unknown state is let go.
         if sent.as_ref().is_err_and(broken) {
             *guard = None;
@@ -536,7 +556,7 @@ pub fn connect(address: &str, ask: bool) -> Result<Arc<Conn>> {
         password: password.clone(),
         server,
         plain: std::sync::atomic::AtomicBool::new(plain),
-        client: Mutex::new(Some(client)),
+        client: Mutex::new(Some(SharedClient { conn: client, plain })),
     });
     let mut live = live().lock().unwrap_or_else(|e| e.into_inner());
     Ok(finish_live(&mut live, address, password, conn))
@@ -1617,13 +1637,56 @@ mod tests {
             password: None,
             server: Server::from_version("8.4.11"),
             plain: std::sync::atomic::AtomicBool::new(true),
-            client: Mutex::new(Some(client)),
+            client: Mutex::new(Some(SharedClient { conn: client, plain: true })),
         };
         assert!(conn.kill_query(7), "no kill was sent");
         assert_eq!(server.join().unwrap(), b"\x03KILL QUERY 7");
         // Busy, the shared client is left alone (and nothing listens for a kill's own).
         let _held = conn.client.lock().unwrap();
         assert!(!conn.kill_query(7));
+    }
+
+    #[test]
+    fn a_plaintext_shared_client_is_dropped_after_tls_upgrade() {
+        let open_plain = || {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::Builder::new()
+                .spawn(move || {
+                    let mut shared = super::super::client_pool::accepted_within(&listener, Duration::from_secs(10)).unwrap();
+                    // Stop listening immediately so any TLS reconnect gets ECONNREFUSED without waiting.
+                    drop(listener);
+                    sign_in(&mut shared);
+                    let mut rest = Vec::new();
+                    let _ = std::io::Read::read_to_end(&mut shared, &mut rest);
+                    rest
+                })
+                .unwrap();
+            let plain_cfg = config(&format!("mysql://me@127.0.0.1:{port}/gis?ssl-mode=DISABLED&connect-timeout=5")).unwrap();
+            let (client, plain) = connect_tls(&plain_cfg, None, Duration::from_secs(10)).unwrap();
+            assert!(plain);
+            let pref_cfg = config(&format!("mysql://me@127.0.0.1:{port}/gis?ssl-mode=PREFERRED&connect-timeout=5")).unwrap();
+            let conn = Conn {
+                config: pref_cfg,
+                password: None,
+                server: Server::from_version("8.4.11"),
+                plain: std::sync::atomic::AtomicBool::new(false),
+                client: Mutex::new(Some(SharedClient { conn: client, plain: true })),
+            };
+            (conn, server)
+        };
+        // Neither `kill_query` nor `with` may reuse a plaintext shared client once `plain` is false.
+        let (conn, server) = open_plain();
+        assert!(!conn.kill_query(7), "kill_query must not reuse a plaintext shared client after TLS upgrade");
+        assert!(conn.client.lock().unwrap().is_none(), "stale plaintext shared client should be dropped by kill_query");
+        let sent = server.join().unwrap();
+        assert!(sent.is_empty() || sent == [1, 0, 0, 0, 1], "unexpected packets on retired plaintext client: {sent:?}");
+
+        let (conn, server) = open_plain();
+        assert!(conn.with(|c| c.query_drop("SELECT 1")).is_err());
+        assert!(conn.client.lock().unwrap().is_none(), "stale plaintext shared client should be dropped by with");
+        let sent = server.join().unwrap();
+        assert!(sent.is_empty() || sent == [1, 0, 0, 0, 1], "unexpected packets on retired plaintext client: {sent:?}");
     }
 
     #[test]
@@ -1968,7 +2031,10 @@ mod tests {
             let (mut ids, mut chunks) = (Vec::new(), 0);
             let batch = src
                 .visit_chunks(None, 64 * 1024, &mut |chunk| {
-                    // The walk has a client of its own: the connection reads beside it.
+                    // The walk has a client of its own: the connection reads beside it. Check
+                    // non-blockingly first so a fallback to the shared client fails instead of
+                    // deadlocking inside the callback.
+                    assert!(conn.client.try_lock().is_ok(), "{relation}: walk fell back to the shared client");
                     conn.with(|c| c.query_drop("SELECT 1"))?;
                     chunks += 1;
                     ids.extend(chunk.iter().map(|f| f.id));
