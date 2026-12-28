@@ -305,11 +305,17 @@ impl GpkgMemSource {
         let mut field_cols = Vec::new();
         // The columns with no field type (BLOB), which reading leaves out.
         let mut left_out = Vec::new();
+        // Nor are the values the file computes rather than stores.
+        let mut generated = Vec::new();
         for (i, c) in table.columns.iter().enumerate() {
             // An attribute table's key, which others join to, is a field unless it is named `fid`.
             let id_alone =
                 if geom_col.is_some() { Some(i) == table.rowid_column } else { Some(i) == id_col && c.name.eq_ignore_ascii_case("fid") };
             if Some(i) == geom_col || id_alone {
+                continue;
+            }
+            if c.generated {
+                generated.push((c.name.clone(), "generated".to_string()));
                 continue;
             }
             match super::gpkg_blob::field_type(&c.decl) {
@@ -368,6 +374,7 @@ impl GpkgMemSource {
             &left_out,
             ["of a type RustGIS has no field for was left out", "of types RustGIS has no field for were left out"],
         );
+        info.note_columns(&generated, super::GENERATED_LEFT_OUT);
         let mut src = GpkgMemSource { info, db, table, geom_col, id_col, number_rows, field_cols, reproject };
         if src.geom_col.is_none() {
             return Ok(src);
@@ -561,8 +568,19 @@ impl FeatureSource for GpkgMemSource {
                 };
                 infinite_zm += u64::from(infinite);
                 // Integer keys, negative ones too, map to distinct ids.
+                let id = match self.row_id(row_key, r) {
+                    Ok(Some(id)) => id,
+                    Ok(None) => {
+                        skipped += 1;
+                        return ControlFlow::Continue(());
+                    }
+                    Err(e) => {
+                        failed = Some(e);
+                        return ControlFlow::Break(());
+                    }
+                };
                 let attrs = self.attrs(r, &mut unread_dates, &mut rounded_dates, &mut not_utf8);
-                sample.keep((Feature::with_shape(rowid as u64, Some(shape), attrs), part));
+                sample.keep((Feature::with_shape(id, Some(shape), attrs), part));
                 ControlFlow::Continue(())
             })
             .map_err(err)?;

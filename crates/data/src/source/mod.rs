@@ -465,6 +465,9 @@ pub(crate) fn number_text(
 /// standard requires, so [`not_utf8_note`] says why without a `.cpg` to point to.
 pub const GEOPACKAGE_TEXT: &str = "UTF-8 (GeoPackage)";
 
+/// What a GeoPackage reader says of its generated columns ([`SourceInfo::note_columns`]).
+const GENERATED_LEFT_OUT: [&str; 2] = ["the file computes was left out", "the file computes were left out"];
+
 /// The [`SourceInfo::format`] of a GeoPackage attribute table or view: rows without geometry, read
 /// whole as a standalone table.
 pub const GPKG_TABLE_FORMAT: &str = "GeoPackage table";

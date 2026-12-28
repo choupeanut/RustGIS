@@ -1010,6 +1010,13 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
             Expect::Classified(LossCode::DroppedFeature, "Requirement 150"),
         ),
         case(
+            "GeoPackage: a generated column",
+            "a.gpkg",
+            gpkg_generated(fixture_dir, false),
+            gpkg_generated(fixture_dir, true),
+            Expect::Classified(LossCode::DroppedColumn, "twice (generated)"),
+        ),
+        case(
             "GeoPackage: the undefined Cartesian system",
             "a.gpkg",
             gpkg_in(fixture_dir, 4326),
@@ -1213,6 +1220,19 @@ fn gpkg_view(dir: &std::path::Path, bad_view: bool) -> Vec<u8> {
              INSERT INTO gpkg_geometry_columns VALUES ('Bad', 'geom', 'POINT', 4326, 0, 0);",
         )
         .unwrap();
+        c.close().unwrap();
+    }
+    std::fs::read(path).unwrap()
+}
+
+/// A GeoPackage of one feature table; with `generated`, one of its columns is computed.
+fn gpkg_generated(dir: &std::path::Path, generated: bool) -> Vec<u8> {
+    std::fs::create_dir_all(dir).unwrap();
+    let path = dir.join(if generated { "generated.gpkg" } else { "stored.gpkg" });
+    rustgis_engine::data::source::gpkg::write(&rows(true), &path).unwrap();
+    if generated {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch("ALTER TABLE a ADD COLUMN twice INTEGER AS (fid * 2) VIRTUAL;").unwrap();
         c.close().unwrap();
     }
     std::fs::read(path).unwrap()

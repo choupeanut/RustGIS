@@ -124,6 +124,7 @@ const TABLE: &[(&str, &str, Does, Check)] = &[
         Cases(&["GeoPackage: an attribute view that can't be read"]),
     ),
     ("GeoPackage", "BLOB columns", Loses(DroppedColumn), Gdal(&["GeoPackage: a BLOB column"])),
+    ("GeoPackage", "generated columns", Loses(DroppedColumn), Cases(&["GeoPackage: a generated column"])),
     ("GeoPackage", "dates that aren't dates", Loses(DroppedValue), Gdal(&["GeoPackage: a date that isn't one"])),
     ("GeoPackage", "date-times past the microsecond", Loses(ChangedRounded), Gdal(&["GeoPackage: a date-time past the microsecond"])),
     ("GeoPackage", "text that isn't UTF-8", Loses(ChangedEncoding), Gdal(&["GeoPackage: text that isn't UTF-8"])),
