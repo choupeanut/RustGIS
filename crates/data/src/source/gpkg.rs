@@ -942,6 +942,15 @@ impl GpkgSource {
         self.geom.as_deref().map_or_else(|| "NULL".into(), quote)
     }
 
+    /// The table as a `FROM` names it. Rows numbered as they are read come in the order of the
+    /// table itself (its primary key), as the in-memory reader numbers them, never in that of an
+    /// index covering the columns.
+    fn table_ref(&self) -> String {
+        let numbered = self.geom.is_none() && self.pk.is_none() && matches!(self.row_order, RowOrder::Scan);
+        let hint = if numbered { " NOT INDEXED" } else { "" };
+        format!("{}{hint}", quote(&self.table))
+    }
+
     /// The key, the geometry and `fields`.
     fn select_list_of(&self, fields: &[Field]) -> String {
         let id = match (&self.pk, self.row_order) {
@@ -1193,7 +1202,7 @@ impl FeatureSource for GpkgSource {
             }
             _ => {
                 // A scan: the envelope in each geometry's header tests the extent before decoding.
-                let sql = format!("SELECT {} FROM {}{}", self.select_list(), quote(&self.table), self.order_by());
+                let sql = format!("SELECT {} FROM {}{}", self.select_list(), self.table_ref(), self.order_by());
                 let mut st = conn.prepare(&sql).map_err(err)?;
                 let mut rows = st.query([]).map_err(err)?;
                 // A whole read knows its count, unless the file's own; an extent, bounded natively
@@ -1462,7 +1471,7 @@ impl GpkgSource {
                 if guarded { block(names.saturating_mul(7).saturating_add(width.saturating_add(2).saturating_mul(320))) } else { 0 };
             check(cache_bytes.saturating_add(counts).saturating_add(sql_bytes).saturating_add(guard_bytes))?;
         }
-        let mut sql = format!("SELECT {} FROM {}", self.select_list_of(fields), quote(&self.table));
+        let mut sql = format!("SELECT {} FROM {}", self.select_list_of(fields), self.table_ref());
         let (keys, bounds) = scope.keys.filter(self.split_key().as_deref())?;
         sql.push_str(&keys);
         let mut row_bound = 0;
@@ -2926,12 +2935,17 @@ mod tests {
              INSERT INTO tight VALUES (1, 1), (1, 2), (2, 1);
              CREATE TABLE words (word TEXT PRIMARY KEY, n INTEGER) WITHOUT ROWID;
              INSERT INTO words VALUES ('a', 1), ('b', 2), ('c', 3);
-             INSERT INTO gpkg_contents (table_name, data_type) VALUES ('pairs', 'attributes'), ('tight', 'attributes'), ('words', 'attributes');",
+             -- An index covering every column gives another order than the key's.
+             CREATE TABLE indexed (k TEXT PRIMARY KEY, n INTEGER) WITHOUT ROWID;
+             CREATE INDEX indexed_n ON indexed (n);
+             INSERT INTO indexed VALUES ('a', 3), ('b', 2), ('c', 1);
+             INSERT INTO gpkg_contents (table_name, data_type) VALUES
+                 ('pairs', 'attributes'), ('tight', 'attributes'), ('words', 'attributes'), ('indexed', 'attributes');",
         )
         .unwrap();
         drop(db);
         let shared = || Shared(std::sync::Arc::new(std::fs::read(&path).unwrap()));
-        for (name, fields) in [("pairs", ["fid", "b"]), ("tight", ["a", "b"]), ("words", ["word", "n"])] {
+        for (name, fields) in [("pairs", ["fid", "b"]), ("tight", ["a", "b"]), ("words", ["word", "n"]), ("indexed", ["k", "n"])] {
             let desktop = GpkgSource::open(&path, Some(name)).unwrap();
             let memory = GpkgMemSource::open_shared(shared(), Some(name)).unwrap();
             let sources: [&dyn FeatureSource; 2] = [&desktop, &memory];
@@ -2940,12 +2954,13 @@ mod tests {
                 assert_eq!(source.info().fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), fields, "{name}");
                 let (table, _) = materialize(source).unwrap();
                 let mut ids = table.features.iter().map(|f| f.id).collect::<Vec<_>>();
+                let numbered = ids.clone();
                 assert_eq!(ids.len(), 3, "{name}");
                 ids.sort_unstable();
                 ids.dedup();
                 assert_eq!(ids.len(), 3, "{name}: each row its own id");
                 let cells = (0..3).map(|r| (table.value(r, 0), table.value(r, 1))).collect::<Vec<_>>();
-                rows.push(format!("{cells:?}"));
+                rows.push(format!("{numbered:?} {cells:?}"));
             }
             assert_eq!(rows[0], rows[1], "{name}");
         }

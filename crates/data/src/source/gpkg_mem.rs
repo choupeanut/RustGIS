@@ -297,11 +297,17 @@ impl GpkgMemSource {
         } else {
             // A WITHOUT ROWID table is stored as an index, which only a scan counts.
             let mut rows = 0u64;
+            let mut cancelled = Ok(());
             db.rows(&table, |_, _| {
+                cancelled = crate::progress::check();
+                if cancelled.is_err() {
+                    return ControlFlow::Break(());
+                }
                 rows = rows.saturating_add(1);
                 ControlFlow::Continue(())
             })
             .map_err(err)?;
+            cancelled?;
             rows
         };
         let geom_type = geometry.map(|(_, declared)| declared).unwrap_or_default();
