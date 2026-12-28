@@ -2123,27 +2123,36 @@ pub(crate) fn model_changed_error(prepared: Option<&PreparedModel>, live: Option
 const SCRIPT_AHEAD: &str = "script.run";
 
 #[cfg(not(target_arch = "wasm32"))]
-/// `command` (`model.run` or `script.run`) run on a copy of the session, made on a thread of its
-/// own: it records what each tool it runs read and made, for the command to take instead of
-/// running them again, so what the run adds, says, logs and puts in Undo is the same as when it
-/// runs here. It stops at a tool that writes files, a plugin's or GeoLibre's, and at a script's
-/// line that may reach outside the session ([`runs_on_a_copy`]): from there the run here runs
-/// them as it always has. What it says and how it ends are the run here's to say.
+/// `command` (`model.run`, `script.run`, `task.run` or `notebook.run`) run on a copy of the
+/// session, made on a thread of its own: it records what each tool it runs read and made, for the
+/// command to take instead of running them again, so what the run adds, says, logs and puts in
+/// Undo is the same as when it runs here. It stops at a tool that writes files, a plugin's or
+/// GeoLibre's, and at a script's line, task's step or notebook's line that may reach outside the
+/// session ([`runs_on_a_copy`]): from there the run here runs them as it always has. What it says
+/// and how it ends are the run here's to say.
 pub(crate) fn ahead_on_copy(s: &Session, command: &'static str, p: &Value) -> super::reads::ReadWork {
     ahead_on_copy_with_sql(s, command, p, Vec::new())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-/// Like [`ahead_on_copy`], also preparing `trailing_sql` (`layer.addSql` lines appearing past the
-/// script's copy-ahead prefix and before any external-file step, #4846).
-fn ahead_on_copy_with_sql(
+/// Like [`ahead_on_copy`], also preparing `trailing_sql` (`layer.addSql` lines or task steps
+/// appearing past the copy-ahead prefix and before any external-file step, #4846).
+pub(crate) fn ahead_on_copy_with_sql(
     s: &Session,
     command: &'static str,
     p: &Value,
     trailing_sql: Vec<(usize, super::layer::SqlSpec)>,
 ) -> super::reads::ReadWork {
-    let name = if command == SCRIPT_AHEAD { "Run Script" } else { "Run Model" };
+    let name = match command {
+        SCRIPT_AHEAD => "Run Script",
+        "task.run" => "Run Task",
+        "notebook.run" => "Run Cells",
+        _ => "Run Model",
+    };
     let (project, trusted) = (s.project.clone(), s.trusted_models.clone());
+    // A task or notebook of the user's own stays one on the copy.
+    let (trusted_tasks, trusted_notebooks) = (s.trusted_tasks.clone(), s.trusted_notebooks.clone());
+    let item = item_snapshot(s, command, p);
     let readers = s.undo_memory.readers();
     let retained = readers.retain(crate::undo_memory::allocations(&project));
     // The copy takes and keeps the session's whole reads: a model's tools read a layer once.
@@ -2165,6 +2174,8 @@ fn ahead_on_copy_with_sql(
         let mut copy = Session::new(project);
         copy.requests_into = Some(requests);
         copy.trusted_models = trusted;
+        copy.trusted_tasks = trusted_tasks;
+        copy.trusted_notebooks = trusted_notebooks;
         copy.set_extensions(extensions);
         copy.view_size = view_size;
         // A zoom to one point on the copy goes where it goes here (Settings › Zoom › Point Scale).
@@ -2193,6 +2204,7 @@ fn ahead_on_copy_with_sql(
             let prefix = copy.run(command, &p);
             let mut ran = super::gp::ran_ahead(&mut copy);
             ran.retained = Some(retained);
+            ran.item = item;
             // Only prepare trailing SQL when the copy prefix finished cleanly or stopped at the
             // first non-copy line (`NOT_AHEAD`), never after an earlier prefix error (#4846).
             let prefix_reached_tail = match &prefix {
@@ -2205,6 +2217,20 @@ fn ahead_on_copy_with_sql(
             ran
         })
     })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// The task or notebook `command` runs with `p`, by name, and what it runs: compared when a run
+/// ahead lands. `None` for another command, or an item that isn't there (the run says so).
+pub(crate) fn item_snapshot(s: &Session, command: &str, p: &Value) -> Option<(String, Value)> {
+    let kind = match command {
+        "task.run" => "task",
+        "notebook.run" => "notebook",
+        _ => return None,
+    };
+    let name = s.item_name(kind, p).ok()?;
+    let content = s.item_content(kind, &name)?;
+    Some((name, content))
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -2437,7 +2463,7 @@ fn check_prepared_prefix(s: &Session, lines: &[(usize, String, Value)]) -> Resul
 #[cfg(not(target_arch = "wasm32"))]
 /// Whether a script line can run on a copy of the session ([`ahead_on_copy`]).
 /// The first line ineligible for the copy runs on the live session.
-fn runs_on_a_copy(s: &Session, id: &str, params: &Value) -> bool {
+pub(crate) fn runs_on_a_copy(s: &Session, id: &str, params: &Value) -> bool {
     if super::edit::table_edit_in_background(id).is_some() {
         return params.get("table").is_some_and(|t| !t.is_null()) && params.get("layer").is_none_or(Value::is_null);
     }
@@ -2701,9 +2727,12 @@ fn run_script_here(s: &mut Session, p: &Value, prepared: bool, asked: bool) -> C
             ))
         })?;
         // On a copy of the session ([`ahead_on_copy`]): from a line that may reach outside it,
-        // the run here runs the rest.
+        // the run here runs the rest. A notebook's cell can't write a table, and the run here
+        // takes no record of the try.
         #[cfg(not(target_arch = "wasm32"))]
-        if matches!(s.tools_ahead, Some(super::gp::Ahead::Recording(_))) && !runs_on_a_copy(s, &id, &params) {
+        if matches!(s.tools_ahead, Some(super::gp::Ahead::Recording(_)))
+            && (!runs_on_a_copy(s, &id, &params) || (s.notebook_running && super::edit::table_edit_in_background(&id).is_some()))
+        {
             return Err(super::gp::NOT_AHEAD.into());
         }
         // Keys it doesn't read: a model's script stops here, anyone else's line runs without them.
@@ -5683,10 +5712,10 @@ fn simulate_ahead(s: &Session, p: &Value) -> Result<Option<super::reads::ReadWor
 /// polygons, as it is of ones the layer holds. An unreadable saved query leaves those polygons
 /// unfiltered and is reported once.
 ///
-/// The pane, MCP, the Assistant and scripts make the points on a background thread
-/// ([`simulate_ahead`]) and add them here. Called any other way, it makes them inline on the caller's
-/// thread: the command line and Python have no window, the browser no thread, and a task, a notebook
-/// or a plugin runs its commands in order, where the next may depend on this one (#5670).
+/// The pane, MCP, the Assistant, scripts, tasks and notebooks make the points on a background
+/// thread ([`simulate_ahead`], [`ahead_on_copy`]) and add them here. Called any other way, it makes
+/// them inline on the caller's thread: the command line and Python have no window, the browser no
+/// thread, and a plugin runs its commands in order, where the next may depend on this one.
 fn simulate(s: &mut Session, p: &Value) -> CmdResult {
     let input = SimulateInput::resolve(s, p)?;
     let id = input.layer.id;

@@ -1319,6 +1319,9 @@ pub(crate) struct RanAheads {
     grids: Vec<crate::image_grid::Prepared>,
     /// Trailing `layer.addSql` queries prepared past the script's copy-ahead prefix (#4846).
     pub(crate) sql_steps: std::collections::VecDeque<(usize, super::layer::PreparedSql)>,
+    /// The task or notebook run ahead, its name and content as they were then (#5670): changed by
+    /// the time it lands, it is refused.
+    pub(crate) item: Option<(String, Value)>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1337,6 +1340,7 @@ impl RanAheads {
             selection_admission: None,
             grids: Vec::new(),
             sql_steps,
+            item: None,
         }
     }
 }
@@ -1428,6 +1432,7 @@ pub(crate) fn ran_ahead(s: &mut Session) -> RanAheads {
         retained: None,
         selection_admission: s.selection_admission.clone(),
         sql_steps: std::collections::VecDeque::new(),
+        item: None,
     }
 }
 
