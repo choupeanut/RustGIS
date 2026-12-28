@@ -1600,8 +1600,9 @@ fn copy_prefix(s: &Session, steps: &[(usize, TaskStep)]) -> usize {
         .unwrap_or(steps.len())
 }
 
-/// The task's name and selected steps, when its prefix on a copy has a step to work out there. One of only SQL queries is left to [`preparable_task_sql`], which bounds what the
-/// queries hold (#5201).
+/// The task's name and selected steps, when its prefix on a copy has a step to work out there.
+/// One of only SQL queries is left to [`preparable_task_sql`], which bounds what the queries hold
+/// (#5201).
 #[cfg(not(target_arch = "wasm32"))]
 fn copyable_task(s: &Session, p: &Value) -> Option<(String, Vec<(usize, TaskStep)>)> {
     let (t, steps) = selected_task_steps(s, p).ok()?;
