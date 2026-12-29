@@ -1225,7 +1225,7 @@ A raster warped onto its control points was made on a coarser grid than its pixe
 
 **Where you see it:** `raster.georeference` with a `transform` and no `cellSize` (the Georeference section's Apply and Generate Result), and opening a project whose fitted scan was saved with no `cellSize`, when the warped picture would pass the limit for one raster. The limit follows the computer's free memory, counting what a warp still under way holds. The notice gives the grid and how much wider its cells are.
 
-**What to do:** Remove layers you don't need, or clip the image first, and georeference it again; a computer with more free memory keeps more of its resolution.
+**What to do:** Crop the file to the part you need, add it, and place the control points on it again; a computer with more free memory keeps more of its resolution.
 
 ### `approximated.kriging-fallback` { #approximated.kriging-fallback }
 

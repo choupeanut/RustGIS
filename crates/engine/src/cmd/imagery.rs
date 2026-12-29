@@ -5917,6 +5917,41 @@ mod kept_fit_tests {
         }
     }
 
+    /// #6156: a fit made again as its project opens keeps what the warp says of its own output beside
+    /// what the file's read lost.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_fit_made_again_on_open_says_its_grid_was_made_coarser() {
+        use rustgis_data::loss::{LossCode, Note};
+        // A phone's lower floor, so a small warp passes the limit: it is the whole process's.
+        const CHILD: &str = "RUSTGIS_TEST_WARP_REOPEN";
+        if std::env::var_os(CHILD).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "cmd::imagery::kept_fit_tests::a_fit_made_again_on_open_says_its_grid_was_made_coarser"])
+                .env(CHILD, "1")
+                .env_remove(rustgis_data::memory::OVERRIDE)
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success() && out.contains("1 passed"), "{out}");
+            return;
+        }
+        assert!(rustgis_data::memory::set_phone(64 << 20, || None));
+        // 5 m × 0.00002 m pixels: cells of the pixel's size make one row of 5 million, past the limit.
+        let points =
+            json!([[0, 0, 500_000, 1000], [10_000, 0, 550_000, 1000], [0, 1, 500_000, 999.999_98], [10_000, 1, 550_000, 999.999_98]]);
+        let fit =
+            json!({"transform": "affine", "points": points, "pointsCrs": 32613, "sourceSize": [10_000, 1], "sourceFileSize": [10_000, 1]});
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let data = vec![vec![1.0; 10_000]];
+        let mut scan =
+            Raster::new("scan", 10_000, 1, data, gt, Crs::LonLat, None, rustgis_data::raster::ColorHint::Gray, "Float32").unwrap();
+        scan.lost.push(Note::plain("the file's read"));
+        let out = warp_fitted_scan(scan, &fit).unwrap();
+        let said: Vec<_> = out.lost.iter().map(|n| n.loss).collect();
+        assert_eq!(said, [None, Some(LossCode::ApproximatedWarpGrid)], "{:?}", out.lost);
+    }
+
     #[test]
     fn a_saved_fit_that_cant_be_made_says_why() {
         let mut no_size = saved("affine", 6);

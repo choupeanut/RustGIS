@@ -837,7 +837,7 @@ loss_codes! {
         "approximated.warp-grid",
         Approximated,
         "A raster warped onto its control points was made on a coarser grid than its pixels, because the warped picture would hold more samples than this computer's limit for one raster.",
-        "Remove layers you don't need, or clip the image first, and georeference it again; a computer with more free memory keeps more of its resolution."
+        "Crop the file to the part you need, add it, and place the control points on it again; a computer with more free memory keeps more of its resolution."
     ),
     ApproximatedTerrainTiles => (
         "approximated.terrain-tiles",
