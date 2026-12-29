@@ -848,6 +848,9 @@ struct Warped {
     /// A warp asked to write a file, made on a thread: the file staged beside its place (put there as the layer
     /// lands, so a Cancel leaves what was there), what its writer says, and what it answers of the file.
     written: Option<Staged>,
+    /// The warped pixels, counted in what RustGIS holds until the result lands or is dropped, so a
+    /// job that plans meanwhile plans around them (#6156).
+    held: rustgis_data::memory::Holding,
 }
 
 /// A file written beside its place, to be put there once the layer that reads it is added.
@@ -930,10 +933,10 @@ impl WarpPlan {
                 );
             }
         }
-        let mut out = warp::warp(&source, &fit, &self.options)?;
+        let (mut out, held) = warp::warp_holding(&source, &fit, &self.options)?;
         // What the file's read lost is the layer's too, as when the project opens it again.
         if self.keep || self.from_file.is_some() {
-            out.lost = source.lost.clone();
+            after_source_losses(&mut out, source.lost.clone());
         }
         let used = warp::Method::Sample(self.options.resampling).used_on(&source).id().to_string();
         // Resampled from values rounded when the file was read, some or all of them.
@@ -972,8 +975,14 @@ impl WarpPlan {
         } else {
             WarpOut::Raster(Box::new(out))
         };
-        Ok(Warped { out, used, info, crs_used: Vec::new(), crs_converted: Vec::new(), written: None })
+        Ok(Warped { out, used, info, crs_used: Vec::new(), crs_converted: Vec::new(), written: None, held })
     }
+}
+
+/// What reading the source lost, then what the warp says of its own output (#6156).
+fn after_source_losses(out: &mut Raster, mut lost: rustgis_data::loss::Notes) {
+    lost.extend(std::mem::take(&mut out.lost));
+    out.lost = lost;
 }
 
 /// `keepSource` asked: only a scan with no coordinates, from a file or held bytes it is read from
@@ -1127,7 +1136,7 @@ pub(crate) fn warp_fitted_scan(r: Raster, fit: &Value) -> Result<Raster, String>
     match plan.run_with_fit(fitted, false)?.out {
         WarpOut::Raster(out) => {
             let mut out = *out;
-            out.lost = lost;
+            after_source_losses(&mut out, lost);
             // What the Apply said of the systems it was given, said again as the project opens.
             for note in notes {
                 out.lost.push(note);
@@ -1330,7 +1339,8 @@ fn warp_to_fit(s: &mut Session, p: &Value, layer: &str, r: &Arc<Raster>) -> CmdR
         Some(_) => return Err(format!("{layer}: the layer changed while the warp ran; apply the control points again")),
         None => plan.run(path.is_none())?,
     };
-    let Warped { out, used, mut info, crs_used, crs_converted, written } = warped;
+    // Held until the command returns, when the session counts the layer itself.
+    let Warped { out, used, mut info, crs_used, crs_converted, written, held: _held } = warped;
     s.crs_used_elsewhere.extend(crs_used);
     s.crs_converted_elsewhere.extend(crs_converted);
     {
@@ -5817,6 +5827,18 @@ mod held_by_a_refit_tests {
         let e = refuse_over(300 << 20, 256 << 20, "make a layer from its file").unwrap_err();
         assert!(e.contains("too large to make a layer from its file") && e.contains("300 MiB"), "{e}");
         assert!(e.contains("close other layers or crop the file first"), "{e}");
+    }
+
+    #[test]
+    fn the_warps_own_note_follows_the_sources_losses() {
+        use rustgis_data::loss::{LossCode, Note, Notes};
+        let mut out = raster(2, 2);
+        out.lost.push(Note::loss(LossCode::ApproximatedWarpGrid, "wider cells"));
+        let mut read = Notes::new();
+        read.push(Note::plain("the file's read"));
+        after_source_losses(&mut out, read);
+        let said: Vec<_> = out.lost.iter().map(|n| (n.loss, n.text.as_str())).collect();
+        assert_eq!(said, [(None, "the file's read"), (Some(LossCode::ApproximatedWarpGrid), "wider cells")]);
     }
 
     #[test]

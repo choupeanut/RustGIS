@@ -833,6 +833,12 @@ loss_codes! {
         "A scan turned over the map was made at a coarser grid than its file's pixels, because the turned picture would hold more samples than this computer's limit for one raster.",
         "Crop the file, or turn a smaller scan, to keep its resolution; a computer with more free memory keeps more of it."
     ),
+    ApproximatedWarpGrid => (
+        "approximated.warp-grid",
+        Approximated,
+        "A raster warped onto its control points was made on a coarser grid than its pixels, because the warped picture would hold more samples than this computer's limit for one raster.",
+        "Remove layers you don't need, or clip the image first, and georeference it again; a computer with more free memory keeps more of its resolution."
+    ),
     ApproximatedTerrainTiles => (
         "approximated.terrain-tiles",
         Approximated,
