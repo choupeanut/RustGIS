@@ -1074,7 +1074,7 @@ fn composer(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, busy: bool, ctx: &egu
     crate::assistantpictures::poll(app, ui, focused);
     let mut submit = false;
     if focused && !busy {
-        submit = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        submit = ui.input_mut(crate::take_send_key);
         // Up and Down step through earlier messages while the box holds one of them (or nothing).
         let shown = app.assistant.history_pos.and_then(|p| app.assistant.history.get(p)).is_some_and(|h| *h == app.assistant.input);
         if app.assistant.input.is_empty() || shown {
@@ -4494,6 +4494,27 @@ pub(crate) mod tests {
         h.get_by_label("Manage agents");
     }
 
+    /// Shift+Enter starts a new line in the message box, as the line under it says, and only Enter
+    /// sends (#6158).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn shift_enter_starts_a_new_line_and_enter_sends() {
+        let mut h = chat(Vec::new(), "m");
+        let input = egui::Id::unique("assistant_input");
+        h.ctx.memory_mut(|m| m.request_focus(input));
+        h.run_steps(2);
+        h.state_mut().assistant.input = "one".into();
+        h.run_steps(2);
+        let sent = h.state().assistant.sent();
+        h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Enter);
+        h.run_steps(2);
+        assert_eq!(h.state().assistant.sent(), sent, "nothing was sent");
+        assert!(h.state().assistant.input.contains('\n'), "{:?}", h.state().assistant.input);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(2);
+        assert_ne!(h.state().assistant.sent(), sent, "Enter sends");
+    }
+
     /// Opened by the keyboard, a page puts it on its way back; opened by the mouse, or with the
     /// message box in use, it takes nothing.
     #[cfg(not(target_arch = "wasm32"))]
@@ -5703,7 +5724,7 @@ pub(crate) mod tests {
         app.run("ui.pane.assistant", json!({"ask": "Rename two layers and export the cities."})).unwrap();
         h.run_steps(6);
         h.get_by_label("Allow").click();
-        h.run_steps(6);
+        exported_off_the_window(&mut h);
         assert!(exported.is_file());
         h.get_by_label("Undo this reply");
         let app = h.state_mut();
@@ -5779,6 +5800,18 @@ pub(crate) mod tests {
         assert!(h.query_by_label("Undo history no longer contains the whole reply.").is_none());
     }
 
+    /// Steps until an allowed export, written on a thread of its own, has landed.
+    fn exported_off_the_window(h: &mut egui_kittest::Harness<'_, RustGisApp>) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        h.run_steps(2);
+        while crate::assistant::call_under_way(h.state()) {
+            assert!(std::time::Instant::now() < end, "the export never landed");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polls the export's worker
+            h.run_steps(1);
+        }
+        h.run_steps(6);
+    }
+
     #[test]
     fn assistant_export_only_reply_says_the_file_stays_without_offering_undo() {
         use egui_kittest::kittest::{NodeT, Queryable};
@@ -5803,7 +5836,7 @@ pub(crate) mod tests {
         app.run("ui.pane.assistant", json!({"ask": "Export the cities."})).unwrap();
         h.run_steps(6);
         h.get_by_label("Allow").click();
-        h.run_steps(6);
+        exported_off_the_window(&mut h);
         assert!(exported.is_file());
         assert_eq!(h.state().session.state(), before);
         let icon = h.get_by_role_and_label(egui::Role::Button, "Undo this reply");
@@ -5850,7 +5883,7 @@ pub(crate) mod tests {
         app.run("ui.pane.assistant", json!({"ask": "Export, then rename Cities."})).unwrap();
         h.run_steps(6);
         h.get_by_label("Allow").click();
-        h.run_steps(6);
+        exported_off_the_window(&mut h);
         assert!(exported.is_file());
         let app = h.state_mut();
         app.run("layer.rename", json!({"layer": "Rivers", "name": "User rivers"})).unwrap();

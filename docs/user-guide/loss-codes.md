@@ -24,11 +24,19 @@ A map service offered legend pictures that RustGIS does not show, so they were l
 
 **What to do:** Use a service with short HTTP or HTTPS addresses for its legend pictures.
 
+### `dropped.tile-source-layers` { #dropped.tile-source-layers }
+
+Source layer names that a vector tile service listed were left out of its tile layer: those past the first 64, and blank ones, ones past 200 bytes or ones with control characters. Where the layer keeps names, the source layers left out are not drawn.
+
+**Where you see it:** adding a vector tile layer of an OGC API service with service.add.
+
+**What to do:** Set the tile layer's styleLayers with map.setTiles, with a style layer for each source layer to draw, those it kept included, as styleLayers replaces its layers.
+
 ### `dropped.ring` { #dropped.ring }
 
 A polygon ring was left out. Rings that could not be read, or that have no area, are skipped, and a format with no holes keeps only the outer edge of each polygon.
 
-**Where you see it:** reading GeoRSS, GML, DXF or MapInfo data, or feature service answers in PBF; exporting polygons to GPX, or exporting 3D models and web scenes; running Generate Tessellation on a layer with a hole that has no usable outline, where the area inside the hole is covered too.
+**Where you see it:** reading GeoRSS, GML, DXF, MapInfo or File Geodatabase data, or feature service answers in PBF; exporting polygons to GPX, or exporting 3D models and web scenes; running Generate Tessellation on a layer with a hole that has no usable outline, where the area inside the hole is covered too.
 
 **What to do:** Correct the unreadable polygon ring in the source, or write to a format that holds holes, such as GeoPackage.
 
@@ -106,9 +114,9 @@ A GeoTIFF drawn as a tile layer leaves out its band names, class names, waveleng
 
 ### `dropped.value` { #dropped.value }
 
-A value could not be kept and was read or written as empty (null). Examples are spreadsheet error cells, text in a date or yes/no column, and a result that is not a number.
+A value could not be kept and was read or written as empty (null). Examples are spreadsheet error cells, text in a date or yes/no column, and a result that is not a number. A setting of a layer or style that can't be read is left out, as if the file didn't give it, except a colour ramp with an unknown name, which is drawn gray.
 
-**Where you see it:** reading a spreadsheet, Parquet, PostGIS or table-based source; reading DTED or GRIB rasters; Calculate Field; opening a project or importing a layout file whose halos or legend level styles can't be read; opening a project whose geoprocessing environment or measured graticules hold a value that can't be used; Change Detection (`raster.change`): with `"method": "ratio"` or `"percent"`, cells where the first raster is 0; with any method, a result past the range of 32-bit floats; Exploratory Analysis (`data.explore`): NaN, infinite and other non-number values it left out; Data Engineering (`data.profile`): the same values, left out of a numeric field's min, max and mean; a GeoLibre Principal Component Analysis whose report can't be made into a table.
+**Where you see it:** reading a spreadsheet, Parquet, PostGIS or table-based source; reading DTED or GRIB rasters; Calculate Field; opening a project or importing a layout file whose halos or legend level styles can't be read; opening a project, or a map, layer or style file, whose symbol expressions, fills, colour ramp or reference scale can't be read; opening a project whose geoprocessing environment or measured graticules hold a value that can't be used; Change Detection (`raster.change`): with `"method": "ratio"` or `"percent"`, cells where the first raster is 0; with any method, a result past the range of 32-bit floats; Exploratory Analysis (`data.explore`): NaN, infinite and other non-number values it left out; Data Engineering (`data.profile`): the same values, left out of a numeric field's min, max and mean; a GeoLibre Principal Component Analysis whose report can't be made into a table.
 
 **What to do:** Correct the value in the source, or, on export, use a destination field that can hold it.
 
@@ -156,9 +164,9 @@ A calculation gave no result for some rows, or for some points along a line over
 
 Z (height) or M (measure) values were not kept.
 
-**Where you see it:** reading KML, CSV, WKT or DXF, GeoJSON or TopoJSON positions with more numbers than a height, the irregular lines of LandXML, infinite values in a GeoPackage, Shapefile, FlatGeobuf, GeoParquet or PostGIS table, the measures of an ArcGIS layer read in GeoJSON (its server leaves them out), or a table read through DuckDB or GDAL; exporting a layer whose Z or M values were dropped when it was read; exporting, copying, sharing or saving to a database table features that have Z or M values, where what is written doesn't hold them (a GeoPackage, Shapefile, FlatGeobuf, GeoParquet 2.0 or PostGIS table holds both, GeoJSON and GeoParquet 1.1 heights only), or can't be told from no data there (below -1e38 in a Shapefile); a GeoJSON line with Z or M values given to Cut Polygon or Reshape (`edit.cutPolygon`, `edit.reshape`), or a geometry with numbers past the height given to Create Feature or Set Geometry (`edit.addFeature`, `edit.setGeometry`); an edit that gives a feature with Z or M values a shape that isn't its own vertices moved, such as Set Geometry, a Merge of polygons or with a feature that has none, Cut Polygon or Reshape, a shape brought back from an offline area, or a map package that simplifies its features.
+**Where you see it:** reading KML, CSV, WKT or DXF, GeoJSON or TopoJSON positions with more numbers than a height, the irregular lines of LandXML, infinite values in a GeoPackage, Shapefile, FlatGeobuf, GeoParquet, File Geodatabase, PostGIS or SQL Server table, the curves of a SQL Server table, and its geographies larger than a hemisphere, which its server makes straight without theirs, the measures of a File Geodatabase's multipatches or heights and measures there that can't be read, the measures of an ArcGIS layer read in GeoJSON (its server leaves them out), or a table read through DuckDB or GDAL; exporting a layer whose Z or M values were dropped when it was read; exporting, copying, sharing or saving to a database table features that have Z or M values, where what is written doesn't hold them (a GeoPackage, Shapefile, FlatGeobuf, GeoParquet 2.0 or PostGIS table holds both, GeoJSON and GeoParquet 1.1 heights only), or can't be told from no data there (below -1e38 in a Shapefile); a GeoJSON line with Z or M values given to Cut Polygon or Reshape (`edit.cutPolygon`, `edit.reshape`), or a geometry with numbers past the height given to Create Feature or Set Geometry (`edit.addFeature`, `edit.setGeometry`); an edit that gives a feature with Z or M values a shape that isn't its own vertices moved, such as Set Geometry, a Merge of polygons or with a feature that has none, or a shape brought back from an offline area; Cut Polygon or Reshape where vertices at one place had different values, of which one vertex's are kept.
 
-**What to do:** Keep the source file where heights or measures matter: only those of a GeoPackage, Shapefile, FlatGeobuf, GeoParquet, PostGIS table or an ArcGIS layer, and the heights of GeoJSON and TopoJSON, are kept so far. To export features with them, write a GeoPackage, Shapefile, FlatGeobuf, GeoParquet 2.0 or PostGIS table, or GeoJSON or GeoParquet 1.1 for heights alone.
+**What to do:** Keep the source file where heights or measures matter: only those of a GeoPackage, Shapefile, FlatGeobuf, GeoParquet, File Geodatabase, PostGIS or SQL Server table or an ArcGIS layer, and the heights of GeoJSON and TopoJSON, are kept so far (not those of a SQL Server table's curves, or its geographies larger than a hemisphere). To export features with them, write a GeoPackage, Shapefile, FlatGeobuf, GeoParquet 2.0 or PostGIS table, or GeoJSON or GeoParquet 1.1 for heights alone.
 
 ### `dropped.unreadable-z` { #dropped.unreadable-z }
 
@@ -410,13 +418,24 @@ the frame at another one.
 
 ### `dropped.section-line` { #dropped.section-line }
 
-A map frame's section line was left out of the layout because the frame can't draw it (its place is outside the frame, for one), or was drawn without the names at its ends because the frame has no room for them. The notice says which, and why.
+A map frame's section line was left out of the layout because the frame can't draw it (its place is outside the frame, for one), or was drawn without the names at its ends because the frame has no room for them, or with tick marks left out (past the first 100, or where the line runs off the ground). The notice says which, and why.
 
 **Where you see it:** adding or changing a section line, the Layout view, and exporting a layout, a
-map series or a report. The Format pane says it under the section too.
+map series or a report. The Format pane says it under the section too, except for ticks.
 
 **What to do:** Move the section line, or the frame's centre or scale, so that all of it is inside
-the frame, and make the frame larger or its shape wider where the names have no room.
+the frame, make the frame larger or its shape wider where the names have no room, and give the
+ticks more km between them.
+
+### `dropped.profile` { #dropped.profile }
+
+A layout profile, or part of it, was left out: the whole profile, where it can't be drawn; stretches of its curve, where the section line has no data or runs off its raster; its polygons' colours or patterns, or polygons whose coordinates couldn't be converted to longitude and latitude; labels with no room; or section ticks past the first 100. The notice says which.
+
+**Where you see it:** adding a profile, or changing what it reads or its exaggeration; changing its
+frame or section line, or stepping a map series, where that leaves it off its map's scale; the Layout
+view; and exporting a layout (or a region of its page), a map series or a report.
+
+**What to do:** Fix what the notice gives as the reason; move the section line to where the raster has data; check the polygon layer's coordinate system for polygons that couldn't be converted; make the profile larger for its labels; and give the ticks more km between them. A profile doesn't draw patterns, so tell those classes apart by colour or labels.
 
 ### `dropped.anchor-unlinked` { #dropped.anchor-unlinked }
 
@@ -864,7 +883,9 @@ whose widths, offsets, dash patterns or marker settings needed to be brought int
 a project or importing a map whose terrain exaggeration is outside 0 to 20, which is drawn at the
 nearest limit; opening a project, or importing a map, layer or style file, whose label settings
 were out of range or didn't read and were adjusted, read as off or dropped, or that dropped a
-label class with no name or the name of an earlier class.
+label class with no name or the name of an earlier class; opening or changing a project so that a
+layout's map frame follows a [map theme](maps.md#map-themes) its map doesn't have, as when the theme
+is removed.
 
 **What to do:** Check what the notice names, and correct it in the file or set it again.
 
@@ -988,6 +1009,16 @@ A map series page was fitted to the box round its feature rather than to the fea
 
 **What to do:** Show the frame's map in the index layer's own coordinate system, or simplify the index layer's features.
 
+### `approximated.profile` { #approximated.profile }
+
+A layout profile was drawn, but not exactly as its raster and settings give: read at 10,000 samples where its section line crosses more cells; cut flat at an end of its value axis; not at its map's scale; or with fill labels changed (cut to 100 characters, control characters replaced by spaces, or taken from the legend where the fill field is missing). The notice says which.
+
+**Where you see it:** adding a profile, or changing what it reads or its exaggeration; changing its
+frame or section line, or stepping a map series, where that leaves it off its map's scale; the Layout
+view; and exporting a layout (or a region of its page), a map series or a report.
+
+**What to do:** To read every cell, shorten the section line; for values cut flat, widen or remove min and max, or make the box taller or the exaggeration smaller; for the map's scale, change the frame's scale or the section line until an element can be that wide; and for labels, correct the fill field and its values.
+
 ### `changed.grid-type-step` { #changed.grid-type-step }
 
 A map frame's grid changed type, between a graticule and a measured grid, so the step it had, and its step across, were cleared, as degrees and map units don't carry over: the grid picks its own step.
@@ -1088,9 +1119,9 @@ A more accurate datum transformation, usually a grid shift, wasn't available or 
 
 ### `approximated.zm` { #approximated.zm }
 
-A Z (height) or M (measure) value was worked out between the values of the vertices beside it, not read from the data, or a new vertex was left without one where they have none.
+A Z (height) or M (measure) value was worked out between the values of the vertices beside it, not read from the data, or a new vertex was left without one where they have none or it lies on no edge.
 
-**Where you see it:** inserting a vertex on an edge of a feature that has Z or M values (`edit.vertex`): the new vertex gets the value as far along the edge as it lies, or none when an end of the edge has none or the vertex follows a line's last. Split gives it where it cuts a line between two vertices (`edit.split`), for the vertex both pieces get there. Points Along Lines gives it for the points it places between two vertices, with those left without a value beside one that has none counted too.
+**Where you see it:** inserting a vertex on an edge of a feature that has Z or M values (`edit.vertex`): the new vertex gets the value as far along the edge as it lies, or none when an end of the edge has none or the vertex follows a line's last. Split gives it where it cuts a line between two vertices (`edit.split`), for the vertex both pieces get there. Cut Polygon and Reshape (`edit.cutPolygon`, `edit.reshape`) give it where the line crosses an edge, and the line's other vertices have none. Points Along Lines gives it for the points it places between two vertices, with those left without a value beside one that has none counted too.
 
 **What to do:** Give the vertex its measured height or measure where it matters: a value worked out is the one a straight edge between its neighbours has there.
 
@@ -1186,6 +1217,14 @@ Marks of an imported style were put nearer than QGIS puts them: a point's or a m
 
 **What to do:** Check the layer's markers in RustGIS (its Symbology) and move them where the drawing matters.
 
+### `approximated.raster-turn` { #approximated.raster-turn }
+
+A raster layer with a rotation set (Style, Rotation) was drawn without it on the globe, where a raster lies as its file places it. The rotation is kept.
+
+**Where you see it:** a map on the globe, or an export or layout map frame of one, with a raster layer turned by **Rotation** or `raster.rotation`. One notice counts the layers and names them.
+
+**What to do:** Switch the map to a flat projection to see the raster turned, or set its rotation to 0.
+
 ### `approximated.terrain-tiles` { #approximated.terrain-tiles }
 
 A 3D terrain's elevation tiles couldn't be read, with no coarser tile to stand in for them, so the ground they cover has no known height and was drawn at 0 m. A lake with a level of its own keeps it.
@@ -1204,9 +1243,9 @@ A height or other value was interpolated across cells with no value: a place on 
 
 ### `approximated.resolution` { #approximated.resolution }
 
-A page was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 100 million pixels in all (25 million in the browser).
+A page, or a map frame on it, was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 100 million pixels in all (25 million in the browser), and a map, on its own or in a frame, at most 8,192 a side.
 
-**Where you see it:** exporting a layout (`layout.export`, Export Layout, Print), a report (`report.export`) or a presentation (`presentation.export`), or viewing a layout for the Assistant, when its page at the dpi asked would pass those limits (an A2 page at 300 dpi in the browser). A PNG is drawn at the lower dpi; in a PDF or SVG, its pictures and the detail of its vectors are.
+**Where you see it:** exporting a layout (`layout.export`, Export Layout, Print), a report (`report.export`) or a presentation (`presentation.export`), or viewing a layout for the Assistant, when its page at the dpi asked would pass those limits (an A2 page at 300 dpi in the browser), or a map frame on it would (one that fills an A3 page at 600 dpi, or an A1 page at 300 dpi); or a PDF of the map (`share.exportMap` to a `.pdf`, Print Map) of a view wider or taller than about 2,620 points at 300 dpi, or a PNG or GeoTIFF of one exported with `"fit": true`. A PNG is drawn at the lower dpi; in a PDF or SVG, its pictures and the detail of its vectors are. When only a map frame passes them, that frame is drawn at the lower dpi and the rest of the page as asked.
 
 **What to do:** Export a smaller page to keep the resolution asked. You can also ask for the dpi the notice gives when it is at least the lowest the command takes (36 dpi for a layout, 48 for a presentation, 72 for a report); a lower request is raised to that, so the notice comes back.
 
@@ -1217,6 +1256,14 @@ A scan turned over the map was made at a coarser grid than its file's pixels, be
 **Where you see it:** turning a scan with Move Scan (`raster.moveScan` with `turn`), and opening a project that holds a turned scan, when the turned picture of a large scan would pass the limit for one raster (the limit follows the computer's free memory). The turned scan is drawn with larger pixels than its file's.
 
 **What to do:** Crop the file, or turn a smaller scan, to keep its resolution; a computer with more free memory keeps more of it.
+
+### `approximated.warp-grid` { #approximated.warp-grid }
+
+A raster warped onto its control points was made on a coarser grid than its pixels, because the warped picture would hold more samples than this computer's limit for one raster.
+
+**Where you see it:** `raster.georeference` with a `transform` and no `cellSize` (the Georeference section's Apply and Generate Result), and opening a project whose fitted scan was saved with no `cellSize`, when the warped picture would pass the limit for one raster. The limit follows the computer's free memory, counting what a warp still under way holds. The notice gives the grid and how much wider its cells are.
+
+**What to do:** Crop the file to the part you need, add it, and place the control points on it again; a computer with more free memory keeps more of its resolution.
 
 ### `approximated.kriging-fallback` { #approximated.kriging-fallback }
 
@@ -1313,6 +1360,14 @@ A map or feature service layer's own symbology was drawn otherwise than the serv
 **Where you see it:** adding an ArcGIS map or feature service layer, whose description gives its symbology (`drawingInfo`): by `service.add`, by address (`layer.addUrl` or Add Data › From URL, read as a service, which `layer.addDownload` adds), from a plugin's service download, or from a portal or web map item, which adds its layers by their services' addresses. A description that can't be read, or isn't read for an address that asks for its own `resultOffset` or `resultRecordCount`, is said with this code too: the layer is drawn with RustGIS's single symbol. Its symbol sizes and line widths, given in points of 1/72 inch, are converted to RustGIS's points of 1/96 inch before they are held to the largest marker (80, which is 60 of ArcGIS's) and the widest line (50, which is 37.5 of ArcGIS's). The notice names the layer and lists each part drawn otherwise, with how many times it came up (one symbol can bring a part up more than once, such as a fill colour and an outline colour that can't be read). Values that a renderer with no default symbol doesn't list are not drawn, as ArcGIS draws them: that is said in a notice of its own, without this code.
 
 **What to do:** Check the layer against the service's own map, and set its symbology by hand (Symbology pane) where it matters; the notice lists what was drawn otherwise.
+
+### `approximated.pictured` { #approximated.pictured }
+
+Part of a page, or all of it, was drawn as pictures and not vectors, because its vectors would pass the size a page's content may come to (256 MB, or 64 MB in the browser).
+
+**Where you see it:** a PDF of the map (`share.exportMap` to a `.pdf`, Print Map), which is then one picture; a PDF or SVG of a layout, and a PDF of a report or a presentation, for the map frames or pages that are too large. The notice gives the dpi of the map's picture, or names the elements and pages.
+
+**What to do:** Zoom in or hide layers with very many features to keep the vectors, or raise the dpi for sharper pictures.
 
 ### `approximated.pdf-font` { #approximated.pdf-font }
 

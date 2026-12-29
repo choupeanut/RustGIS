@@ -128,7 +128,7 @@ loss_codes! {
     DroppedValue => (
         "dropped.value",
         Dropped,
-        "A value could not be kept and was read or written as empty (null). Examples are spreadsheet error cells, text in a date or yes/no column, and a result that is not a number.",
+        "A value could not be kept and was read or written as empty (null). Examples are spreadsheet error cells, text in a date or yes/no column, and a result that is not a number. A setting of a layer or style that can't be read is left out, as if the file didn't give it, except a colour ramp with an unknown name, which is drawn gray.",
         "Correct the value in the source, or, on export, use a destination field that can hold it.",
     ),
     DroppedScale => (
@@ -201,7 +201,7 @@ loss_codes! {
         "dropped.zm",
         Dropped,
         "Z (height) or M (measure) values were not kept.",
-        "Keep the source file where heights or measures matter: only those of a GeoPackage, Shapefile, FlatGeobuf, GeoParquet, PostGIS table or an ArcGIS layer, and the heights of GeoJSON and TopoJSON, are kept so far. To export features with them, write a GeoPackage, Shapefile, FlatGeobuf, GeoParquet 2.0 or PostGIS table, or GeoJSON or GeoParquet 1.1 for heights alone."
+        "Keep the source file where heights or measures matter: only those of a GeoPackage, Shapefile, FlatGeobuf, GeoParquet, File Geodatabase, PostGIS or SQL Server table or an ArcGIS layer, and the heights of GeoJSON and TopoJSON, are kept so far (not those of a SQL Server table's curves, or its geographies larger than a hemisphere). To export features with them, write a GeoPackage, Shapefile, FlatGeobuf, GeoParquet 2.0 or PostGIS table, or GeoJSON or GeoParquet 1.1 for heights alone."
     ),
     DroppedUnreadableZ => (
         "dropped.unreadable-z",
@@ -326,8 +326,14 @@ loss_codes! {
     DroppedSectionLine => (
         "dropped.section-line",
         Dropped,
-        "A map frame's section line was left out of the layout because the frame can't draw it (its place is outside the frame, for one), or was drawn without the names at its ends because the frame has no room for them. The notice says which, and why.",
-        "Move the section line, or the frame's centre or scale, so that all of it is inside the frame, and make the frame larger or its shape wider where the names have no room.",
+        "A map frame's section line was left out of the layout because the frame can't draw it (its place is outside the frame, for one), or was drawn without the names at its ends because the frame has no room for them, or with tick marks left out (past the first 100, or where the line runs off the ground). The notice says which, and why.",
+        "Move the section line, or the frame's centre or scale, so that all of it is inside the frame, make the frame larger or its shape wider where the names have no room, and give the ticks more km between them.",
+    ),
+    DroppedProfile => (
+        "dropped.profile",
+        Dropped,
+        "A layout profile, or part of it, was left out: the whole profile, where it can't be drawn; stretches of its curve, where the section line has no data or runs off its raster; its polygons' colours or patterns, or polygons whose coordinates couldn't be converted to longitude and latitude; labels with no room; or section ticks past the first 100. The notice says which.",
+        "Fix what the notice gives as the reason; move the section line to where the raster has data; check the polygon layer's coordinate system for polygons that couldn't be converted; make the profile larger for its labels; and give the ticks more km between them. A profile doesn't draw patterns, so tell those classes apart by colour or labels.",
     ),
     DroppedAnchorUnlinked => (
         "dropped.anchor-unlinked",
@@ -364,6 +370,12 @@ loss_codes! {
         Dropped,
         "Something that refers to an item that isn't there, such as a layout element or map series tied to a map frame its layout lacks, was left out.",
         "Correct the file so it holds the item referred to, or add what was left out again. After deleting a relationship's key field, Undo brings the relationship back; otherwise define it again.",
+    ),
+    DroppedTileSourceLayers => (
+        "dropped.tile-source-layers",
+        Dropped,
+        "Source layer names that a vector tile service listed were left out of its tile layer: those past the first 64, and blank ones, ones past 200 bytes or ones with control characters. Where the layer keeps names, the source layers left out are not drawn.",
+        "Set the tile layer's styleLayers with map.setTiles, with a style layer for each source layer to draw, those it kept included, as styleLayers replaces its layers.",
     ),
     DroppedSymbolLayers => (
         "dropped.symbol-layers",
@@ -647,6 +659,12 @@ loss_codes! {
         "A map series page was fitted to the box round its feature rather than to the feature as the map draws it, so the frame shows more room round it than its margin: on a map in another coordinate system, the feature has more than 20,000 places, which a page step doesn't convert one by one, or places the map can't convert.",
         "Show the frame's map in the index layer's own coordinate system, or simplify the index layer's features.",
     ),
+    ApproximatedProfile => (
+        "approximated.profile",
+        Approximated,
+        "A layout profile was drawn, but not exactly as its raster and settings give: read at 10,000 samples where its section line crosses more cells; cut flat at an end of its value axis; not at its map's scale; or with fill labels changed (cut to 100 characters, control characters replaced by spaces, or taken from the legend where the fill field is missing). The notice says which.",
+        "To read every cell, shorten the section line; for values cut flat, widen or remove min and max, or make the box taller or the exaggeration smaller; for the map's scale, change the frame's scale or the section line until an element can be that wide; and for labels, correct the fill field and its values.",
+    ),
     ChangedGridTypeStep => (
         "changed.grid-type-step",
         Changed,
@@ -746,7 +764,7 @@ loss_codes! {
     ApproximatedZm => (
         "approximated.zm",
         Approximated,
-        "A Z (height) or M (measure) value was worked out between the values of the vertices beside it, not read from the data, or a new vertex was left without one where they have none.",
+        "A Z (height) or M (measure) value was worked out between the values of the vertices beside it, not read from the data, or a new vertex was left without one where they have none or it lies on no edge.",
         "Give the vertex its measured height or measure where it matters: a value worked out is the one a straight edge between its neighbours has there."
     ),
     ApproximatedCurve => (
@@ -824,7 +842,7 @@ loss_codes! {
     ApproximatedResolution => (
         "approximated.resolution",
         Approximated,
-        "A page was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 100 million pixels in all (25 million in the browser).",
+        "A page, or a map frame on it, was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 100 million pixels in all (25 million in the browser), and a map, on its own or in a frame, at most 8,192 a side.",
         "Export a smaller page to keep the resolution asked. You can also ask for the dpi the notice gives when it is at least the lowest the command takes (36 dpi for a layout, 48 for a presentation, 72 for a report); a lower request is raised to that, so the notice comes back."
     ),
     ApproximatedScanTurn => (
@@ -832,6 +850,18 @@ loss_codes! {
         Approximated,
         "A scan turned over the map was made at a coarser grid than its file's pixels, because the turned picture would hold more samples than this computer's limit for one raster.",
         "Crop the file, or turn a smaller scan, to keep its resolution; a computer with more free memory keeps more of it."
+    ),
+    ApproximatedRasterTurn => (
+        "approximated.raster-turn",
+        Approximated,
+        "A raster layer with a rotation set (Style, Rotation) was drawn without it on the globe, where a raster lies as its file places it. The rotation is kept.",
+        "Switch the map to a flat projection to see the raster turned, or set its rotation to 0."
+    ),
+    ApproximatedWarpGrid => (
+        "approximated.warp-grid",
+        Approximated,
+        "A raster warped onto its control points was made on a coarser grid than its pixels, because the warped picture would hold more samples than this computer's limit for one raster.",
+        "Crop the file to the part you need, add it, and place the control points on it again; a computer with more free memory keeps more of its resolution."
     ),
     ApproximatedTerrainTiles => (
         "approximated.terrain-tiles",
@@ -946,6 +976,12 @@ loss_codes! {
         Dropped,
         "The time zone set on a date-time field was left out of a file, copy or shared item, which holds the clock times as written: a program that reads them as UTC takes them for other moments.",
         "Tell whoever uses the file which time zone its times are in, or share a project, which keeps the setting. An export to PostGIS writes the moments themselves."
+    ),
+    ApproximatedPictured => (
+        "approximated.pictured",
+        Approximated,
+        "Part of a page, or all of it, was drawn as pictures and not vectors, because its vectors would pass the size a page's content may come to (256 MB, or 64 MB in the browser).",
+        "Zoom in or hide layers with very many features to keep the vectors, or raise the dpi for sharper pictures."
     ),
     ApproximatedPdfFont => (
         "approximated.pdf-font",

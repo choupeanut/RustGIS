@@ -101,7 +101,7 @@ pub use geometry::{AMBIGUOUS_WHY, Geometry, GeometryType, Measure, VertexId, amb
 pub use geometry_z::{CoordZ, GeometryZ, Inserted};
 pub use row_access::{LeftOutZm, PerVertex, RowRef, RowsIter, SavedValues, Values};
 pub use rustgis_geom::{Coord, Extent};
-pub use shape::{Shape, Zm, ZmDrops, ZmError};
+pub use shape::{HowMany, LayerZm, Shape, Zm, ZmDrops, ZmError};
 pub use value::{Field, FieldType, Moment, Value, ValueRef};
 pub use zone::Zone;
 
@@ -906,11 +906,9 @@ pub struct Features {
     /// are, kept by changes to values and ids, so caches of projected or simplified shapes survive
     /// an attribute edit ([`Features::geometry_key`]).
     shapes: std::sync::Arc<()>,
-    /// The box in longitude/latitude around the geometry's places, with the system they are in
-    /// and the datum grids' generation it was found for, once a pass that converts each of them
-    /// has found it ([`Features::keep_lonlat_extent`]): dropped by any change to a row's geometry
-    /// or to which rows there are, as `shapes` is replaced, so it is never another geometry's.
-    lonlat_extent: std::sync::Arc<std::sync::RwLock<Option<(raster::Crs, u64, Extent)>>>,
+    /// What was found by looking at every row's geometry: dropped by any change to one or to which
+    /// rows there are, as `shapes` is replaced, so it is never another geometry's.
+    whole: std::sync::Arc<WholeLayer>,
     /// The missing-value codes found in the numeric fields looked through
     /// ([`Dataset::missing_codes`]): dropped by any change to the rows or their values.
     codes: KeptCodes,
@@ -923,6 +921,19 @@ pub struct Features {
     id_floor: u64,
     /// What `@row_number` counts these rows from ([`Features::number_rows`]). Not saved with them.
     numbers: RowNumbers,
+}
+
+/// Facts about a whole layer's geometry, each kept once it is found.
+#[derive(Default)]
+struct WholeLayer {
+    /// The box in longitude/latitude around the geometry's places, with the system they are in
+    /// and the datum grids' generation it was found for, once a pass that converts each of them
+    /// has found it ([`Features::keep_lonlat_extent`]).
+    lonlat_extent: std::sync::RwLock<Option<(raster::Crs, u64, Extent)>>,
+    /// The box around the geometry, in its own coordinates ([`Dataset::extent`]).
+    extent: std::sync::OnceLock<Extent>,
+    /// How many of the features have heights, and measures ([`Features::layer_zm`]).
+    zm: std::sync::OnceLock<LayerZm>,
 }
 
 /// The fields looked through, by position, and the codes found in them.
@@ -1032,7 +1043,7 @@ impl Features {
         // Longitude/latitude geometry is boxed as it is, which needs no keeping. One kept for
         // another system or other grids is replaced: copies sharing it hold the same geometry.
         if crs != raster::Crs::LonLat {
-            *self.lonlat_extent.write().unwrap_or_else(|e| e.into_inner()) = Some((crs, generation, e));
+            *self.whole.lonlat_extent.write().unwrap_or_else(|e| e.into_inner()) = Some((crs, generation, e));
         }
     }
 
@@ -1040,7 +1051,7 @@ impl Features {
     /// if no datum grid has arrived since (one changes where places convert to).
     fn kept_lonlat_extent(&self, crs: raster::Crs) -> Option<Extent> {
         let generation = raster::crs::grid_generation();
-        let kept = *self.lonlat_extent.read().unwrap_or_else(|e| e.into_inner());
+        let kept = *self.whole.lonlat_extent.read().unwrap_or_else(|e| e.into_inner());
         kept.filter(|(kept, g, _)| (*kept, *g) == (crs, generation)).map(|(_, _, e)| e)
     }
 
@@ -1076,13 +1087,18 @@ impl Features {
         (t, copy)
     }
 
-    /// A new geometry identity, and the extent to be measured again. The identity is replaced only
-    /// when something could tell: a cache's key or a copy holds it.
+    /// A new geometry identity, and what was found of the whole geometry ([`WholeLayer`]) to be
+    /// found again. The identity is replaced only when something could tell: a cache's key or a
+    /// copy holds it.
     fn shapes_changed(&mut self) {
         if std::sync::Arc::get_mut(&mut self.shapes).is_none() {
             self.shapes = std::sync::Arc::new(());
         }
-        self.lonlat_extent = Default::default();
+        // Rows added one at a time come here for each: a new place only when a copy shares this one.
+        match std::sync::Arc::get_mut(&mut self.whole) {
+            Some(whole) => *whole = Default::default(),
+            None => self.whole = Default::default(),
+        }
     }
 
     /// After a row of id `id` is appended (by [`Features::push_row`] or [`Features::try_push_row`]):
@@ -1186,7 +1202,7 @@ impl From<Vec<Feature>> for Features {
         Features {
             table: std::sync::Arc::new(Table::from_rows(v)),
             shapes: Default::default(),
-            lonlat_extent: Default::default(),
+            whole: Default::default(),
             codes: Default::default(),
             max_id: None,
             id_floor: 0,
@@ -3180,7 +3196,7 @@ impl Dataset {
     /// [`zone_of`](Self::zone_of), where `rows` hold date-times both with a zone of their own and
     /// without: only then are statistics by moment ([`ValueRef::moment_key`]) and not by the clock
     /// times as written. Reads no row of a field without a zone, and otherwise stops at the first
-    /// of each kind: one flat look at a column, so it doesn't check Cancel.
+    /// of each kind. It doesn't check Cancel: a caller with many rows ends `rows` once cancelled.
     /// `rows` are those the statistics take: another's zone mustn't change how theirs compare.
     pub fn mixed_zone(&self, field: usize, rows: impl IntoIterator<Item = usize>) -> Option<Zone> {
         let zone = self.zone_of(field)?;
@@ -3189,9 +3205,11 @@ impl Dataset {
 
     /// The box around its features' geometry, in its own coordinates ([`Dataset::coord_crs`]), as
     /// a file in that system would hold it. [`Dataset::lonlat_extent`] gives it in
-    /// longitude/latitude, for zooming and for what the map and the notices take.
+    /// longitude/latitude, for zooming and for what the map and the notices take. Looked for once
+    /// for its geometry, as the Source pane asks on each frame.
     pub fn extent(&self) -> Extent {
-        self.features.rows().filter_map(RowRef::geometry).fold(Extent::EMPTY, |e, g| e.union(&g.extent()))
+        let look = || self.features.rows().filter_map(RowRef::geometry).fold(Extent::EMPTY, |e, g| e.union(&g.extent()));
+        *self.features.whole.extent.get_or_init(look)
     }
 
     /// The box in longitude/latitude already kept for this dataset's current geometry and system,
@@ -4213,6 +4231,38 @@ mod tests {
         rows.features.remove_row(2);
         assert_eq!(rows.features.kept_lonlat_extent(utm), None, "a row removed drops it");
         assert_eq!(rows.lonlat_extent(), fresh_lonlat_extent(&rows));
+    }
+
+    /// The box in the layer's own coordinates is looked for once, and again after a change to its
+    /// geometry or rows. A copy from before the change keeps its own.
+    #[test]
+    fn a_layers_own_box_is_kept_until_its_geometry_changes() {
+        let at = |x: f64, y: f64| Some(Geometry::Point(Coord::new(x, y)));
+        let kept = |ds: &Dataset| ds.features.whole.extent.get().copied();
+        let mut ds = Dataset::new("own", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+        ds.held_in = raster::Crs::Epsg(32631);
+        assert_eq!(ds.extent(), Extent::EMPTY);
+        ds.push(at(1.0, 2.0), vec![Value::Int(1)]);
+        ds.push(at(3.0, 4.0), vec![Value::Int(2)]);
+        assert_eq!(kept(&ds), None);
+        let first = Extent::new(1.0, 2.0, 3.0, 4.0);
+        assert_eq!((ds.extent(), kept(&ds)), (first, Some(first)));
+
+        // The one kept is what is given, with no other look: a box no geometry has shows it.
+        let mut marked = ds.clone();
+        let mark = Extent::new(0.0, 0.0, 9.0, 9.0);
+        marked.features.whole = std::sync::Arc::new(WholeLayer { extent: mark.into(), ..WholeLayer::default() });
+        assert_eq!(marked.extent(), mark);
+        marked.features.set_geometry(0, at(5.0, 5.0), &mut crate::ZmDrops::default());
+        assert_eq!(marked.extent(), Extent::new(3.0, 4.0, 5.0, 5.0));
+
+        let copy = ds.clone();
+        ds.features.set_geometry(1, at(7.0, 8.0), &mut crate::ZmDrops::default());
+        assert_eq!((ds.extent(), copy.extent()), (Extent::new(1.0, 2.0, 7.0, 8.0), first));
+        ds.push(at(-1.0, 0.0), vec![Value::Int(3)]);
+        assert_eq!(ds.extent(), Extent::new(-1.0, 0.0, 7.0, 8.0));
+        ds.features.remove_row(1);
+        assert_eq!(ds.extent(), Extent::new(-1.0, 0.0, 1.0, 2.0));
     }
 
     /// A Shapefile and a GeoPackage read back held in UTM keep the box their read's pass found,

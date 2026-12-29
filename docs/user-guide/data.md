@@ -770,7 +770,9 @@ rustgis-cli run --data permits.geojson \
   such as `Order`, one past 63 bytes, or one that is `id`, `geom` or a system column of the table
   (`xmin`, `xmax`, `cmin`, `cmax`, `ctid`, `tableoid`), is changed (`order_`,
   `pop_max`, `id_`), and one notice lists each change. A date-time with an offset keeps its
-  moment (a `timestamptz` holds it in UTC) and loses the offset, which the notice counts.
+  moment (a `timestamptz` holds it in UTC) and loses the offset, which the notice counts. A
+  date-time without a zone that, taken in its field's [time zone](analysis.md#time-zones), falls
+  outside the years 1 to 9999 in UTC is refused, and nothing is exported.
 - `pg.addLayer` loads the new table. Undo doesn't reach the database: the table stays until you
   drop it.
 
@@ -1643,6 +1645,34 @@ left out of any other address that carries it, saved or recorded, for as long as
 A run holds up to 256 different parameter names; a connection or login with yet another one is
 refused (restart RustGIS, or reuse a name) rather than sent without that protection.
 
+**Moving a token out of an address.** Paste a layer address into **Add Data From URL**,
+**Add Tile Layer** or the **Connect** form of **Add From Service** (not the catalogue
+search, which looks up records rather than adding a layer). If it has one reusable key (such as `api_key`,
+`access_token` or `token`) and a saved web connection at the same scheme, host and port has
+**Login** set to **None**, you can tick **Move token to a saved connection**. Choose the
+connection, even if there's only one. For plain HTTP, confirm sending the login unencrypted.
+**Remember on this computer** is a separate choice, off by default and unavailable in the browser.
+On Android a moved token lasts only for this session, even if you ask to remember it: the phone's
+store can't reserve an empty account for the move.
+
+**Move and Add** or **Move and Connect** sets the connection's query login, or its ArcGIS
+token login for `token` on an ArcGIS connection, before requesting the layer. The connection
+now supplies that login for other requests at its origin too. Existing layers there without a
+chosen connection can start using it, even in place of a token with the same name in their
+address. Layers set to anonymous or assigned to another connection keep that choice.
+A failed login leaves the address alone. A failed download doesn't undo a successful login.
+If a download fails, **Add Data From URL** reopens with the token removed and your connection
+selected, unless you've opened another dialog, changed connections or left that map.
+If the store is busy, can't reserve an empty account or already has a secret for that ID, the
+new login lasts only for this session and RustGIS says so. To stop using it, log out; to remove
+the method too, edit the connection and choose **None**.
+
+Leave the box off to add as before, or cancel without changing the connection. RustGIS doesn't
+create a connection from a token, replace a configured login, or offer to move a signature,
+an address marked with an expiry or several credentials together. In commands, give
+`connection.login` the saved connection's `id` and the address as `moveToken` instead of other
+credentials. Then add the layer with the token removed and that ID as `connection`.
+
 Creating a login requires secure random numbers: the operating system's generator on desktop,
 or the browser's `crypto.getRandomValues` in the web app. If that source is missing or fails,
 RustGIS refuses the login rather than using a predictable fallback. A failed replacement leaves
@@ -1784,7 +1814,9 @@ file (which may be a city model) isn't asked about: it is linked or copied by th
 as before. Files read whole are copied.
 
 On the desktop, **Load All Features** from the layer's menu in Layers reads its features in the
-background, with **Cancel** in the status bar; the layer stays streamed until they are all read.
+background, with **Cancel** in the status bar; the layer stays streamed until they are all read. It
+stays one layer: features that [mix geometry
+types](data-formats.md#features-that-mix-geometry-types) aren't split as in a copied file.
 
 On the desktop, opening a large Shapefile for the first time scans its record headers to build
 a disposable SQLite index outside the dataset directory. Reopening an unchanged file reuses
@@ -2543,7 +2575,9 @@ full resolution, 2.4 at 1 km a pixel and 11 at 10 km. The cast shadows and the s
 as set, as their grids are worked out once over the whole raster. `"none"` or `null`, the default,
 lights with the Z factor at every scale; `zPower` and `zPixelFactor` are refused without `"adjusted"`,
 and a left-out number keeps the layer's. A relief preset keeps the setting, and a project that
-sets it needs `shaded-relief-z-scaling`. The Shaded Relief panel has no row for it yet.
+sets it needs `shaded-relief-z-scaling`. In the Shaded Relief panel, **Adjust Z factor to the scale**
+turns it on with the default power and pixel factor and off again, with the Z factor of the current
+view beside it. The command sets other numbers, which turning it off forgets.
 
 **Tones**, on a grey Shaded Relief layer (`raster.symbology` `"tones": {"shadow", "flat", "highlight"}`),
 choose the three greys of the relief as colors: the **flat** tone is flat ground (default white), the
@@ -2693,9 +2727,10 @@ be read before it moves on, so every step shows. Scripts, models, notebooks, AI 
 line and **Export** wait for each step. The stretch is fixed at the first slice's range, so a
 colour means the same value at every step, and **Export** writes an animation of it. An axis longer
 than the slider's 20,000 steps (hourly ERA5) takes a period with `"start"` and `"end"`; given
-neither (as the dialog adds it), the layer takes 20,000 steps from the one picked. The project
-keeps such a layer by its store (a folder or a web address) and selection, not as a slice, and
-reads the slider's step again when it opens.
+neither (as the dialog adds it), the layer takes 20,000 steps from the one picked. In the desktop
+app, Add Zarr reads the first step (or a folder's slice) on a thread of its own, with **Cancel**.
+The project keeps such a layer by its store (a folder or a web address) and selection, not as a
+slice, and reads the slider's step again when it opens.
 
 ```sh
 rustgis-cli run --cmd 'layer.addZarr={"path":"air.zarr","variable":"t","time":true}' --cmd 'time.export={"path":"t.gif"}'
@@ -2771,7 +2806,8 @@ data may be included in the package. Where a block needs a unique layer name, th
 layers together so a duplicate name stays ambiguous.
 [Map themes](maps.md#map-themes) are left out of a mobile map package, with a notice.
 
-For phones and tablets the package simplifies geometry. It reports what simplifying changes
+For phones and tablets the package simplifies geometry. The vertices it keeps keep their heights and
+measures. It reports what simplifying changes
 or leaves alone (a latitude past a pole taken as the pole, a one-vertex line part left out,
 a feature left as it was or too intricate to
 simplify whole), as Simplify does. Styles can also be imported from the layers of a
@@ -2803,7 +2839,8 @@ closing RustGIS, sign in again or add the protected sources with their credentia
 and user text remain data, so review them before sharing.
 
 A layer added from a saved web-service connection records the connection's id (`"connection"`
-in the `.rgis` file; never its login), so the project needs no token in its addresses. See
+in the `.rgis` file; never its login), including when you move a pasted token to that
+connection as you add the layer. See
 [Web-service logins](#web-service-logins) for what happens when it opens where that connection or
 its login is missing.
 

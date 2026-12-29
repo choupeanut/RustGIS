@@ -39,6 +39,7 @@ pub fn commands() -> Vec<C> {
             r#"{"id": plugin id, "values"?: {widget id: true/false, a whole number, [low, high] (a range), a tree node's or a dropdown option's id, a date "YYYY-MM-DD", or a pick's place: {"lon", "lat"} or {"bbox": [west, south, east, north]} in degrees (null for none)}, "refresh"?: bool (run the panel's state command)}"#,
         ),
         C::new("plugin.prepare", "Prepare Plugin Environment", "Plugins › Manage", prepare).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved))
+            .read_ahead(PREPARING, true, |_, p, _| Ok(prepare_ahead(p).into()))
             .view()
             .params(r#"{"id": plugin id (a process plugin that declares "python": downloads its Python and packages)}"#),
     ]
@@ -208,15 +209,38 @@ fn same_value(a: &Value, b: &Value) -> bool {
 }
 
 /// Makes a Python plugin's environment (it can take minutes: downloads).
-fn prepare(_: &mut Session, p: &Value) -> CmdResult {
+/// What preparing an environment is called while it runs.
+const PREPARING: &str = "Prepare Plugin Environment";
+
+/// Downloads the environment's Python and packages on the thread that runs the read, minutes the
+/// first time. A plugin that isn't installed is the command's to refuse.
+#[cfg(not(target_arch = "wasm32"))]
+fn prepare_ahead(p: &Value) -> Option<super::reads::ReadWork> {
+    let id = ps(p, "id").filter(|id| rustgis_plugins::get(id).is_some())?.to_string();
+    Some(super::reads::ahead(PREPARING, format!("plugin.prepare:{id}"), move || make_env(&id)))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn prepare_ahead(_: &Value) -> Option<super::reads::ReadWork> {
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn make_env(id: &str) -> Result<std::path::PathBuf, String> {
+    rustgis_plugins::pyenv::prepare(id, &mut |line| log::info!("plugin {id}: {line}"))
+}
+
+fn prepare(s: &mut Session, p: &Value) -> CmdResult {
     let id = ps(p, "id").ok_or("id is required")?;
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let python = rustgis_plugins::pyenv::prepare(id, &mut |line| log::info!("plugin {id}: {line}"))?;
+        let made = super::reads::take::<Result<std::path::PathBuf, String>>(s, &format!("plugin.prepare:{id}"));
+        let python = made.unwrap_or_else(|| make_env(id))?;
         Ok(json!({"id": id, "python": python.display().to_string()}))
     }
     #[cfg(target_arch = "wasm32")]
     {
+        let _ = s;
         Err(format!("{id}: Python environments need the desktop app or rustgis-cli"))
     }
 }
@@ -476,6 +500,7 @@ fn layers_of(s: &Session) -> Value {
             .layers
             .iter()
             .map(|l| {
+                let (heights, measures) = super::project::heights_and_measures(l);
                 json!({
                     "id": l.id, "name": l.name, "raster": l.is_raster(), "visible": l.visible,
                     "geometry": format!("{:?}", l.dataset.geometry_type), "features": l.feature_count(),
@@ -486,6 +511,7 @@ fn layers_of(s: &Session) -> Value {
                     "transparency": super::project::percent(l.transparency),
                     "crs": layer_crs(l).map(crs_name),
                     "verticalCrs": (!l.is_raster()).then(|| rustgis_data::exchange::vertical_of(&l.dataset)).flatten(),
+                    "heights": heights, "measures": measures,
                     "group": s.map().group_of(l.id).map(|g| g.name.as_str()),
                     "fields": l.dataset.fields.iter().map(|f| json!({"name": f.name, "type": format!("{:?}", f.ty)})).collect::<Vec<_>>(),
                 })
@@ -1493,6 +1519,26 @@ mod tests {
         let layers = layers_of(&s);
         let of = |name: &str| layers.as_array().unwrap().iter().find(|l| l["name"] == name).unwrap()["verticalCrs"].clone();
         assert_eq!((&of("zm")["code"], &of("zm")["unitToMetre"], of("m")), (&json!("EPSG:5773"), &json!(1.0), Value::Null));
+
+        let held = |name: &str| {
+            layers.as_array().unwrap().iter().find(|l| l["name"] == name).map(|l| (l["heights"].clone(), l["measures"].clone()))
+        };
+        assert_eq!(held("zm"), Some((json!("all"), json!("all"))));
+        assert_eq!(held("m"), Some((json!("none"), json!("all"))));
+        // Read in place, of the features loaded: unknown while there are none.
+        let rows = s.map().layers.iter().find(|l| l.name == "zm").unwrap().dataset.features.clone();
+        s.run("layer.addData", &json!({"path": file("zm.gpkg"), "stream": true})).unwrap();
+        for (loaded, said) in [(rustgis_data::Features::default(), Value::Null), (rows, json!("all"))] {
+            s.map_mut().layers.iter_mut().find(|l| l.is_streamed()).unwrap().dataset.features = loaded;
+            let layer = layers_of(&s).as_array().unwrap().iter().find(|l| l["streamed"] == true).unwrap().clone();
+            assert_eq!((&layer["heights"], &layer["measures"]), (&said, &said));
+            // What the Assistant is given of a layer named in a request says it too.
+            let layer = s.map().layers.iter().find(|l| l.is_streamed()).unwrap();
+            let described = crate::cmd::project::layer_description(layer, false);
+            assert_eq!((&described["heights"], &described["streamed"]), (&said, &json!(true)));
+            assert_eq!(described["loaded"], layer.dataset.features.len());
+        }
+        s.map_mut().layers.retain(|l| !l.is_streamed());
 
         let mut bridge = Bridge::new(&mut s, plugin, fetch::Calls::for_plugin("eng-measures"));
         let plain = bridge.call("host.features", &json!({"layer": "zm"})).unwrap();

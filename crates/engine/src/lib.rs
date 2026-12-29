@@ -158,6 +158,8 @@ pub(crate) enum ScopedRead {
     AmbiguousAreas,
     /// Both callers select package listing on native targets.
     Package,
+    /// Both callers have an export's file written off the window on native targets.
+    Export,
 }
 
 /// Whether a script can run a command on a copy and replay the line on the live session.
@@ -303,9 +305,12 @@ impl CommandSpec {
         };
         self
     }
-    /// An export's progress label and the preparation function that captures its inputs.
+    /// An export's progress label and the preparation function that captures its inputs. One an
+    /// agent asks for is written off the window too, unless `scoped_read` after this says not.
     pub(crate) const fn export(mut self, name: &'static str, start: cmd::exports::Start) -> Self {
         self.off_the_window = OffTheWindow::Export { name, start, opens: None };
+        debug_assert!(matches!(self.scoped_read, ScopedRead::None), "scoped_read follows export, which sets its own");
+        self.scoped_read = ScopedRead::Export;
         self
     }
     /// What an export opens in the session before its preparation function reads it (a saved login
@@ -1245,6 +1250,9 @@ pub struct Session {
     pub(crate) landed_open_inputs: Vec<project_log::LandedOpenInput>,
     /// The reads of that kind still to land, by the open and the file ([`Session::note_open_reads`]).
     pub(crate) open_reads: std::collections::BTreeMap<(u64, String), project_log::OpenRead>,
+    /// Those whose layer has left the map since, for Undo to bring back: at most one for each of
+    /// the rasters the open project was opened with.
+    left_open_reads: Vec<project_log::LeftOpenRead>,
     /// Non-mark fingerprints already evicted past [`project_log::LOG_LIST_ITEMS`] for an open
     /// generation while deferred reads for that open are still outstanding, so a shared sidecar
     /// (e.g. `scene.wld` shared by `scene.tif` and `scene.tiff`) past the 100-item limit is
@@ -1492,6 +1500,9 @@ pub struct Session {
     pub(crate) saved_over: Vec<rustgis_map::source::Versions>,
     /// The feature cache fills itself after projection changes (Data › Feature Cache).
     pub auto_cache: bool,
+    /// How many times that was turned off, by anyone: a turn-on asked for before the last of them
+    /// doesn't turn it back on when its fill lands.
+    pub auto_cache_offs: u64,
     /// The scale a lone point is zoomed to (the app's Point Scale setting); None: the point's
     /// neighbourhood. Not in the project. A script or model's copy (`workflows::ahead_on_copy`)
     /// takes it; other copies (a layout preview, a QGIS import) run no zoom to a point.
@@ -1633,6 +1644,11 @@ pub struct Session {
     /// Shared record of streamed layers left empty and editable-layer row IDs brought back by a
     /// checkpoint restore in the running command/script (#4884).
     restored_checkpoint: Option<std::sync::Arc<checkpoints::Restored>>,
+    /// The editable database layers as each transaction running now started, outermost first.
+    layers_at_start: Vec<checkpoints::Started>,
+    /// The bytes a checkpoint restore may hold row ids in, when a test sets them.
+    #[cfg(test)]
+    restore_budget: Option<usize>,
     /// File writes committed inside the outer command, retained through layer removal or a
     /// project replacement so its rollback can restore the current source-file record.
     published_syncs: Vec<(u64, String, rustgis_data::sync::Synced)>,
@@ -2395,6 +2411,7 @@ impl Session {
             log: project_log::SessionLog::default(),
             landed_open_inputs: Vec::new(),
             open_reads: std::collections::BTreeMap::new(),
+            left_open_reads: Vec::new(),
             open_read_seen: std::collections::BTreeMap::new(),
             opened_package: None,
             file_identity: 0,
@@ -2506,6 +2523,7 @@ impl Session {
             topology_errors: Vec::new(),
             measurements: Vec::new(),
             auto_cache: false,
+            auto_cache_offs: 0,
             point_scale: None,
             packages_folder: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -2555,6 +2573,9 @@ impl Session {
             restores: 0,
             archive_restores: 0,
             restored_checkpoint: None,
+            layers_at_start: Vec::new(),
+            #[cfg(test)]
+            restore_budget: None,
             published_syncs: Vec::new(),
             actor: None,
             back: Vec::new(),
@@ -3169,6 +3190,7 @@ impl Session {
             let files_before: Vec<String> = self.mbtiles_files().map(str::to_string).collect();
             let history_before = self.history_position();
             let kept_before = self.undo.len() + self.redo.len();
+            let restores = self.restores;
             // What frames drew since the last command isn't this command's conversion.
             let _ = rustgis_data::raster::crs::take_converted();
             self.crs_converted_elsewhere.clear();
@@ -3236,7 +3258,8 @@ impl Session {
                             None => project_log::kept_and_partial(params),
                         };
                         let project = (project_log::kept_name(&self.title()), self.opened);
-                        let e = project_log::entry(project, id, params, partial, &res, at, start.elapsed());
+                        let mut e = project_log::entry(project, id, params, partial, &res, at, start.elapsed());
+                        e.restored = self.restores != restores;
                         self.log_entry(e, joins && res.is_ok());
                     }
                 }));
@@ -4009,6 +4032,9 @@ impl Session {
         let archive_restores = self.archive_restores;
         let run_checked = |s: &mut Session| {
             let res = run(s);
+            if res.is_ok() && spec.mutates {
+                s.settle_frame_themes();
+            }
             if res.is_ok() && !s.request_only && s.restores == restores && s.archive_restores == archive_restores && !high_before.is_empty()
             {
                 reconcile_high_source_keys(&mut high_before, &mut s.project, &mut s.constructions)?;
@@ -4028,6 +4054,14 @@ impl Session {
         }
         self.keep_open_layout();
         res.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+
+    /// After every command that may change the project, in its own undo step: a map frame doesn't
+    /// keep following a map theme its map no longer has ([`cmd::themes::settle_frame_themes`]).
+    fn settle_frame_themes(&mut self) {
+        if let Some(said) = cmd::themes::settle_frame_themes(&mut self.project) {
+            self.notify_loss(rustgis_data::loss::LossCode::ChangedRepaired, said);
+        }
     }
 
     fn restored(&self) -> Restored {
@@ -4054,12 +4088,15 @@ impl Session {
         f: impl FnOnce(&mut Session) -> CmdResult,
     ) -> CmdResult {
         let snapshot = mutates.then(|| self.project.clone());
+        let layers_at_start = self.layers_at_start.len();
+        self.layers_at_start.extend(snapshot.iter().flat_map(checkpoints::Started::of));
         let construction_snapshot = self.constructions.clone();
         let trust = (self.trusted_tasks.clone(), self.trusted_models.clone(), self.trusted_notebooks.clone());
         let state = self.state;
         let start_user_steps = self.user_steps;
         let start_archive_restores = self.archive_restores;
         let saved_restored = self.restored_checkpoint.clone();
+        let restores = self.restores;
         // The merge key asked for applies to this command only, whatever it does; and to a
         // command run by itself, not to those it runs.
         let merge = if self.depth == 0 { self.merge.take() } else { None };
@@ -4106,11 +4143,19 @@ impl Session {
         // the enclosing command's after it (#3837).
         let landing = mutates.then(|| self.reliefs_landing.clone());
         let outer_said = std::mem::take(&mut self.reliefs_said_now);
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self))).unwrap_or_else(|payload| {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let res = f(self);
+            if res.is_ok() && mutates {
+                self.settle_frame_themes();
+            }
+            res
+        }))
+        .unwrap_or_else(|payload| {
             // A bug in RustGIS: said as one, with a reference to its details in Messages.
             let incident = rustgis_data::incident::caught(payload.as_ref());
             Err(rustgis_data::incident::message(label, mutates, &incident.id))
         });
+        self.layers_at_start.truncate(layers_at_start);
         self.shared_steps = outer_steps;
         self.depth = self.depth.saturating_sub(1);
         if self.depth == 0 {
@@ -4251,6 +4296,7 @@ impl Session {
                 }
                 self.user_steps = start_user_steps;
                 self.restored_checkpoint = saved_restored;
+                self.restores = restores;
                 if let Some(c) = counts {
                     self.edit_counts = c;
                 }
@@ -4689,12 +4735,8 @@ impl Session {
                     dates.push(note.map_text(|note| format!("{}: {lead} (Load All Features counts them all); so far, {note}", layer.name)));
                 }
                 if let Some(note) = rounded {
-                    dates.push(note.map_text(|note| {
-                        format!(
-                            "{}: some date-times in it have digits past the microsecond and are rounded (Load All Features counts them all); so far, {note}",
-                            layer.name
-                        )
-                    }));
+                    // The note says whether they are date-times or numbers.
+                    dates.push(note.map_text(|note| format!("{}: so far, {note} (Load All Features counts them all)", layer.name)));
                 }
                 if let Some(note) = layer.source.as_mut().and_then(|source| source.take_null_text()) {
                     dates.push(note.map_text(|note| {
@@ -6563,8 +6605,9 @@ impl Session {
     }
 
     /// After undo, redo or a rollback swaps the project: a streamed layer still on the same opening
-    /// of its source keeps what its reads have said ([`SourceLayer::keep_read_notes`]), so a note
-    /// isn't said again because a project from before it was said came back.
+    /// of its source keeps what its reads have said ([`SourceLayer::keep_read_notes`]), and a raster
+    /// the failure it has said, so neither is said again because a project from before it was said
+    /// came back; the session log follows the reads still to land ([`Session::follow_open_reads`]).
     ///
     /// [`SourceLayer::keep_read_notes`]: rustgis_map::source::SourceLayer::keep_read_notes
     fn keep_read_notes(&mut self, before: &Project) {
@@ -6573,7 +6616,11 @@ impl Session {
             if let (Some(source), Some(live)) = (l.source.as_mut(), live.and_then(|o| o.source.as_ref())) {
                 source.keep_read_notes(live);
             }
+            if let (Some(raster), Some(live)) = (l.raster.as_mut(), live.and_then(|o| o.raster.as_ref())) {
+                raster.keep_error_said(live);
+            }
         }
+        self.follow_open_reads(before);
     }
 
     fn open_layout_name(&self) -> Option<String> {
@@ -7255,7 +7302,9 @@ pub(crate) fn style_read_notices<'a>(
     use rustgis_data::loss::LossCode;
     let layers: Vec<_> = layers.into_iter().collect();
     let styles: Vec<_> = styles.into_iter().collect();
-    let mut notices: Vec<_> = levels_unread_notice(layers.iter().copied(), styles.iter().copied()).into_iter().collect();
+    let unread: Vec<_> =
+        layers.iter().map(|l| (&l.name, l.levels_unread.all)).chain(styles.iter().map(|s| (&s.name, s.levels_unread))).collect();
+    let mut notices = unread_notices(&unread);
     for (dropped, code, message) in [
         (true, LossCode::DroppedOverLimit, "{n} line stroke(s) past the limit of {limit} in {names} dropped while reading"),
         (false, LossCode::ChangedRepaired, "{n} line stroke setting(s) in {names} brought into range while reading"),
@@ -7286,22 +7335,33 @@ pub(crate) fn style_read_notices<'a>(
     notices
 }
 
-/// Fill or outline levels read otherwise, named only for the items the read retains.
-fn levels_unread_notice<'a>(
-    layers: impl IntoIterator<Item = &'a rustgis_map::Layer>,
-    styles: impl IntoIterator<Item = &'a project::StyleItem>,
-) -> Option<(rustgis_data::loss::LossCode, notice_text::NoticeText)> {
-    let read = layers.into_iter().map(|l| (&l.name, l.levels_unread.all)).chain(styles.into_iter().map(|s| (&s.name, s.levels_unread)));
-    let (mut n, mut names) = (0u64, Vec::new());
-    for (name, count) in read.filter(|(_, count)| *count > 0) {
-        n += u64::from(count);
-        names.push(format!("'{}'", project::short_name(name)).into());
-    }
-    (n > 0).then(|| {
-        let text = notice_text::NoticeText::format(
+/// Fill or outline levels read otherwise and settings that didn't read, each named only for the
+/// items the read retains.
+fn unread_notices(read: &[(&String, rustgis_map::fills::Unread)]) -> Vec<(rustgis_data::loss::LossCode, notice_text::NoticeText)> {
+    use notice_text::NoticeText;
+    use rustgis_data::loss::LossCode;
+    let said = |code: LossCode, message: &'static str, of: fn(&rustgis_map::fills::Unread) -> u32| {
+        let (mut n, mut names) = (0u64, Vec::new());
+        for (name, count) in read.iter().map(|(name, unread)| (name, of(unread))).filter(|(_, count)| *count > 0) {
+            n = n.saturating_add(u64::from(count));
+            names.push(format!("'{}'", project::short_name(name)).into());
+        }
+        let args = |names| [("n", n.to_string().into()), ("names", NoticeText::list_capped(names))];
+        (n > 0).then(|| (code, NoticeText::format(message, args(names))))
+    };
+    [
+        said(
+            LossCode::ApproximatedLevels,
             "{n} fill or outline level(s) in {names} that aren't whole numbers from 0 to 255 read as the nearest one, or as none (a fill at its place in its stack, an outline with its feature's top fill)",
-            [("n", n.to_string().into()), ("names", notice_text::NoticeText::list_capped(names))],
-        );
-        (rustgis_data::loss::LossCode::ApproximatedLevels, text)
-    })
+            |unread| unread.levels,
+        ),
+        said(
+            LossCode::DroppedValue,
+            "{n} setting(s) in {names} left out (damaged, a later version's, or past a limit): each is as if the file didn't give it, except that a colour ramp with an unknown name is drawn gray",
+            |unread| unread.settings,
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }

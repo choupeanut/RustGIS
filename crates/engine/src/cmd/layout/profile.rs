@@ -28,6 +28,7 @@ const PROFILE_KEYS: &[&str] = &[
     "guides",
     "color",
     "exaggeration",
+    "scale",
 ];
 /// What places a profile beside its frame, which one along a section over the ground has not.
 const ATTACHED_KEYS: [&str; 3] = ["side", "gap", "thickness"];
@@ -48,7 +49,7 @@ fn frame_parts<'a>(s: &'a Session, l: &'a Layout, frame: u32) -> Result<(&'a Map
     let ElementKind::MapFrame { map, sections, .. } = &e.kind else {
         return Err(format!("element {frame} isn't a map frame"));
     };
-    let m = s.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(map)).ok_or_else(|| format!("no map '{map}'"))?;
+    let m = s.project.maps.iter().find(|m| m.is_called(map)).ok_or_else(|| format!("no map '{map}'"))?;
     Ok((m, sections, (e.x, e.y, e.w, e.h)))
 }
 
@@ -174,6 +175,25 @@ fn profile_params(s: &Session, l: &Layout, p: &Value, mut base: Profile) -> Resu
             }
         }
     }
+    let free = line.is_some_and(|line| line.path().is_some());
+    match p.get("scale") {
+        None => {
+            // Moved beside its frame, it is at the map's scale as that is. (One whose section is
+            // gone keeps it for the line that takes its place.)
+            if base.frame_scale && line.is_some() && !free {
+                base.frame_scale = false;
+                held.push(SCALE_DROPPED.to_string());
+            }
+        }
+        Some(Value::Null) => base.frame_scale = false,
+        Some(Value::String(v)) if v.trim().eq_ignore_ascii_case("frame") => {
+            if !free {
+                return Err("\"scale\": \"frame\" is for a profile of a line or path section: beside its frame a profile is already at the map's scale".into());
+            }
+            base.frame_scale = true;
+        }
+        Some(_) => return Err("scale is \"frame\", or null".into()),
+    }
     if let Some(n) = given_layer_in(map, p, "a raster layer's name")? {
         base.layer = profile_layer(map, n)?;
     }
@@ -279,9 +299,9 @@ pub(in crate::cmd::layout) fn add_profile(s: &mut Session, p: &Value) -> CmdResu
     let li = index(s, p)?;
     let l = s.project.layouts.get(li).ok_or("no layout")?;
     let frame = frame_of(l, p)?;
-    let (map, sections, frame_box) = frame_parts(s, l, frame)?;
+    let (_, sections, frame_box) = frame_parts(s, l, frame)?;
     let first = sections.first().ok_or("the frame has no section line: add one first (layout.addElement with kind section)")?;
-    let layer = if gives(p, "layer") { String::new() } else { first_profile_layer(map)? };
+    let layer = if gives(p, "layer") { String::new() } else { first_profile_layer(&*frame_shown(s, l, frame)?)? };
     let base = Profile::new(frame, first.name.clone(), layer, ProfileSide::default_for(&first.line));
     let (mut new, mut held) = profile_params(s, l, p, base)?;
     // Titled with its layer's name unless given one ("" for none), as a colorbar is; a name
@@ -294,9 +314,16 @@ pub(in crate::cmd::layout) fn add_profile(s: &mut Session, p: &Value) -> CmdResu
     }
     let boxed = ["x", "y", "w", "h"].iter().any(|k| gives(p, k));
     let rect = if l.is_free_profile(&new) {
-        // Under its frame, as wide, unless placed.
+        // Under its frame, as wide, unless placed; at its frame's scale, as wide as that says.
         let (fx, fy, fw, fh) = frame_box;
-        own_box(p, (fx, fy + fh + PROFILE_GAP, fw, PROFILE_THICKNESS), &mut held)?
+        let mut rect = own_box(p, (fx, fy + fh + PROFILE_GAP, fw, PROFILE_THICKNESS), &mut held)?;
+        if let Some((w, _)) = l.frame_scale_width(&new) {
+            if gives(p, "w") {
+                held.push(width_not_used(rect.2, w));
+            }
+            rect.2 = w;
+        }
+        rect
     } else if boxed {
         return Err("a profile's box is its frame's side: give it a gap and a thickness (mm), not x, y, w or h".into());
     } else {
@@ -316,6 +343,11 @@ pub(in crate::cmd::layout) fn add_profile(s: &mut Session, p: &Value) -> CmdResu
     // Along a frame near the page's edge, it can lie past it (#3389).
     say_off_page(s, li, id);
     Ok(json!({"element": id}))
+}
+
+/// What a width given to a profile at its frame's scale is told.
+fn width_not_used(given: f64, kept: f64) -> String {
+    format!("w {given} not used: at its frame's scale the profile is {kept:.2} mm wide")
 }
 
 /// The box of a profile placed by its own `x`, `y`, `w` and `h` (mm), over `now`, held to an
@@ -376,7 +408,14 @@ pub(in crate::cmd::layout) fn update_profile(s: &mut Session, p: &Value, li: usi
     let (_, _, frame_box) = frame_parts(s, l, new.frame)?;
     let mut placed = None;
     if boxed && l.is_free_profile(&new) {
-        placed = Some(own_box(p, (e.x, e.y, e.w, e.h), &mut held)?);
+        let mut rect = own_box(p, (e.x, e.y, e.w, e.h), &mut held)?;
+        if let Some((w, _)) = l.frame_scale_width(&new) {
+            if given_num(p, "w", "a number of mm")?.is_some_and(|v| (v - w).abs() > 1e-9) {
+                held.push(width_not_used(rect.2, w));
+            }
+            rect.2 = w;
+        }
+        placed = Some(rect);
     } else if boxed {
         // What isn't given is where it would sit now, on its side after this change.
         let (x, y, w, h) = new.rect(frame_box);
@@ -395,7 +434,7 @@ pub(in crate::cmd::layout) fn update_profile(s: &mut Session, p: &Value, li: usi
         }
     }
     // A change of its box or its base can cut a profile at its exaggeration's top.
-    let reread = ["section", "layer", "band", "side", "fills"].iter().any(|k| gives(p, k))
+    let reread = ["section", "layer", "band", "side", "fills", "scale"].iter().any(|k| gives(p, k))
         // (Null too, which gives a `max` kept beside it back its reading.)
         || p.get("exaggeration").is_some()
         || (new.exaggeration.is_some() && (boxed || gives(p, "thickness") || p.get("min").is_some()))
@@ -449,12 +488,54 @@ pub(in crate::cmd::layout) fn say_profile_drawn(s: &mut Session, li: usize, id: 
     super::checks::say(s, li, id, ElementCheck::Profile);
 }
 
-/// [`say_profile_drawn`] for profile `id` of `layout`, of `maps`.
-pub(in crate::cmd::layout) fn check_profile(layout: &Layout, maps: &[Map], id: u32, say: &mut Said) {
-    let notes = rustgis_render::layout::profile_not_drawn(layout, maps, id).into_iter().map(|n| (n, 1)).collect();
-    for note in rustgis_render::layout::profiles_notice(&notes, 1) {
-        say.warn(note);
+/// [`say_profile_drawn`] for the profiles `ids` of `layout`, of `maps`, one notice of a kind.
+pub(in crate::cmd::layout) fn check_profiles(layout: &Layout, maps: &[Map], ids: &[u32], say: &mut Said) {
+    let notes = ids.iter().filter_map(|&id| rustgis_render::layout::profile_not_drawn(layout, maps, id));
+    for note in rustgis_render::layout::profiles_notice(&notes.map(|n| (n, 1)).collect(), 1) {
+        say.note(note);
     }
+}
+
+/// Said of a profile at its frame's scale whose section line comes to lie beside the frame.
+pub(in crate::cmd::layout) const SCALE_DROPPED: &str = "scale dropped: beside its frame a profile is already at the map's scale";
+
+/// Takes the frame's scale from the profiles of section line `name` of frame `frame` when the line
+/// isn't over the ground (#5194): turned so, it has no ground length to be as wide as. Gives what
+/// to say of each.
+pub(in crate::cmd::layout) fn drop_frame_scales(l: &mut Layout, frame: u32, name: &str) -> Vec<String> {
+    let free = match l.element(frame).map(|e| &e.kind) {
+        Some(ElementKind::MapFrame { sections, .. }) => {
+            Section::find(sections, name).and_then(|i| sections.get(i)).is_none_or(|s| s.line.path().is_some())
+        }
+        _ => true,
+    };
+    if free {
+        return Vec::new();
+    }
+    let mut dropped = Vec::new();
+    for e in &mut l.elements {
+        if let ElementKind::Profile(p) = &mut e.kind
+            && p.frame == frame
+            && p.frame_scale
+            && p.section.trim().to_lowercase() == name.trim().to_lowercase()
+        {
+            p.frame_scale = false;
+            dropped.push(format!("'{}': {SCALE_DROPPED}", e.name));
+        }
+    }
+    dropped
+}
+
+/// Says which profiles of frame `frame` can't be as wide as its scale asks (#5194), after its view
+/// or a section line changed.
+pub(in crate::cmd::layout) fn say_profiles_unscaled(s: &mut Session, li: usize, frame: u32) {
+    let Some(l) = s.project.layouts.get(li) else { return };
+    let held = l.elements.iter().filter(|e| {
+        matches!(&e.kind, ElementKind::Profile(p) if p.frame == frame
+            && l.frame_scale_width(p).is_some_and(|(kept, natural)| kept != natural))
+    });
+    let held: Vec<u32> = held.filter(|e| e.visible).map(|e| e.id).collect();
+    super::checks::say_each(s, li, &held, ElementCheck::Profile);
 }
 
 /// The profiles of section line `old` of frame `frame` named `new` instead, after the line was
