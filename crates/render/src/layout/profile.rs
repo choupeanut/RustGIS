@@ -406,12 +406,11 @@ pub(super) fn profile_note(e: &rustgis_map::layout::Element, read: &Result<(Prof
     }
 }
 
-/// What an export of `pages` pages says of its profiles ([`profiles_not_drawn`]), each with the
-/// pages it is on: one notice for those not drawn, each named with its reason, one for those read
-/// at fewer samples than cells, one for those drawn with gaps, and one for those cut at their
-/// axis' given ends, each with the pages it is on
-/// over several; the profiles counted, the first ten named. Each notice has its loss code: what was
-/// left out as `dropped.profile`, what was drawn otherwise than given as `approximated.profile`.
+/// What an export of `pages` pages says of its profiles ([`profiles_not_drawn`]): one notice of
+/// each kind (not drawn, read at fewer samples than cells, drawn with gaps and so on), the profiles
+/// counted and the first ten named, each with its reason or count and, over several pages, the pages
+/// it is on. Each notice has its loss code: what was left out as `dropped.profile`, what was drawn
+/// otherwise than given as `approximated.profile`.
 pub fn profiles_notice(notes: &BTreeMap<ProfileNote, usize>, pages: usize) -> Vec<rustgis_data::loss::Note> {
     use rustgis_data::loss::{LossCode, Note};
     let dropped = |text| Note::loss(LossCode::DroppedProfile, text);
