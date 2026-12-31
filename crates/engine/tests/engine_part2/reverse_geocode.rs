@@ -75,3 +75,14 @@ fn reverse_geocoding_a_point() {
         assert!(s.run("map.reverseGeocode", &bad).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn reverse_geocoding_leaves_undo_and_redo_alone() {
+    let (base, _) = serve(&[("lat=0.000000", r#"{"error":"Unable to geocode"}"#)]);
+    let mut s = new_session(Project::default());
+    s.run("layer.addDataText", &json!({"fileName": "sites.csv", "text": "x,y\n1,2\n"})).unwrap();
+    s.run("edit.undo", &json!(null)).unwrap();
+    s.run("map.reverseGeocode", &json!({"lon": 0, "lat": 0, "url": base})).unwrap();
+    s.run("edit.redo", &json!(null)).unwrap();
+    assert!(s.map().layer_by_name("sites").is_some());
+}
