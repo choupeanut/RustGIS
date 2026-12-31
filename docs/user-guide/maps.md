@@ -776,10 +776,12 @@ fetches them again.
 the shown web overlays again every 1, 5, 15, 30 or 60 minutes (`ui.map.autoRefresh {"minutes": 5}`;
 0 turns it off), for services whose pictures change, such as weather or traffic. Basemaps keep
 their cached tiles, as public tile servers ask. Check that the service allows the interval you pick.
-An address the server said to wait for (`Retry-After`) is left until then. In the web app the
+An address the server said to wait for (`Retry-After`) is left until then (a
+COG or PMTiles file is left whole). In the web app the
 browser may answer from its own cache for as long as the service says a tile stays fresh.
 An overlay is empty until its new tiles arrive, and stays empty while there is no connection. A
-style or TileJSON address isn't read again this way: use **Reload**. The setting lasts until you
+style or TileJSON address isn't read again this way, and the tiles it leads to stay as they are:
+use **Reload** to update such an overlay. The setting lasts until you
 open or start another project, and isn't saved.
 
 ### Taking a region offline
