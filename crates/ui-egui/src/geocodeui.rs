@@ -129,7 +129,13 @@ pub(crate) struct Nominatim {
     open: Arc<AtomicUsize>,
     /// Requests asked for while it couldn't take one, in the order asked.
     queued: VecDeque<(String, Answer)>,
+    /// A shorter wait for an answer than [`ANSWER_WITHIN`] (tests).
+    timeout: Option<std::time::Duration>,
 }
+
+/// How long the public Nominatim may take to answer before its request is given up: the others
+/// wait behind it. The browser's fetch keeps its own limit.
+const ANSWER_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
 
 impl Nominatim {
     /// Whether a request made now would go straight out, none waiting ahead of it.
@@ -147,8 +153,10 @@ impl Nominatim {
         self.sent = Some(Instant::now());
         self.open.fetch_add(1, Ordering::AcqRel);
         let open = self.open.clone();
-        cache::download(
+        cache::download_within(
             url,
+            cache::MAX_DOWNLOAD,
+            self.timeout.unwrap_or(ANSWER_WITHIN),
             Box::new(move |r| {
                 open.fetch_sub(1, Ordering::AcqRel);
                 *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
@@ -787,6 +795,20 @@ mod tests {
         app.ui.geocode.nominatim.sent = Some(Instant::now() - std::time::Duration::from_secs(2));
         poll(&mut app, &egui::Context::default());
         assert_eq!(requests(&held), 3, "the replaced project's point stays here");
+    }
+
+    #[test]
+    fn an_unanswered_request_is_given_up_so_the_next_can_go() {
+        let _turn = crate::fetching::turn();
+        // Takes the connection and never answers.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut nominatim = Nominatim { timeout: Some(std::time::Duration::from_millis(200)), ..Nominatim::default() };
+        let slot = Answer::default();
+        nominatim.send(&format!("http://{}/reverse", silent.local_addr().unwrap()), slot.clone());
+        cache::wait(std::time::Duration::from_secs(10));
+        assert!(matches!(take(&slot), Some(Err(_))), "given up");
+        nominatim.sent = None;
+        assert!(nominatim.ready());
     }
 
     /// The actual status bar owns Cancel, even when the original dialog is closed. A late

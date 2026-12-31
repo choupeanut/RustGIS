@@ -377,7 +377,7 @@ The other way round, right-click the map and pick **Find Address Here** to get t
 that point from OpenStreetMap's Nominatim, with how far from the point the place it found is. The
 clicked coordinates go to that server. The app's own lookups there (Find Address Here, Find
 Place, the search box, Directions and Geocode Addresses) share one queue: each waits until the
-one before is answered and 1.1 seconds have passed since it was sent, as the server's
+one before is answered (the desktop app gives up on one after a minute) and 1.1 seconds have passed since it was sent, as the server's
 [usage policy](https://operations.osmfoundation.org/policies/nominatim/) asks. Commands aren't
 counted in it. From the command line or a desktop script, `map.reverseGeocode` takes `lon` and
 `lat` (in the web app, which can't run it from a script, use the map's menu), and also asks a
