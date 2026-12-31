@@ -625,12 +625,24 @@ mod tests {
     use super::*;
 
     /// The requests a test's geocoder got, and the callbacks still waiting for an answer.
-    type Held = std::sync::Arc<std::sync::Mutex<(Vec<String>, Vec<cache::Done>)>>;
+    #[derive(Clone, Default)]
+    struct Held(std::sync::Arc<std::sync::Mutex<(Vec<String>, Vec<cache::Done>)>>);
+
+    /// Answers what is still held, so no download stays counted as under way for later tests.
+    /// Declare it after the app and the fetcher's turn, so it drops before them.
+    impl Drop for Held {
+        fn drop(&mut self) {
+            let waiting = std::mem::take(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()).1);
+            for done in waiting {
+                done(Err("the test ended".into()));
+            }
+        }
+    }
 
     /// Holds every request instead of sending it (while [`crate::fetching::turn`] is held).
     fn hold_requests() -> Held {
         let held = Held::default();
-        let got = held.clone();
+        let got = held.0.clone();
         cache::set_fetcher(move |url, done| {
             let mut got = got.lock().unwrap();
             got.0.push(cache::split_download_limit(&url).0.to_string());
@@ -640,14 +652,14 @@ mod tests {
     }
 
     fn requests(held: &Held) -> usize {
-        held.lock().unwrap().0.len()
+        held.0.lock().unwrap().0.len()
     }
 
     #[test]
     fn another_geocoders_batch_does_not_postpone_find_address() {
         let _turn = crate::fetching::turn();
-        let held = hold_requests();
         let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let held = hold_requests();
         // A PDOK or own-server batch sent a moment ago.
         app.ui.geocode.sent = Some(Instant::now());
         find_address(&mut app, Coord::new(2.0, 48.0));
@@ -658,8 +670,8 @@ mod tests {
     #[test]
     fn find_address_waits_for_the_request_of_a_project_since_replaced() {
         let _turn = crate::fetching::turn();
-        let held = hold_requests();
         let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let held = hold_requests();
         let ctx = egui::Context::default();
         find_address(&mut app, Coord::new(2.0, 48.0));
         poll(&mut app, &ctx);
@@ -670,7 +682,7 @@ mod tests {
         app.ui.geocode.nominatim.sent = Some(Instant::now() - std::time::Duration::from_secs(2));
         poll(&mut app, &ctx);
         assert_eq!(requests(&held), 1, "one request at a time");
-        let first = held.lock().unwrap().1.remove(0);
+        let first = held.0.lock().unwrap().1.remove(0);
         first(Ok(b"{}".to_vec()));
         poll(&mut app, &ctx);
         assert_eq!(requests(&held), 2);
@@ -680,7 +692,6 @@ mod tests {
     fn find_address_waits_its_turn_after_find_place() {
         use egui_kittest::kittest::Queryable;
         let _turn = crate::fetching::turn();
-        let held = hold_requests();
         let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
         app.dialogs.open("findPlace", &app.session).unwrap();
         app.dialogs.a = "Paris".into();
@@ -690,6 +701,7 @@ mod tests {
             },
             app,
         );
+        let held = hold_requests();
         h.step();
         h.get_by_label("Search").click();
         h.step();
