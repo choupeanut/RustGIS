@@ -25,7 +25,7 @@ pub(crate) struct AutoRefresh {
 
 /// The templates of the map's shown web overlays.
 fn overlays(app: &RustGisApp) -> Vec<&str> {
-    let web = |url: &str| url.starts_with("http://") || url.starts_with("https://");
+    let web = rustgis_engine::map::tiles::is_web;
     app.session.map().tiles.iter().filter(|t| t.overlay && t.visible && web(&t.url)).map(|t| t.url.as_str()).collect()
 }
 
@@ -41,8 +41,11 @@ pub(crate) fn minutes(app: &RustGisApp) -> Option<u64> {
 
 /// `ui.map.autoRefresh {"minutes": 0..=1440}`; 0 turns it off.
 pub(crate) fn command(app: &mut RustGisApp, p: &Value) -> Result<Value, String> {
-    let minutes =
-        p.get("minutes").and_then(Value::as_u64).filter(|m| *m <= MAX_MINUTES).ok_or("minutes is a whole number from 0 (off) to 1440")?;
+    let minutes = p
+        .get("minutes")
+        .and_then(Value::as_u64)
+        .filter(|m| *m <= MAX_MINUTES)
+        .ok_or_else(|| tl!("minutes is a whole number from 0 (off) to 1440").to_string())?;
     app.ui.auto_refresh = (minutes > 0).then(|| AutoRefresh {
         minutes,
         next: Instant::now() + Duration::from_secs(minutes * 60),
@@ -128,6 +131,10 @@ mod tests {
         }
         let ctx = egui::Context::default();
         assert_eq!(ask(), [1, 1, 1]);
+        // An overlay read through a saved login keeps its address wrapped.
+        let plain = app.session.map().tiles[1].url.clone();
+        let bound = rustgis_engine::data::login_address::bind("0123456789abcdef", "https://live.example", &plain).unwrap();
+        app.session.map_mut().tiles[1].url = bound;
 
         let start = Instant::now();
         assert_eq!(app.run("ui.map.autoRefresh", json!({"minutes": 1})).unwrap(), json!({"minutes": 1, "layers": 2}));

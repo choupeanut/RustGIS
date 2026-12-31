@@ -1220,17 +1220,25 @@ fn auto_refresh_row(app: &mut RustGisApp, ui: &mut Ui) {
     }
     let mut picked = None;
     submenu_row(ui, "", tl!("Auto-refresh overlays"), |ui| {
-        if choice_row(ui, on.is_none(), tl!("Off")).clicked() {
+        let off = choice_row(ui, on.is_none(), tl!("Off"));
+        crate::widgets::picked(ui, &off);
+        if off.clicked() {
             picked = Some(0);
         }
-        for m in crate::autorefresh::CHOICES {
+        // An interval set by the command that isn't one of the menu's is listed, so it shows.
+        let mut choices = crate::autorefresh::CHOICES.to_vec();
+        choices.extend(on.filter(|m| !crate::autorefresh::CHOICES.contains(m)));
+        choices.sort_unstable();
+        for m in choices {
             let minutes = m.to_string();
             let label = if m == 1 {
                 tl!("Every minute").to_string()
             } else {
                 crate::i18n::fmt("Every {minutes} minutes", &[("minutes", &minutes)])
             };
-            if choice_row(ui, on == Some(m), label).clicked() {
+            let row = choice_row(ui, on == Some(m), label);
+            crate::widgets::picked(ui, &row);
+            if row.clicked() {
                 picked = Some(m);
             }
         }

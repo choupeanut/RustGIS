@@ -1711,14 +1711,24 @@ fn forgotten_as(url: &str) -> &str {
 
 /// Forgets what was read of every address made from one of `templates`
 /// (`…/{z}/{x}/{y}.png`, `…&BBOX={bbox-epsg-3857}`), as [`forget`] does for one address.
-/// Other addresses keep what was read of them.
+/// Other addresses keep what was read of them, as does one a server said to wait for
+/// (`Retry-After`), until that time.
 pub fn forget_matching(templates: &[&str]) {
-    let made = |key: &str| {
-        let url = canonical_resource(key);
-        let url = url.split_once(rustgis_data::ogc::warp::MARK).map_or(url, |(base, _)| base);
-        templates.iter().any(|t| made_from(t, url))
-    };
-    let resources = lock().slots.keys().filter(|k| made(k)).map(|k| resource_of(k).to_string()).collect();
+    // Templates and cached addresses are compared without a login's wrapper or a warped layer's
+    // layout.
+    fn base(url: &str) -> &str {
+        let url = crate::logins::inner(crate::s3::split_anonymous(url).0);
+        url.split_once(rustgis_data::ogc::warp::MARK).map_or(url, |(base, _)| base)
+    }
+    let templates: Vec<&str> = templates.iter().map(|t| base(t)).collect();
+    let made = |key: &str| templates.iter().any(|t| made_from(t, base(canonical_resource(key))));
+    let waiting = |entry: &Entry| matches!(entry, Entry::Failed(e, at) if retry_after(e).is_some_and(|wait| at.elapsed() < wait));
+    let resources = lock()
+        .slots
+        .iter()
+        .filter(|(k, slot)| made(k) && !waiting(&slot.entry) && !slot.other.as_ref().is_some_and(|(_, e)| waiting(e)))
+        .map(|(k, _)| resource_of(k).to_string())
+        .collect();
     forget_resources(&resources, &std::collections::HashSet::new());
 }
 
@@ -3275,6 +3285,41 @@ fn finished() {
 #[cfg(test)]
 fn store(url: &str, entry: Entry) {
     store_from(url, entry, crate::address::Reach::Local);
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod auto_refresh_tests {
+    use super::*;
+
+    fn ready() -> Entry {
+        Entry::Ready(Arc::new(Payload::Json(serde_json::Value::Null)), 1, None)
+    }
+
+    #[test]
+    fn auto_refresh_forgets_warped_and_bound_overlays_and_keeps_a_servers_wait() {
+        let _turn = turn();
+        clear();
+        let warped = "https://w.example/wms?BBOX=1,2,3,4#rustgis-warp=3/1/2;crs=2056";
+        let picture = "https://w.example/wms?BBOX=5,6,7,8";
+        let bound_tile = "https://b.example/3/1/2.png";
+        let busy = "https://r.example/3/1/2.png";
+        let broken = "https://r.example/3/1/3.png";
+        for url in [warped, picture, bound_tile] {
+            store(url, ready());
+        }
+        store(busy, Entry::Failed("http status: 429 (retry after 3600 s)".into(), Instant::now()));
+        store(broken, Entry::Failed("http status: 500".into(), Instant::now()));
+        let bound =
+            rustgis_data::login_address::bind("0123456789abcdef", "https://b.example", "https://b.example/{z}/{x}/{y}.png").unwrap();
+        forget_matching(&[
+            "https://w.example/wms?BBOX={bbox-epsg-2056}#rustgis-warp={z}/{x}/{y};crs=2056",
+            &bound,
+            "https://r.example/{z}/{x}/{y}.png",
+        ]);
+        let kept: Vec<&str> = [warped, picture, bound_tile, busy, broken].into_iter().filter(|u| lock().slots.contains_key(*u)).collect();
+        assert_eq!(kept, [busy], "only the address a server said to wait for is kept");
+        clear();
+    }
 }
 
 /// Moves a cached failure past its original retry deadline without fetching or changing clocks.
