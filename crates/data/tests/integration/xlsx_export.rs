@@ -71,7 +71,10 @@ fn xlsx_export_says_what_a_sheet_cannot_hold() {
     assert_eq!(
         notes,
         [
-            (Some(LossCode::DroppedGeometry), "out.xlsx: geometry isn't written to an Excel file, only the attributes".to_string()),
+            (
+                Some(LossCode::DroppedGeometry),
+                "out.xlsx: the geometry of 1 features isn't written to an Excel file, only their attributes".to_string()
+            ),
             (None, "out.xlsx: 1 whole numbers over 15 digits were written as text, as Excel would round them".to_string()),
             (None, "out.xlsx: 1 dates Excel can't hold were written as text".to_string()),
         ]

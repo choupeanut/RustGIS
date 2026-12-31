@@ -7,6 +7,7 @@ use std::fmt::Write as _;
 use std::io::Write;
 
 use crate::capped::Limit;
+use crate::error::ErrorCode;
 use crate::loss::{LossCode, Note};
 use crate::raster::Crs;
 use crate::{DataError, Dataset, Date, DateTime, Result, ValueRef};
@@ -100,10 +101,10 @@ fn blank(value: ValueRef<'_>) -> bool {
 /// What an export to `target` says of `ds`: its geometry left out, the records reading it back
 /// leaves out, and what its sheet holds as something else.
 pub(super) fn notes(ds: &Dataset, target: &str) -> Result<Vec<Note>> {
-    let (mut geometry, mut long, mut dates, mut empty, mut tiny) = (false, 0usize, 0usize, 0usize, 0usize);
+    let (mut geometry, mut long, mut dates, mut empty, mut tiny) = (0usize, 0usize, 0usize, 0usize, 0usize);
     for row in ds.features.rows() {
         crate::progress::check()?;
-        geometry |= row.geometry().is_some();
+        geometry += usize::from(row.geometry().is_some());
         empty += usize::from(row.values().all(blank));
         for value in row.values() {
             match value {
@@ -116,8 +117,8 @@ pub(super) fn notes(ds: &Dataset, target: &str) -> Result<Vec<Note>> {
         }
     }
     let mut notes = Vec::new();
-    if geometry {
-        let text = format!("{target}: geometry isn't written to an Excel file, only the attributes");
+    if geometry > 0 {
+        let text = format!("{target}: the geometry of {geometry} features isn't written to an Excel file, only their attributes");
         notes.push(Note::loss(LossCode::DroppedGeometry, text));
     }
     if empty > 0 {
@@ -147,8 +148,41 @@ const SHEET_HEAD: &str = concat!(
     r#"</sheetView></sheetViews><sheetData><row r="1">"#
 );
 
-/// The workbook of `ds`, refused past what a sheet holds before any of it reaches a file.
+/// What the memory plans for a workbook that no limit holds, as one written to a file: the sheet,
+/// its parts and the zip together.
+fn room() -> usize {
+    #[cfg(test)]
+    if let Some(room) = ROOM.with(std::cell::Cell::get) {
+        return room;
+    }
+    crate::memory::planned(256 << 20, usize::MAX, 1)
+}
+
+#[cfg(test)]
+thread_local! {
+    static ROOM: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// The workbook of `ds`, refused past what a sheet holds before any of it reaches a file, and
+/// past `limit`, or what the memory plans for one where there is none.
 pub(crate) fn xlsx(ds: &Dataset, _: Crs, limit: &Limit) -> Result<(Vec<u8>, usize)> {
+    if limit.bounded() {
+        return workbook(ds, limit);
+    }
+    let most = room();
+    let planned = Limit::new(most);
+    workbook(ds, &planned).map_err(|why| {
+        if !planned.passed() {
+            return why;
+        }
+        DataError::Format(ErrorCode::MemoryBudgetExceeded.message(format!(
+            "an Excel file of this would take more than the {} MiB there is memory for. Export fewer features or fields, or write it as CSV or GeoPackage.",
+            most >> 20
+        )))
+    })
+}
+
+fn workbook(ds: &Dataset, limit: &Limit) -> Result<(Vec<u8>, usize)> {
     let rows = ds.features.len().saturating_add(1);
     if rows > MAX_ROWS {
         return Err(DataError::Format(format!("an Excel sheet holds 1,048,576 rows (header included); this export has {rows}")));
@@ -265,4 +299,26 @@ fn parts(name: &str, sheet: Vec<u8>) -> Vec<(String, Vec<u8>)> {
     .map(|(part, xml)| (part.to_string(), xml.into_bytes()))
     .chain([("xl/worksheets/sheet1.xml".to_string(), sheet)])
     .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Field, FieldType, GeometryType, Value};
+
+    #[test]
+    fn a_workbook_past_the_memory_planned_for_it_is_refused() {
+        let mut ds = Dataset::new("t", GeometryType::Point, vec![Field::new("text", FieldType::Text)]);
+        for _ in 0..100 {
+            ds.push_next(None, vec![Value::Text("a".repeat(1_000))]);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.xlsx");
+        ROOM.with(|room| room.set(Some(50_000)));
+        let error = crate::io::write_path(&ds, &path).unwrap_err().to_string();
+        ROOM.with(|room| room.set(None));
+        assert!(error.starts_with("[") && error.contains("CSV or GeoPackage"), "{error}");
+        assert!(!path.exists());
+        crate::io::write_path(&ds, &path).unwrap();
+    }
 }
