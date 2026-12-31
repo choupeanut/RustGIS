@@ -1,0 +1,94 @@
+//! An `.xlsx` export reads back with our spreadsheet reader: values keep their types, a formula
+//! stays text, what a sheet can't hold is said, and a sheet past Excel's limits is refused (#6396).
+
+use rustgis_data::io::{export_losses_notes, write_path};
+use rustgis_data::loss::LossCode;
+use rustgis_data::{Coord, Dataset, Date, DateTime, Field, FieldType, Geometry, GeometryType, Value, sheets};
+
+fn read_back(ds: &Dataset) -> Dataset {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("out.xlsx");
+    write_path(ds, &path).unwrap();
+    sheets::read(&std::fs::read(&path).unwrap(), "out", None, &Default::default()).unwrap().0
+}
+
+fn table(fields: &[(&str, FieldType)], rows: Vec<Vec<Value>>) -> Dataset {
+    let fields = fields.iter().map(|(name, ty)| Field::new(*name, *ty)).collect();
+    let mut ds = Dataset::new("table", GeometryType::None, fields);
+    for row in rows {
+        ds.push_next(None, row);
+    }
+    ds
+}
+
+#[test]
+fn xlsx_export_reads_back() {
+    use FieldType as T;
+    let day = |s| Value::Date(Date::parse(s).unwrap());
+    let moment = |s| Value::DateTime(DateTime::parse(s).unwrap());
+    let text = |s: &str| Value::Text(s.into());
+    let fields =
+        [("code", T::Text), ("note", T::Text), ("count", T::Integer), ("ratio", T::Double), ("day", T::Date), ("seen", T::DateTime)];
+    let rows = vec![
+        vec![text("0123"), text("Zürich <&> 東京"), Value::Int(42), Value::Float(0.1), day("2026-02-28"), moment("2026-02-28T13:45:06")],
+        vec![text("=1+1"), text(" _x0041_ \r\n\u{1}"), Value::Int(-7), Value::Float(-1234567.891), day("1969-12-31"), Value::Null],
+        vec![text("x"), Value::Null, Value::Null, Value::Null, Value::Null, moment("1969-12-31T23:59:59")],
+    ];
+    let ds = table(&fields, rows.clone());
+    let back = read_back(&ds);
+    assert_eq!(back.fields.iter().map(|f| (f.name.as_str(), f.ty)).collect::<Vec<_>>(), fields);
+    assert_eq!(back.features.len(), rows.len());
+    for (r, row) in rows.iter().enumerate() {
+        for (c, want) in row.iter().enumerate() {
+            let got = back.value(r, c).to_value();
+            // A sheet cell that is empty reads as no value, and Text's as empty text.
+            let empty = *want == Value::Null && got == Value::Text(String::new());
+            assert!(empty || got == *want, "row {r}, column {c}: {got:?}, not {want:?}");
+        }
+    }
+    assert!(export_losses_notes(&ds, "xlsx", None, "out.xlsx").unwrap().is_empty());
+    // A yes/no value is a yes/no cell, which the spreadsheet reader reads as text.
+    let back = read_back(&table(&[("open", T::Boolean)], vec![vec![Value::Bool(true)], vec![Value::Bool(false)]]));
+    assert_eq!([back.value(0, 0).to_value(), back.value(1, 0).to_value()], [text("true"), text("false")]);
+}
+
+#[test]
+fn xlsx_export_says_what_a_sheet_cannot_hold() {
+    use FieldType as T;
+    let fields = [("big", T::Integer), ("old", T::Date), ("odd", T::Double)];
+    let mut ds = Dataset::new("points", GeometryType::Point, fields.iter().map(|(n, t)| Field::new(*n, *t)).collect());
+    ds.push_next(
+        Some(Geometry::Point(Coord::new(1.0, 2.0))),
+        vec![Value::Int(9_007_199_254_740_993), Value::Date(Date::parse("1850-06-01").unwrap()), Value::Float(f64::NAN)],
+    );
+    let back = read_back(&ds);
+    // Written as text: a number cell holds an f64, which reads back as ...992.
+    assert_eq!(back.value(0, 0).to_value(), Value::Int(9_007_199_254_740_993));
+    assert_eq!(back.value(0, 1).to_value().to_string(), "1850-06-01");
+    let notes: Vec<_> = export_losses_notes(&ds, "xlsx", None, "out.xlsx").unwrap().into_iter().map(|n| (n.loss, n.text)).collect();
+    assert_eq!(
+        notes,
+        [
+            (Some(LossCode::DroppedGeometry), "out.xlsx: geometry isn't written to an Excel file, only the attributes".to_string()),
+            (None, "out.xlsx: 1 whole numbers over 15 digits were written as text, as Excel would round them".to_string()),
+            (None, "out.xlsx: 1 dates Excel can't hold were written as text".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn xlsx_export_past_a_sheets_limits_leaves_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("out.xlsx");
+    let fields: Vec<_> = (0..16_385).map(|i| (format!("f{i}"), FieldType::Integer)).collect();
+    let wide = table(&fields.iter().map(|(n, t)| (n.as_str(), *t)).collect::<Vec<_>>(), vec![]);
+    let error = write_path(&wide, &path).unwrap_err().to_string();
+    assert!(error.contains("16,384 columns"), "{error}");
+    let long = table(&[("text", FieldType::Text)], vec![vec![Value::Text("a".repeat(32_768))]]);
+    let error = write_path(&long, &path).unwrap_err().to_string();
+    assert!(error.contains("32,767 characters in a cell") && error.contains("'text'") && error.contains("row 1"), "{error}");
+    let tall = table(&[], vec![Vec::new(); 1_048_576]);
+    let error = write_path(&tall, &path).unwrap_err().to_string();
+    assert!(error.contains("1,048,576 rows"), "{error}");
+    assert!(!path.exists());
+}

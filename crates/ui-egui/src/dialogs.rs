@@ -7169,7 +7169,7 @@ mod tests {
             assert_eq!(offered("GeoPackage"), !web, "web {web}");
         }
         let web: Vec<&str> = export_formats(true).map(|(_, e)| e).collect();
-        assert_eq!(web, ["geojson", "parquet", "shp", "fgb", "csv", "kml", "kmz", "gpx"]);
+        assert_eq!(web, ["geojson", "parquet", "shp", "fgb", "csv", "kml", "kmz", "gpx", "xlsx"]);
     }
 
     /// Export Table opened with no table named takes the last added; picking another renames a

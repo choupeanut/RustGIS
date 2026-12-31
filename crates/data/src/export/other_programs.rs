@@ -25,6 +25,7 @@ const READ_BY: &[(&str, Program)] = &[
     ("gpx", Gdal),
     ("gpkg", Gdal),
     ("fgb", Gdal),
+    ("xlsx", Gdal),
     ("parquet", DuckDb),
     ("geoparquet", DuckDb),
 ];
@@ -190,6 +191,8 @@ fn held_shape(ext: &str, shape: &Geometry) -> Option<Parts> {
     let (kind, polygons) = match (ext, shape) {
         // Only points have a place in a CSV.
         ("csv", _) => return None,
+        // A sheet holds attributes only.
+        ("xlsx", _) => return None,
         // A polygon's outlines are a track, without its holes.
         ("gpx", Geometry::Polygon(polygons)) => (Polyline, vec![polygons.iter().map(|rings| rings[0].clone()).collect()]),
         (_, Geometry::Point(c)) => (Point, vec![vec![vec![*c]]]),
@@ -390,7 +393,7 @@ fn differences(program: Program) -> Vec<String> {
                 // GDAL gives a CSV's place as the two columns it is written in.
                 let column = |name: &str| -> Option<f64> { values[name].as_str()?.parse().ok() };
                 let place = if ext == "csv" { json!([column("longitude"), column("latitude")]) } else { shape["coordinates"].clone() };
-                if place != json!([x, y]) && place != json!([[x, y]]) {
+                if ext != "xlsx" && place != json!([x, y]) && place != json!([[x, y]]) {
                     wrong.push(format!("{said}: {row} is at {place}"));
                 }
                 for (name, ty, layer) in &columns {
