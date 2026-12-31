@@ -118,21 +118,27 @@ pub(super) fn notes(ds: &Dataset, target: &str) -> Result<Vec<Note>> {
     }
     let mut notes = Vec::new();
     if geometry > 0 {
-        let text = format!("{target}: the geometry of {geometry} features isn't written to an Excel file, only their attributes");
+        let (what, its) = if geometry == 1 { ("feature", "its") } else { ("features", "their") };
+        let text = format!("{target}: the geometry of {geometry} {what} isn't written to an Excel file, only {its} attributes");
         notes.push(Note::loss(LossCode::DroppedGeometry, text));
     }
     if empty > 0 {
-        let text = format!("{target}: {empty} records with no values are empty rows, which adding the file back leaves out");
+        let what = if empty == 1 { "record with no values is an empty row" } else { "records with no values are empty rows" };
+        let text = format!("{target}: {empty} {what}, which adding the file back leaves out");
         notes.push(Note::loss(LossCode::DroppedFeature, text));
     }
     if long > 0 {
-        notes.push(Note::plain(format!("{target}: {long} whole numbers over 15 digits were written as text, as Excel would round them")));
+        let what = if long == 1 { "whole number over 15 digits was" } else { "whole numbers over 15 digits were" };
+        let them = if long == 1 { "it" } else { "them" };
+        notes.push(Note::plain(format!("{target}: {long} {what} written as text, as Excel would round {them}")));
     }
     if dates > 0 {
-        notes.push(Note::plain(format!("{target}: {dates} dates Excel can't hold were written as text")));
+        let what = if dates == 1 { "date Excel can't hold was" } else { "dates Excel can't hold were" };
+        notes.push(Note::plain(format!("{target}: {dates} {what} written as text")));
     }
     if tiny > 0 {
-        notes.push(Note::plain(format!("{target}: {tiny} numbers too small for Excel were written as text, as it would read them as 0")));
+        let (what, them) = if tiny == 1 { ("number too small for Excel was", "it") } else { ("numbers too small for Excel were", "them") };
+        notes.push(Note::plain(format!("{target}: {tiny} {what} written as text, as it would read {them} as 0")));
     }
     let sheet = sheet_name(&ds.name);
     if sheet != ds.name {

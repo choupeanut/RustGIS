@@ -73,10 +73,10 @@ fn xlsx_export_says_what_a_sheet_cannot_hold() {
         [
             (
                 Some(LossCode::DroppedGeometry),
-                "out.xlsx: the geometry of 1 features isn't written to an Excel file, only their attributes".to_string()
+                "out.xlsx: the geometry of 1 feature isn't written to an Excel file, only its attributes".to_string()
             ),
-            (None, "out.xlsx: 1 whole numbers over 15 digits were written as text, as Excel would round them".to_string()),
-            (None, "out.xlsx: 1 dates Excel can't hold were written as text".to_string()),
+            (None, "out.xlsx: 1 whole number over 15 digits was written as text, as Excel would round it".to_string()),
+            (None, "out.xlsx: 1 date Excel can't hold was written as text".to_string()),
         ]
     );
 }
@@ -129,7 +129,7 @@ fn xlsx_export_says_blank_records_and_tiny_numbers() {
                 Some(LossCode::DroppedFeature),
                 "out.xlsx: 2 records with no values are empty rows, which adding the file back leaves out".to_string()
             ),
-            (None, "out.xlsx: 1 numbers too small for Excel were written as text, as it would read them as 0".to_string()),
+            (None, "out.xlsx: 1 number too small for Excel was written as text, as it would read it as 0".to_string()),
         ]
     );
 }
@@ -148,4 +148,16 @@ fn xlsx_export_fits_a_limit_its_sheet_fits() {
     let refused = write_bytes_noted_within(&ds, "xlsx", Crs::LonLat, "out.xlsx", Default::default(), &Limit::new(50_000));
     let error = refused.unwrap_err().to_string();
     assert!(error.contains("passes the 50000 bytes"), "{error}");
+}
+
+#[test]
+fn xlsx_export_words_its_counts_by_number() {
+    let texts = |ds: &Dataset| export_losses_notes(ds, "xlsx", None, "out.xlsx").unwrap().into_iter().map(|n| n.text).collect::<Vec<_>>();
+    let blank = table(&[("text", FieldType::Text)], vec![vec![Value::Null]]);
+    assert_eq!(texts(&blank), ["out.xlsx: 1 record with no values is an empty row, which adding the file back leaves out"]);
+    let mut points = Dataset::new("table", GeometryType::Point, vec![Field::new("text", FieldType::Text)]);
+    for x in [1.0, 2.0] {
+        points.push_next(Some(Geometry::Point(Coord::new(x, 0.0))), vec![Value::Text("a".into())]);
+    }
+    assert_eq!(texts(&points), ["out.xlsx: the geometry of 2 features isn't written to an Excel file, only their attributes"]);
 }
