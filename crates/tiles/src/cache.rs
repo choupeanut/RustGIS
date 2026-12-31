@@ -1710,18 +1710,18 @@ fn forgotten_as(url: &str) -> &str {
 }
 
 /// Forgets what was read of every address made from one of `templates`
-/// (`…/{z}/{x}/{y}.png`, `…&BBOX={bbox-epsg-3857}`), as [`forget`] does for one address.
-/// Other addresses keep what was read of them, as does one a server said to wait for
-/// (`Retry-After`), until that time.
+/// (`…/{z}/{x}/{y}.png`, `…&BBOX={bbox-epsg-3857}`), as [`forget`] does for one address, and the
+/// pictures drawn from tiles. Other addresses keep what was read of them, as does one a server
+/// said to wait for (`Retry-After`), until that time.
 pub fn forget_matching(templates: &[&str]) {
-    // Templates and cached addresses are compared without a login's wrapper or a warped layer's
-    // layout.
+    // Templates and cached addresses are compared as one resource, without a login's wrapper, a
+    // COG's look or a warped layer's layout.
     fn base(url: &str) -> &str {
-        let url = crate::logins::inner(crate::s3::split_anonymous(url).0);
+        let url = canonical_resource(url);
         url.split_once(rustgis_data::ogc::warp::MARK).map_or(url, |(base, _)| base)
     }
-    let templates: Vec<&str> = templates.iter().map(|t| base(t)).collect();
-    let made = |key: &str| templates.iter().any(|t| made_from(t, base(canonical_resource(key))));
+    let templates: Vec<String> = templates.iter().flat_map(|t| switched(base(t))).collect();
+    let made = |key: &str| templates.iter().any(|t| made_from(t, base(key)));
     let waiting = |entry: &Entry| matches!(entry, Entry::Failed(e, at) if retry_after(e).is_some_and(|wait| at.elapsed() < wait));
     let resources = lock()
         .slots
@@ -1730,11 +1730,53 @@ pub fn forget_matching(templates: &[&str]) {
         .map(|(k, _)| resource_of(k).to_string())
         .collect();
     forget_resources(&resources, &std::collections::HashSet::new());
+    // Drawn again from the tiles kept, so a basemap's aren't asked for.
+    crate::picture::forget();
+    crate::draw::forget_boxes();
+}
+
+/// `template` once for each choice of a `{switch:…}` whose choices hold a `/`, which no other
+/// filling does; any other template as it is.
+fn switched(template: &str) -> Vec<String> {
+    /// The most addresses one template stands for here.
+    const MOST: usize = 256;
+    let mut out = vec![template.to_string()];
+    for part in template.split("{switch:").skip(1) {
+        let Some((choices, _)) = part.split_once('}') else { continue };
+        if !choices.contains('/') || out.len().saturating_mul(choices.split(',').count()) > MOST {
+            continue;
+        }
+        let token = format!("{{switch:{choices}}}");
+        out = out.iter().flat_map(|t| choices.split(',').map(|c| t.replacen(&token, c, 1))).collect();
+    }
+    out
+}
+
+/// Whether `url` asks what `template` does: its path is the template's with each `{…}` filled in,
+/// and its query has the template's fixed parameters. A renderer asks for a view's picture with a
+/// size, a box, a resolution and a system of its own, so those aren't compared.
+fn made_from(template: &str, url: &str) -> bool {
+    const RENDERERS: [&str; 11] =
+        ["bbox", "width", "height", "size", "dpi", "format_options", "map_resolution", "crs", "srs", "bboxsr", "imagesr"];
+    match (template.split_once('?'), url.split_once('?')) {
+        (None, None) => filled(template, url),
+        (Some((path, fixed)), Some((asked_path, query))) => {
+            filled(path, asked_path)
+                && fixed.split('&').all(|part| {
+                    let name = part.split_once('=').map_or(part, |(name, _)| name);
+                    part.is_empty()
+                        || part.contains('{')
+                        || RENDERERS.iter().any(|r| name.eq_ignore_ascii_case(r))
+                        || query.split('&').any(|q| q == part)
+                })
+        }
+        _ => false,
+    }
 }
 
 /// Whether `url` is `template` with each `{…}` filled in. A filling holds no `/`, so a template
 /// doesn't take in the addresses of a deeper path.
-fn made_from(template: &str, url: &str) -> bool {
+fn filled(template: &str, url: &str) -> bool {
     let (head, mut rest) = match template.split_once('{') {
         Some((head, rest)) => (head, rest),
         None => return template == url,
@@ -3318,6 +3360,35 @@ mod auto_refresh_tests {
         ]);
         let kept: Vec<&str> = [warped, picture, bound_tile, busy, broken].into_iter().filter(|u| lock().slots.contains_key(*u)).collect();
         assert_eq!(kept, [busy], "only the address a server said to wait for is kept");
+        clear();
+    }
+
+    #[test]
+    fn auto_refresh_forgets_what_renderers_ask_for_and_keeps_other_addresses() {
+        let _turn = turn();
+        clear();
+        let wms = "https://m.example/wms?REQUEST=GetMap&LAYERS=a&CRS=EPSG:3857";
+        // The one picture of the view, with its own size, a HiDPI resolution and another system.
+        let single = format!("{wms}&BBOX=1,2,3,4&WIDTH=800&HEIGHT=600&DPI=192&FORMAT_OPTIONS=dpi:181");
+        let projected = "https://m.example/wms?REQUEST=GetMap&LAYERS=a&CRS=EPSG:2056&BBOX=1,2,3,4&WIDTH=800&HEIGHT=600";
+        let cog = "https://c.example/a.tif";
+        let switched = "https://s.example/a/b/0/0/0.png";
+        let other_layer = "https://m.example/wms?REQUEST=GetMap&LAYERS=base&CRS=EPSG:3857&BBOX=1,2,3,4&WIDTH=256&HEIGHT=256";
+        let deeper = "https://s.example/a/b/base/0/0/0.png";
+        let trailing = "https://e.example/wms?LAYERS=e&BBOX=1,2,3,4&DPI=192";
+        let all = [single.as_str(), projected, cog, switched, trailing, other_layer, deeper];
+        for url in all {
+            store(url, ready());
+        }
+        forget_matching(&[
+            &format!("{wms}&BBOX={{bbox-epsg-3857}}&WIDTH=256&HEIGHT=256"),
+            "https://c.example/a.tif#bands=1",
+            // A trailing `&`, which a request leaves out, asks for nothing.
+            "https://e.example/wms?LAYERS=e&BBOX={bbox-epsg-3857}&",
+            "https://s.example/{switch:a/b,c}/{z}/{x}/{y}.png",
+        ]);
+        let kept: Vec<&str> = all.into_iter().filter(|u| lock().slots.contains_key(*u)).collect();
+        assert_eq!(kept, [other_layer, deeper]);
         clear();
     }
 }
