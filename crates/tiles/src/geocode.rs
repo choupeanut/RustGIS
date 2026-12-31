@@ -106,17 +106,15 @@ impl Geocoder {
                 crate::address::check(u, None)?;
                 // The endpoint's path is the request's.
                 let u = u.trim_end_matches('/');
-                let u = match kind {
-                    Kind::Nominatim | Kind::Photon => u.strip_suffix("/reverse").unwrap_or(u),
-                    Kind::Locatieserver | Kind::Census => u,
-                };
                 let path = match kind {
                     Kind::Nominatim => "/search",
                     Kind::Photon => "/api",
                     Kind::Locatieserver => "/free",
                     Kind::Census => "/locations/onelineaddress",
                 };
-                u.strip_suffix(path).unwrap_or(u).to_string()
+                // One endpoint is taken off, not two: what is left may end in /api or /search.
+                let reverse = matches!(kind, Kind::Nominatim | Kind::Photon).then(|| u.strip_suffix("/reverse")).flatten();
+                reverse.or_else(|| u.strip_suffix(path)).unwrap_or(u).to_string()
             }
             None => match kind {
                 Kind::Nominatim => NOMINATIM.to_string(),
@@ -479,6 +477,9 @@ mod tests {
         );
         let own = Geocoder::new(Some("photon"), Some("http://localhost:2322/reverse/")).unwrap();
         assert_eq!(own.reverse_url(8.0, 47.0).unwrap(), "http://localhost:2322/reverse?lon=8.000000&lat=47.000000&limit=1");
+        // Only one suffix is an endpoint's: a proxy mounted under /api keeps it.
+        let proxied = Geocoder::new(Some("photon"), Some("https://geo.example/api/reverse")).unwrap();
+        assert_eq!(proxied.reverse_url(8.0, 47.0).unwrap(), "https://geo.example/api/reverse?lon=8.000000&lat=47.000000&limit=1");
         assert!(Geocoder::new(Some("census"), None).unwrap().reverse_url(0.0, 0.0).is_err());
         let p = g.read_reverse(br#"{"lat":"51.5","lon":"-0.1","display_name":"London"}"#).unwrap().unwrap();
         assert_eq!((p.name.as_str(), p.lon, p.lat), ("London", -0.1, 51.5));
