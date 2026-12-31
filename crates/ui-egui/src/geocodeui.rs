@@ -666,7 +666,8 @@ mod tests {
         app.session.opened += 1;
         poll(&mut app, &ctx);
         find_address(&mut app, Coord::new(3.0, 48.0));
-        std::thread::sleep(std::time::Duration::from_millis(1200));
+        // The pacing interval is over: only the unanswered request holds the next one back.
+        app.ui.geocode.nominatim.sent = Some(Instant::now() - std::time::Duration::from_secs(2));
         poll(&mut app, &ctx);
         assert_eq!(requests(&held), 1, "one request at a time");
         let first = held.lock().unwrap().1.remove(0);
