@@ -2969,7 +2969,7 @@ fn geojson_collection_import_reports_loss_even_without_surviving_geometry() {
     let mut s = new_session(Project::default());
     s.run("layer.addDataText", &json!({"fileName":"collection.geojson", "text":collection.to_string()})).unwrap();
     let dropped = rustgis_data::loss::LossCode::DroppedFeature;
-    assert_eq!(s.notices.iter().filter(|n| n.loss() == Some(dropped) && n.text.contains("1 features had unreadable geometry")).count(), 1);
+    assert_eq!(s.notices.iter().filter(|n| n.loss() == Some(dropped) && n.text.contains("1 feature had unreadable geometry")).count(), 1);
     assert!(s.map().layers.is_empty(), "a partial geometry must never become a layer");
 
     let mut clean = new_session(Project::default());
@@ -9409,7 +9409,7 @@ fn a_pdf_is_added_back_as_a_raster() {
             place,
             layers,
             None,
-            true,
+            &Default::default(),
         )
         .unwrap();
         let id = s.download_started();
@@ -9519,7 +9519,7 @@ fn an_uploaded_or_downloaded_pdf_with_layers_is_added_as_a_group_of_them() {
         place,
         layers_wanted,
         None,
-        true,
+        &Default::default(),
     )
     .unwrap();
     let mut d = new_session(Project::default());
