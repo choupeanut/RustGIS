@@ -60,8 +60,13 @@ pub(crate) fn poll(app: &mut RustGisApp, ctx: &egui::Context, now: Instant) -> b
     }
     let mut refreshed = false;
     if now >= auto.next {
-        // An export under way reads the tiles it started with.
-        if crate::exportjob::idle(app).is_err() {
+        // An export under way reads the tiles it started with. The web app exports within one call,
+        // so none is under way between frames there.
+        #[cfg(not(target_arch = "wasm32"))]
+        let exporting = crate::exportjob::idle(app).is_err();
+        #[cfg(target_arch = "wasm32")]
+        let exporting = false;
+        if exporting {
             auto.next = now + BUSY_RETRY;
         } else {
             auto.next = now + Duration::from_secs(auto.minutes * 60);
