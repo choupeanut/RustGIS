@@ -2,6 +2,7 @@
 //! public servers ask), through the tile cache's downloads (a thread natively, fetch on the web).
 
 use egui::vec2;
+use rustgis_engine::geom::{Coord, wgs84_distance_m};
 use rustgis_engine::render::rustgis_tiles::{
     cache,
     geocode::{Geocoder, Kind, Place, short_address},
@@ -25,11 +26,87 @@ pub struct State {
     pub found_by: Option<Kind>,
     /// Whether a search is under way.
     pub searching: bool,
+    /// The map menu's Find Address Here, waiting for its turn or its answer.
+    reverse: Option<Reverse>,
     job: Option<Job>,
     /// Batch pacing survives completion and cancellation, so a restart cannot reset it.
     sent: Option<Instant>,
     /// A cancelled run's request must finish before another batch can send anything.
     cancelled: Option<Answer>,
+}
+
+/// The address at a clicked point, being looked up.
+struct Reverse {
+    g: Geocoder,
+    at: Coord,
+    /// The project it was asked in.
+    opened: u64,
+    /// The request on the wire; none while it waits out the server's pacing.
+    waiting: Option<Answer>,
+}
+
+/// Whether an address is being looked up.
+pub(crate) fn finding_address(app: &RustGisApp) -> bool {
+    app.ui.geocode.reverse.is_some()
+}
+
+/// Looks up the address at `at` with OpenStreetMap's Nominatim; [`poll`] sends and lands it.
+pub(crate) fn find_address(app: &mut RustGisApp, at: Coord) {
+    match Geocoder::new(None, None) {
+        Ok(g) => app.ui.geocode.reverse = Some(Reverse { g, at, opened: app.session.opened, waiting: None }),
+        Err(e) => app.session.notify(ui_error(e), true),
+    }
+}
+
+/// Sends the lookup when the server may be asked again, and says what it answered.
+fn poll_reverse(app: &mut RustGisApp, ctx: &egui::Context) {
+    let opened = app.session.opened;
+    let st = &mut app.ui.geocode;
+    // Another project opened: the point was on its predecessor's map.
+    st.reverse.take_if(|r| r.opened != opened);
+    let Some(r) = &mut st.reverse else { return };
+    let answer = match &r.waiting {
+        Some(slot) => take(slot),
+        None => {
+            if st.sent.is_none_or(|t| t.elapsed().as_millis() as u64 >= r.g.spacing_ms()) {
+                match r.g.reverse_url(r.at.x, r.at.y) {
+                    Ok(url) => {
+                        r.waiting = Some(fetch(&url));
+                        st.sent = Some(Instant::now());
+                        None
+                    }
+                    Err(e) => Some(Err(e)),
+                }
+            } else {
+                None
+            }
+        }
+    };
+    let Some(answer) = answer else {
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        return;
+    };
+    let Some(r) = st.reverse.take() else { return };
+    say_address(app, &r.g, r.at, answer);
+}
+
+/// The notice for a lookup's answer.
+fn say_address(app: &mut RustGisApp, g: &Geocoder, at: Coord, answer: Result<Vec<u8>, String>) {
+    let coords = format!("{:.6}, {:.6}", at.y, at.x);
+    match answer.and_then(|b| g.read_reverse(&b)) {
+        Ok(Some(p)) => {
+            let distance = format!("{:.0}", wgs84_distance_m(at, Coord::new(p.lon, p.lat)));
+            let said = i18n::fmt(
+                "Address at {coords}: {address} ({distance} m away)",
+                &[("coords", &coords), ("address", &p.name), ("distance", &distance)],
+            );
+            app.session.notify(format!("{said}. {}", tl!("Search results © OpenStreetMap contributors")), false);
+        }
+        Ok(None) => app.session.notify(i18n::fmt("No address found at {coords}", &[("coords", &coords)]), false),
+        Err(e) => app
+            .session
+            .notify(i18n::fmt("Couldn't find the address at {coords}: {error}", &[("coords", &coords), ("error", tl_raw!(&e))]), true),
+    }
 }
 
 /// A table's addresses being geocoded.
@@ -65,6 +142,7 @@ fn take(slot: &Answer) -> Option<Result<Vec<u8>, String>> {
 
 /// Lands searches and moves geocoding runs along.
 pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
+    poll_reverse(app, ctx);
     let st = &mut app.ui.geocode;
     if let Some((g, slot)) = &st.search {
         match take(slot) {
@@ -272,6 +350,10 @@ fn ui_error(error: String) -> String {
 /// answer already in flight: its download may finish, but cannot add a layer. A restarted batch
 /// waits for that download and keeps the previous request's pacing timestamp.
 pub fn status(app: &mut RustGisApp, ui: &mut egui::Ui) {
+    if app.ui.geocode.reverse.is_some() {
+        ui.separator();
+        ui.label(tl!("Searching…"));
+    }
     let Some(job) = &app.ui.geocode.job else { return };
     ui.separator();
     ui.label(tl!("Geocoding…"));

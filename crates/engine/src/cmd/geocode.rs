@@ -13,6 +13,9 @@ pub fn commands() -> Vec<C> {
         C::new("map.findPlace", "By Place or Address…", "Home › Navigate › Locate", find_place).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).params(
             r#"{"query": "a place or an address", "provider"?: "nominatim" (OpenStreetMap, default) | "photon" | "census" (U.S. street addresses, current address ranges) | "locatieserver" (PDOK, the Netherlands' addresses and places), "url"?: "a geocoding server of your own", "limit"?: 1–20, "go"?: bool (zooms to the first, default true)}"#,
         ),
+        C::new("map.reverseGeocode", "Address at a Point", "Home › Navigate › Locate", reverse_geocode).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).params(
+            r#"{"lon": number, "lat": number, "provider"?: "nominatim" (OpenStreetMap, default) | "photon", "url"?: "a geocoding server of your own"}"#,
+        ),
         C::new("layer.geocode", "Geocode Addresses", "Home › Add › Add Data", geocode).inputs(source_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).params(
             r#"{"table"?: name|id (a standalone table, such as a CSV of addresses), "layer"?: name|id (or the active layer), "address": field | [fields] (joined with commas, such as street, city, country), "provider"?: "nominatim" | "photon" | "census" (U.S. street addresses, current address ranges; up to 10,000 a run) | "locatieserver" (PDOK, Dutch addresses; up to 10,000 a run), "url"?: "a geocoding server of your own (more than 100 addresses with nominatim or photon)", "name"?: text, "places"?: "answers already looked up, {address: {lon, lat, name} | null} (the app's background run; nothing is fetched, and an address left out is one whose lookup failed)"}"#,
         ),
@@ -72,6 +75,32 @@ fn find_place(s: &mut Session, p: &Value) -> CmdResult {
             go_to_place(s, first);
         }
         Ok(json!({"count": places.len(), "places": places.iter().map(place_json).collect::<Vec<_>>()}))
+    }
+}
+
+/// The address at a point. `distanceMeters` says how far from the point the place found is: a
+/// geocoder answers with the nearest thing it knows, which may not be there.
+fn reverse_geocode(s: &mut Session, p: &Value) -> CmdResult {
+    let at = f(p, "lon").zip(f(p, "lat")).filter(|(lon, lat)| (-180.0..=180.0).contains(lon) && (-90.0..=90.0).contains(lat));
+    let Some((lon, lat)) = at else {
+        return Err("lon and lat are required, within ±180 and ±90 (in the app, right-click the map and pick Find Address Here)".into());
+    };
+    if !s.map().body().is_earth() {
+        return Err("addresses are found on maps of the Earth only".into());
+    }
+    let g = geocoder(p)?;
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (lon, lat, g);
+        Err("in the web app, find an address from the map's right-click menu".into())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let Some(place) = crate::render::rustgis_tiles::geocode::reverse_blocking(&g, lon, lat)? else {
+            return Ok(json!({"found": false}));
+        };
+        let distance = rustgis_geom::wgs84_distance_m(Coord::new(lon, lat), Coord::new(place.lon, place.lat)).round();
+        Ok(json!({"found": true, "place": place_json(&place), "distanceMeters": distance}))
     }
 }
 
