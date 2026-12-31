@@ -92,3 +92,33 @@ fn xlsx_export_past_a_sheets_limits_leaves_no_file() {
     assert!(error.contains("1,048,576 rows"), "{error}");
     assert!(!path.exists());
 }
+
+#[test]
+fn xlsx_export_says_blank_records_and_tiny_numbers() {
+    use FieldType as T;
+    let tiny = f64::MIN_POSITIVE / 4.0;
+    let ds = table(
+        &[("text", T::Text), ("number", T::Double)],
+        vec![
+            vec![Value::Text("a".into()), Value::Float(tiny)],
+            vec![Value::Null, Value::Null],
+            vec![Value::Text("  ".into()), Value::Float(f64::INFINITY)],
+            vec![Value::Text("b".into()), Value::Float(0.0)],
+        ],
+    );
+    // A number Excel would read as 0 is text, which reads back as the number it was.
+    let back = read_back(&ds);
+    assert_eq!(back.features.len(), 2);
+    assert_eq!(back.value(0, 1).to_value(), Value::Float(tiny));
+    let notes: Vec<_> = export_losses_notes(&ds, "xlsx", None, "out.xlsx").unwrap().into_iter().map(|n| (n.loss, n.text)).collect();
+    assert_eq!(
+        notes,
+        [
+            (
+                Some(LossCode::DroppedFeature),
+                "out.xlsx: 2 records with no values are empty rows, which adding the file back leaves out".to_string()
+            ),
+            (None, "out.xlsx: 1 numbers too small for Excel were written as text, as it would read them as 0".to_string()),
+        ]
+    );
+}

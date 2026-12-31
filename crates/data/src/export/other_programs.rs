@@ -121,6 +121,12 @@ fn held(ext: &str, name: &str, value: &Json) -> Option<(String, Json)> {
         "gpx" if name != "name" => return None,
         // It has no type for a day, only for a moment.
         "fgb" if name == "day" => (name.into(), json!(format!("{}T00:00:00", value.as_str().unwrap()))),
+        // Whole numbers over 15 digits are text, and GDAL leaves an empty text cell unset.
+        "xlsx" => match value {
+            Json::Number(n) if n.as_i64().is_some_and(|i| i.unsigned_abs() > 999_999_999_999_999) => (name.into(), json!(n.to_string())),
+            Json::String(s) if s.is_empty() => (name.into(), Json::Null),
+            _ => (name.into(), value.clone()),
+        },
         _ => (name.into(), value.clone()),
     })
 }
@@ -266,7 +272,8 @@ fn read(program: Program, path: &Path, crs: Crs) -> (Vec<String>, Vec<(Json, Jso
                 let read = run(gdal("ogr2ogr").args(["-f", "GeoJSON", "-t_srs", "EPSG:4326", "/vsistdout/", &path]));
                 return (names(&read["features"][0]["properties"]), rows(&read["features"]));
             }
-            let read = run(gdal("ogrinfo").args(["-json", "-features", "-ro", &path]));
+            // A sheet's first row names its columns; GDAL takes a row of text for a record otherwise.
+            let read = run(gdal("ogrinfo").args(["--config", "OGR_XLSX_HEADERS", "FORCE", "-json", "-features", "-ro", &path]));
             // A GPX has a layer for each of its kinds, and all but one are empty or that one's points.
             let layer = read["layers"].as_array().unwrap().iter().find(|l| l["featureCount"] != 0).unwrap();
             let columns = layer["fields"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_string()).collect();

@@ -81,16 +81,33 @@ fn sheet_name(name: &str) -> String {
     if cut.is_empty() || cut.eq_ignore_ascii_case("history") { "Sheet1".to_string() } else { cut.to_string() }
 }
 
-/// What an export to `target` says of `ds`: its geometry left out, and what its sheet holds as
-/// something else.
+/// Whether Excel reads `number` as 0: one nearer to it than the smallest normal double.
+fn too_small(number: f64) -> bool {
+    number.is_subnormal()
+}
+
+/// Whether `value` leaves a cell that reading takes as empty.
+fn blank(value: ValueRef<'_>) -> bool {
+    match value {
+        ValueRef::Null => true,
+        ValueRef::Text(text) => text.trim().is_empty(),
+        ValueRef::Float(f) => !f.is_finite(),
+        _ => false,
+    }
+}
+
+/// What an export to `target` says of `ds`: its geometry left out, the records reading it back
+/// leaves out, and what its sheet holds as something else.
 pub(super) fn notes(ds: &Dataset, target: &str) -> Result<Vec<Note>> {
-    let (mut geometry, mut long, mut dates) = (false, 0usize, 0usize);
+    let (mut geometry, mut long, mut dates, mut empty, mut tiny) = (false, 0usize, 0usize, 0usize, 0usize);
     for row in ds.features.rows() {
         crate::progress::check()?;
         geometry |= row.geometry().is_some();
+        empty += usize::from(row.values().all(blank));
         for value in row.values() {
             match value {
                 ValueRef::Int(i) if i.unsigned_abs() > MAX_EXACT => long += 1,
+                ValueRef::Float(f) if too_small(f) => tiny += 1,
                 ValueRef::Date(d) if date_serial(d).is_none() => dates += 1,
                 ValueRef::DateTime(t) if time_serial(t).is_none() => dates += 1,
                 _ => {}
@@ -102,11 +119,18 @@ pub(super) fn notes(ds: &Dataset, target: &str) -> Result<Vec<Note>> {
         let text = format!("{target}: geometry isn't written to an Excel file, only the attributes");
         notes.push(Note::loss(LossCode::DroppedGeometry, text));
     }
+    if empty > 0 {
+        let text = format!("{target}: {empty} records with no values are empty rows, which adding the file back leaves out");
+        notes.push(Note::loss(LossCode::DroppedFeature, text));
+    }
     if long > 0 {
         notes.push(Note::plain(format!("{target}: {long} whole numbers over 15 digits were written as text, as Excel would round them")));
     }
     if dates > 0 {
         notes.push(Note::plain(format!("{target}: {dates} dates Excel can't hold were written as text")));
+    }
+    if tiny > 0 {
+        notes.push(Note::plain(format!("{target}: {tiny} numbers too small for Excel were written as text, as it would read them as 0")));
     }
     let sheet = sheet_name(&ds.name);
     if sheet != ds.name {
@@ -134,6 +158,7 @@ pub(crate) fn xlsx(ds: &Dataset, _: Crs, limit: &Limit) -> Result<(Vec<u8>, usiz
     for (letter, field) in letters.iter().zip(&ds.fields) {
         fits(&field.name, &field.name, 0)?;
         text_cell(&mut sheet, letter, 1, &field.name, BOLD);
+        limit.fits(sheet.len())?;
     }
     sheet.push_str("</row>");
     for (at, row) in ds.features.rows().enumerate() {
@@ -141,6 +166,8 @@ pub(crate) fn xlsx(ds: &Dataset, _: Crs, limit: &Limit) -> Result<(Vec<u8>, usiz
         let number = at + 2;
         let _ = write!(sheet, r#"<row r="{number}">"#);
         for ((letter, field), value) in letters.iter().zip(&ds.fields).zip(row.values()) {
+            // Looked at before each cell, so a wide row isn't built whole past the limit.
+            limit.fits(sheet.len())?;
             let text: Cow<'_, str> = match value {
                 ValueRef::Null => continue,
                 ValueRef::Text(t) => Cow::Borrowed(t),
@@ -153,6 +180,7 @@ pub(crate) fn xlsx(ds: &Dataset, _: Crs, limit: &Limit) -> Result<(Vec<u8>, usiz
                     continue;
                 }
                 ValueRef::Int(i) => Cow::Owned(i.to_string()),
+                ValueRef::Float(f) if too_small(f) => Cow::Owned(format!("{f:e}")),
                 ValueRef::Float(f) => {
                     if f.is_finite() {
                         number_cell(&mut sheet, letter, number, f, 0);
