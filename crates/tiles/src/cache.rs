@@ -1709,6 +1709,48 @@ fn forgotten_as(url: &str) -> &str {
     if pmtiles || crate::mbtiles::check(url).is_ok() { url } else { crate::cog::split(url).0 }
 }
 
+/// Forgets what was read of every address made from one of `templates`
+/// (`…/{z}/{x}/{y}.png`, `…&BBOX={bbox-epsg-3857}`), as [`forget`] does for one address.
+/// Other addresses keep what was read of them.
+pub fn forget_matching(templates: &[&str]) {
+    let made = |key: &str| {
+        let url = canonical_resource(key);
+        let url = url.split_once(rustgis_data::ogc::warp::MARK).map_or(url, |(base, _)| base);
+        templates.iter().any(|t| made_from(t, url))
+    };
+    let resources = lock().slots.keys().filter(|k| made(k)).map(|k| resource_of(k).to_string()).collect();
+    forget_resources(&resources, &std::collections::HashSet::new());
+}
+
+/// Whether `url` is `template` with each `{…}` filled in. A filling holds no `/`, so a template
+/// doesn't take in the addresses of a deeper path.
+fn made_from(template: &str, url: &str) -> bool {
+    let (head, mut rest) = match template.split_once('{') {
+        Some((head, rest)) => (head, rest),
+        None => return template == url,
+    };
+    let Some(mut url) = url.strip_prefix(head) else { return false };
+    loop {
+        let Some((_, after)) = rest.split_once('}') else { return false };
+        let (literal, next) = match after.split_once('{') {
+            Some((literal, next)) => (literal, Some(next)),
+            None => (after, None),
+        };
+        let Some(next) = next else {
+            return url.strip_suffix(literal).is_some_and(|filling| !filling.contains('/'));
+        };
+        // Placeholders side by side are one filling.
+        if !literal.is_empty() {
+            let Some((filling, tail)) = url.split_once(literal) else { return false };
+            if filling.contains('/') {
+                return false;
+            }
+            url = tail;
+        }
+        rest = next;
+    }
+}
+
 /// Forgets every resource of `resources` ([`forgotten_as`]) as [`forget`] does, and every cached
 /// answer whose canonical resource is one of `bases`. The cached answers are gone through once for
 /// all of them, and so are the archives, COG tiles and remote files, each cache once. Reads under
