@@ -4,6 +4,7 @@
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
+use std::io::Write;
 
 use crate::capped::Limit;
 use crate::loss::{LossCode, Note};
@@ -139,6 +140,13 @@ pub(super) fn notes(ds: &Dataset, target: &str) -> Result<Vec<Note>> {
     Ok(notes)
 }
 
+/// The sheet up to its first cell: the header row stays in view.
+const SHEET_HEAD: &str = concat!(
+    r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
+    r#"<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/>"#,
+    r#"</sheetView></sheetViews><sheetData><row r="1">"#
+);
+
 /// The workbook of `ds`, refused past what a sheet holds before any of it reaches a file.
 pub(crate) fn xlsx(ds: &Dataset, _: Crs, limit: &Limit) -> Result<(Vec<u8>, usize)> {
     let rows = ds.features.len().saturating_add(1);
@@ -150,65 +158,61 @@ pub(crate) fn xlsx(ds: &Dataset, _: Crs, limit: &Limit) -> Result<(Vec<u8>, usiz
         return Err(DataError::Format(format!("an Excel sheet holds 16,384 columns; this export has {columns}")));
     }
     let letters: Vec<String> = (0..columns).map(crate::sheets::column_letter).collect();
-    let mut sheet = String::from(concat!(
-        r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
-        r#"<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/>"#,
-        r#"</sheetView></sheetViews><sheetData><row r="1">"#
-    ));
-    for (letter, field) in letters.iter().zip(&ds.fields) {
-        fits(&field.name, &field.name, 0)?;
-        text_cell(&mut sheet, letter, 1, &field.name, BOLD);
-        limit.fits(sheet.len())?;
-    }
-    sheet.push_str("</row>");
-    for (at, row) in ds.features.rows().enumerate() {
-        crate::progress::check()?;
-        let number = at + 2;
-        let _ = write!(sheet, r#"<row r="{number}">"#);
-        for ((letter, field), value) in letters.iter().zip(&ds.fields).zip(row.values()) {
-            // Looked at before each cell, so a wide row isn't built whole past the limit.
-            limit.fits(sheet.len())?;
-            let text: Cow<'_, str> = match value {
-                ValueRef::Null => continue,
-                ValueRef::Text(t) => Cow::Borrowed(t),
-                ValueRef::Bool(b) => {
-                    let _ = write!(sheet, r#"<c r="{letter}{number}" t="b"><v>{}</v></c>"#, u8::from(b));
-                    continue;
-                }
-                ValueRef::Int(i) if i.unsigned_abs() <= MAX_EXACT => {
-                    number_cell(&mut sheet, letter, number, i, 0);
-                    continue;
-                }
-                ValueRef::Int(i) => Cow::Owned(i.to_string()),
-                ValueRef::Float(f) if too_small(f) => Cow::Owned(format!("{f:e}")),
-                ValueRef::Float(f) => {
-                    if f.is_finite() {
-                        number_cell(&mut sheet, letter, number, f, 0);
-                    }
-                    continue;
-                }
-                ValueRef::Date(d) => match date_serial(d) {
-                    Some(serial) => {
-                        number_cell(&mut sheet, letter, number, serial, DATE);
-                        continue;
-                    }
-                    None => Cow::Owned(d.to_string()),
-                },
-                ValueRef::DateTime(t) => match time_serial(t) {
-                    Some(serial) => {
-                        number_cell(&mut sheet, letter, number, serial, DATE_TIME);
-                        continue;
-                    }
-                    None => Cow::Owned(t.to_string()),
-                },
-            };
-            fits(&text, &field.name, at + 1)?;
-            text_cell(&mut sheet, letter, number, &text, 0);
+    // Built in a buffer of the limit, which counts what it allocates and refuses a write past it.
+    let sheet = limit.file(|sheet| {
+        sheet.write_all(SHEET_HEAD.as_bytes())?;
+        for (letter, field) in letters.iter().zip(&ds.fields) {
+            fits(&field.name, &field.name, 0)?;
+            text_cell(sheet, letter, 1, &field.name, BOLD)?;
         }
-        sheet.push_str("</row>");
-        limit.fits(sheet.len())?;
-    }
-    sheet.push_str("</sheetData></worksheet>");
+        sheet.write_all(b"</row>")?;
+        for (at, row) in ds.features.rows().enumerate() {
+            crate::progress::check()?;
+            let number = at + 2;
+            write!(sheet, r#"<row r="{number}">"#)?;
+            for ((letter, field), value) in letters.iter().zip(&ds.fields).zip(row.values()) {
+                let text: Cow<'_, str> = match value {
+                    ValueRef::Null => continue,
+                    ValueRef::Text(t) => Cow::Borrowed(t),
+                    ValueRef::Bool(b) => {
+                        write!(sheet, r#"<c r="{letter}{number}" t="b"><v>{}</v></c>"#, u8::from(b))?;
+                        continue;
+                    }
+                    ValueRef::Int(i) if i.unsigned_abs() <= MAX_EXACT => {
+                        number_cell(sheet, letter, number, i, 0)?;
+                        continue;
+                    }
+                    ValueRef::Int(i) => Cow::Owned(i.to_string()),
+                    ValueRef::Float(f) if too_small(f) => Cow::Owned(format!("{f:e}")),
+                    ValueRef::Float(f) => {
+                        if f.is_finite() {
+                            number_cell(sheet, letter, number, f, 0)?;
+                        }
+                        continue;
+                    }
+                    ValueRef::Date(d) => match date_serial(d) {
+                        Some(serial) => {
+                            number_cell(sheet, letter, number, serial, DATE)?;
+                            continue;
+                        }
+                        None => Cow::Owned(d.to_string()),
+                    },
+                    ValueRef::DateTime(t) => match time_serial(t) {
+                        Some(serial) => {
+                            number_cell(sheet, letter, number, serial, DATE_TIME)?;
+                            continue;
+                        }
+                        None => Cow::Owned(t.to_string()),
+                    },
+                };
+                fits(&text, &field.name, at + 1)?;
+                text_cell(sheet, letter, number, &text, 0)?;
+            }
+            sheet.write_all(b"</row>")?;
+        }
+        sheet.write_all(b"</sheetData></worksheet>")?;
+        Ok(())
+    })?;
     let entries = parts(&sheet_name(&ds.name), sheet);
     Ok((crate::zip::write_within(&entries, limit)?, 0))
 }
@@ -224,16 +228,16 @@ fn fits(text: &str, field: &str, row: usize) -> Result<()> {
     Err(DataError::Format(format!("an Excel sheet holds 32,767 characters in a cell; field '{field}' in {at} has {length}")))
 }
 
-fn text_cell(sheet: &mut String, column: &str, row: usize, text: &str, style: u8) {
-    let _ = write!(sheet, r#"<c r="{column}{row}" s="{style}" t="inlineStr"><is><t xml:space="preserve">{}</t></is></c>"#, escaped(text));
+fn text_cell(sheet: &mut dyn Write, column: &str, row: usize, text: &str, style: u8) -> std::io::Result<()> {
+    write!(sheet, r#"<c r="{column}{row}" s="{style}" t="inlineStr"><is><t xml:space="preserve">{}</t></is></c>"#, escaped(text))
 }
 
-fn number_cell(sheet: &mut String, column: &str, row: usize, value: impl std::fmt::Display, style: u8) {
-    let _ = write!(sheet, r#"<c r="{column}{row}" s="{style}"><v>{value}</v></c>"#);
+fn number_cell(sheet: &mut dyn Write, column: &str, row: usize, value: impl std::fmt::Display, style: u8) -> std::io::Result<()> {
+    write!(sheet, r#"<c r="{column}{row}" s="{style}"><v>{value}</v></c>"#)
 }
 
 /// The workbook's parts, its one sheet `sheet` called `name`.
-fn parts(name: &str, sheet: String) -> Vec<(String, Vec<u8>)> {
+fn parts(name: &str, sheet: Vec<u8>) -> Vec<(String, Vec<u8>)> {
     let workbook = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="{}" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
         escaped(name)
@@ -256,9 +260,9 @@ fn parts(name: &str, sheet: String) -> Vec<(String, Vec<u8>)> {
             "xl/styles.xml",
             r#"<?xml version="1.0" encoding="UTF-8"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="2"><numFmt numFmtId="164" formatCode="yyyy\-mm\-dd"/><numFmt numFmtId="165" formatCode="yyyy\-mm\-dd\ hh:mm:ss"/></numFmts><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf/></cellStyleXfs><cellXfs count="4"><xf xfId="0"/><xf xfId="0" fontId="1" applyFont="1"/><xf xfId="0" numFmtId="164" applyNumberFormat="1"/><xf xfId="0" numFmtId="165" applyNumberFormat="1"/></cellXfs></styleSheet>"#.to_string(),
         ),
-        ("xl/worksheets/sheet1.xml", sheet),
     ]
     .into_iter()
     .map(|(part, xml)| (part.to_string(), xml.into_bytes()))
+    .chain([("xl/worksheets/sheet1.xml".to_string(), sheet)])
     .collect()
 }

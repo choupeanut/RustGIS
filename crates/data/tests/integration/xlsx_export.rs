@@ -1,9 +1,11 @@
 //! An `.xlsx` export reads back with our spreadsheet reader: values keep their types, a formula
 //! stays text, what a sheet can't hold is said, and a sheet past Excel's limits is refused (#6396).
 
-use rustgis_data::io::{export_losses_notes, write_path};
+use rustgis_data::capped::Limit;
+use rustgis_data::io::{export_losses_notes, write_bytes, write_bytes_noted_within, write_path};
 use rustgis_data::loss::LossCode;
-use rustgis_data::{Coord, Dataset, Date, DateTime, Field, FieldType, Geometry, GeometryType, Value, sheets};
+use rustgis_data::raster::Crs;
+use rustgis_data::{Coord, Dataset, Date, DateTime, Field, FieldType, Geometry, GeometryType, Value, sheets, zip};
 
 fn read_back(ds: &Dataset) -> Dataset {
     let dir = tempfile::tempdir().unwrap();
@@ -110,6 +112,12 @@ fn xlsx_export_says_blank_records_and_tiny_numbers() {
     let back = read_back(&ds);
     assert_eq!(back.features.len(), 2);
     assert_eq!(back.value(0, 1).to_value(), Value::Float(tiny));
+    // In the file, the tiny number is a text cell and 0 stays a number cell.
+    let parts = zip::read(&write_bytes(&ds, "xlsx").unwrap().0).unwrap();
+    let (_, sheet) = parts.iter().find(|(name, _)| name == "xl/worksheets/sheet1.xml").unwrap();
+    let sheet = std::str::from_utf8(sheet).unwrap();
+    assert!(sheet.contains(r#"<c r="B2" s="0" t="inlineStr">"#), "{sheet}");
+    assert!(sheet.contains(r#"<c r="B5" s="0"><v>0</v></c>"#), "{sheet}");
     let notes: Vec<_> = export_losses_notes(&ds, "xlsx", None, "out.xlsx").unwrap().into_iter().map(|n| (n.loss, n.text)).collect();
     assert_eq!(
         notes,
@@ -121,4 +129,20 @@ fn xlsx_export_says_blank_records_and_tiny_numbers() {
             (None, "out.xlsx: 1 numbers too small for Excel were written as text, as it would read them as 0".to_string()),
         ]
     );
+}
+
+#[test]
+fn xlsx_export_fits_a_limit_its_sheet_fits() {
+    // Sizes spread over a doubling, so a buffer that grows past the limit shows at one of them.
+    for rows in [1_000, 1_250, 1_500, 1_750] {
+        let ds = table(&[("text", FieldType::Text)], vec![vec![Value::Text("a".repeat(1_000))]; rows]);
+        // Over the sheet's length (under 1,100 bytes a row) by a quarter, with room for the rest.
+        let limit = Limit::new(rows * 1_100 * 5 / 4);
+        let made = write_bytes_noted_within(&ds, "xlsx", Crs::LonLat, "out.xlsx", Default::default(), &limit);
+        assert!(made.is_ok(), "{rows} rows: {:?}", made.err());
+    }
+    let ds = table(&[("text", FieldType::Text)], vec![vec![Value::Text("a".repeat(1_000))]; 100]);
+    let refused = write_bytes_noted_within(&ds, "xlsx", Crs::LonLat, "out.xlsx", Default::default(), &Limit::new(50_000));
+    let error = refused.unwrap_err().to_string();
+    assert!(error.contains("passes the 50000 bytes"), "{error}");
 }
