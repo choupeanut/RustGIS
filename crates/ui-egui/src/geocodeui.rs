@@ -30,7 +30,7 @@ pub struct State {
     pub found_by: Option<Kind>,
     /// Whether a search is under way.
     pub searching: bool,
-    /// The map menu's Find Address Here, waiting for its turn or its answer.
+    /// The map menu's Find Address Here, waiting for its answer.
     reverse: Option<Reverse>,
     job: Option<Job>,
     /// What the app last asked the public Nominatim, which Find Address Here waits on.
@@ -47,8 +47,8 @@ struct Reverse {
     at: Coord,
     /// The project it was asked in.
     opened: u64,
-    /// The request on the wire; none while it waits out the server's pacing.
-    waiting: Option<Answer>,
+    /// The request's answer, once it has had its turn.
+    answer: Answer,
 }
 
 /// Whether an address is being looked up.
@@ -56,33 +56,25 @@ pub(crate) fn finding_address(app: &RustGisApp) -> bool {
     app.ui.geocode.reverse.is_some()
 }
 
-/// Looks up the address at `at` with OpenStreetMap's Nominatim; [`poll`] sends and lands it.
+/// Looks up the address at `at` with OpenStreetMap's Nominatim: asked in its turn among the app's
+/// requests there, and said by [`poll`].
 pub(crate) fn find_address(app: &mut RustGisApp, at: Coord) {
-    match Geocoder::new(None, None) {
-        Ok(g) => app.ui.geocode.reverse = Some(Reverse { g, at, opened: app.session.opened, waiting: None }),
+    match Geocoder::new(None, None).and_then(|g| g.reverse_url(at.x, at.y).map(|url| (g, url))) {
+        Ok((g, url)) => {
+            // One asked before and not yet sent is given up.
+            app.ui.geocode.reverse = None;
+            let answer = fetch(&mut app.ui.geocode.nominatim, &g, &url);
+            app.ui.geocode.reverse = Some(Reverse { g, at, opened: app.session.opened, answer });
+        }
         Err(e) => app.session.notify(ui_error(e), true),
     }
 }
 
-/// Sends the lookup when the server may be asked again, and says what it answered.
+/// Says what the lookup answered.
 fn poll_reverse(app: &mut RustGisApp, ctx: &egui::Context) {
-    let opened = app.session.opened;
     let st = &mut app.ui.geocode;
-    // Another project opened: the point was on its predecessor's map.
-    st.reverse.take_if(|r| r.opened != opened);
-    let Some(r) = &mut st.reverse else { return };
-    let answer = match &r.waiting {
-        Some(slot) => take(slot),
-        None if st.nominatim.ready() => match r.g.reverse_url(r.at.x, r.at.y) {
-            Ok(url) => {
-                r.waiting = Some(fetch(&mut st.nominatim, &r.g, &url));
-                None
-            }
-            Err(e) => Some(Err(e)),
-        },
-        None => None,
-    };
-    let Some(answer) = answer else {
+    let Some(r) = &st.reverse else { return };
+    let Some(answer) = take(&r.answer) else {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
         return;
     };
@@ -201,6 +193,10 @@ fn take(slot: &Answer) -> Option<Result<Vec<u8>, String>> {
 
 /// Lands searches and moves geocoding runs along.
 pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
+    // Another project opened: the point was on its predecessor's map. Dropped before the queue
+    // moves, so a lookup still waiting there is never sent.
+    let opened = app.session.opened;
+    app.ui.geocode.reverse.take_if(|r| r.opened != opened);
     app.ui.geocode.nominatim.pump();
     if !app.ui.geocode.nominatim.queued.is_empty() {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -761,6 +757,36 @@ mod tests {
         poll(&mut app, &egui::Context::default());
         assert_eq!(requests(&held), 2);
         assert!(held.0.lock().unwrap().0[1].contains("q=wanted"));
+    }
+
+    #[test]
+    fn find_address_keeps_its_place_in_the_queue() {
+        let _turn = crate::fetching::turn();
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let held = hold_requests();
+        let g = Geocoder::new(None, None).unwrap();
+        let _first = fetch(&mut app.ui.geocode.nominatim, &g, &g.url("first", 1));
+        find_address(&mut app, Coord::new(2.0, 48.0));
+        let _later = fetch(&mut app.ui.geocode.nominatim, &g, &g.url("later", 1));
+        let next = |app: &mut RustGisApp| {
+            let done = held.0.lock().unwrap().1.remove(0);
+            done(Ok(b"[]".to_vec()));
+            app.ui.geocode.nominatim.sent = Some(Instant::now() - std::time::Duration::from_secs(2));
+            poll(app, &egui::Context::default());
+            held.0.lock().unwrap().0.last().unwrap().clone()
+        };
+        let second = next(&mut app);
+        assert!(second.contains("/reverse?"), "asked before the later search: {second}");
+        // One still queued when another project opens is never sent.
+        find_address(&mut app, Coord::new(3.0, 48.0));
+        app.session.opened += 1;
+        let third = next(&mut app);
+        assert!(third.contains("q=later"), "{third}");
+        let done = held.0.lock().unwrap().1.remove(0);
+        done(Ok(b"[]".to_vec()));
+        app.ui.geocode.nominatim.sent = Some(Instant::now() - std::time::Duration::from_secs(2));
+        poll(&mut app, &egui::Context::default());
+        assert_eq!(requests(&held), 3, "the replaced project's point stays here");
     }
 
     /// The actual status bar owns Cancel, even when the original dialog is closed. A late
