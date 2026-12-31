@@ -3,7 +3,9 @@
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 
+use rustgis_analysis::control::Control;
 use rustgis_engine::Project;
+use rustgis_engine::cmd::reads::{read_ahead, read_land};
 use serde_json::json;
 
 use crate::common::new_session;
@@ -85,4 +87,23 @@ fn reverse_geocoding_leaves_undo_and_redo_alone() {
     s.run("map.reverseGeocode", &json!({"lon": 0, "lat": 0, "url": base})).unwrap();
     s.run("edit.redo", &json!(null)).unwrap();
     assert!(s.map().layer_by_name("sites").is_some());
+}
+
+#[test]
+fn a_script_looks_addresses_up_off_the_window() {
+    let (base, asked) = serve(&[
+        ("/reverse?", r#"{"error":"Unable to geocode"}"#),
+        ("/search?", r#"[{"lat":"48.8584","lon":"2.2945","display_name":"Tour Eiffel, Paris"}]"#),
+    ]);
+    let script = format!(
+        "map.reverseGeocode {{\"lon\": 0, \"lat\": 0, \"url\": \"{base}\"}}\nmap.findPlace {{\"query\": \"tower\", \"url\": \"{base}\"}}"
+    );
+    let mut s = new_session(Project::default());
+    let ahead = read_ahead(&mut s, "script.run", &json!({"script": script})).unwrap();
+    assert!(ahead.reads(), "the lookups go to a worker");
+    let read = ahead.run(&Control::new()).unwrap();
+    assert_eq!(asked.lock().unwrap().len(), 2);
+    let out = read_land(&mut s, read).unwrap().to_string();
+    assert!(out.contains(r#""found":false"#) && out.contains("Tour Eiffel, Paris"), "{out}");
+    assert_eq!(asked.lock().unwrap().len(), 2, "the run that lands asks nothing again");
 }

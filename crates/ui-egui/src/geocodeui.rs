@@ -1,6 +1,7 @@
 //! Find Place and Geocode Addresses: geocoding off the frame, one request at a time (as the
 //! public servers ask), through the tile cache's downloads (a thread natively, fetch on the web).
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -134,13 +135,44 @@ struct Job {
 pub(crate) struct Nominatim {
     sent: Option<Instant>,
     open: Arc<AtomicUsize>,
+    /// Requests asked for while it couldn't take one, in the order asked.
+    queued: VecDeque<(String, Answer)>,
 }
 
 impl Nominatim {
+    /// Whether a request made now would go straight out, none waiting ahead of it.
+    fn ready(&self) -> bool {
+        self.queued.is_empty() && self.clear()
+    }
+
     /// Whether its usage policy lets another request go out: none unanswered, and over a second
     /// since the last.
-    fn ready(&self) -> bool {
+    fn clear(&self) -> bool {
         self.open.load(Ordering::Acquire) == 0 && self.sent.is_none_or(|t| t.elapsed().as_millis() >= 1100)
+    }
+
+    fn send(&mut self, url: &str, slot: Answer) {
+        self.sent = Some(Instant::now());
+        self.open.fetch_add(1, Ordering::AcqRel);
+        let open = self.open.clone();
+        cache::download(
+            url,
+            Box::new(move |r| {
+                open.fetch_sub(1, Ordering::AcqRel);
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+            }),
+        );
+    }
+
+    /// Sends the next request waiting, once it may go.
+    fn pump(&mut self) {
+        // One whose asker has let go of its answer (a newer search, say) isn't sent.
+        self.queued.retain(|(_, slot)| Arc::strong_count(slot) > 1);
+        if self.clear()
+            && let Some((url, slot)) = self.queued.pop_front()
+        {
+            self.send(&url, slot);
+        }
     }
 }
 
@@ -148,24 +180,18 @@ fn is_public_nominatim(g: &Geocoder) -> bool {
     g.kind == Kind::Nominatim && g.asks_light_use()
 }
 
-/// Sends `url` to `g`, keeping count of what goes to the public Nominatim.
+/// Asks `g` for `url`. The public Nominatim's requests go one at a time and a second apart: one
+/// asked for too soon waits its turn, sent by [`poll`], and its answer lands in the same place.
 pub(crate) fn fetch(nominatim: &mut Nominatim, g: &Geocoder, url: &str) -> Answer {
     let slot: Answer = Slot::default();
     let land = slot.clone();
-    let open = is_public_nominatim(g).then(|| {
-        nominatim.sent = Some(Instant::now());
-        nominatim.open.fetch_add(1, Ordering::AcqRel);
-        nominatim.open.clone()
-    });
-    cache::download(
-        url,
-        Box::new(move |r| {
-            if let Some(open) = open {
-                open.fetch_sub(1, Ordering::AcqRel);
-            }
-            *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
-        }),
-    );
+    if !is_public_nominatim(g) {
+        cache::download(url, Box::new(move |r| *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(r)));
+    } else if nominatim.ready() {
+        nominatim.send(url, land);
+    } else {
+        nominatim.queued.push_back((url.to_string(), land));
+    }
     slot
 }
 
@@ -175,6 +201,10 @@ fn take(slot: &Answer) -> Option<Result<Vec<u8>, String>> {
 
 /// Lands searches and moves geocoding runs along.
 pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
+    app.ui.geocode.nominatim.pump();
+    if !app.ui.geocode.nominatim.queued.is_empty() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
     poll_reverse(app, ctx);
     let st = &mut app.ui.geocode;
     if let Some((g, slot)) = &st.search {
@@ -709,6 +739,28 @@ mod tests {
         find_address(h.state_mut(), Coord::new(2.0, 48.0));
         poll(h.state_mut(), &egui::Context::default());
         assert_eq!(requests(&held), 1, "Find Place's request is still unanswered");
+    }
+
+    #[test]
+    fn a_lookup_behind_another_waits_its_turn() {
+        let _turn = crate::fetching::turn();
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let held = hold_requests();
+        let g = Geocoder::new(None, None).unwrap();
+        find_address(&mut app, Coord::new(2.0, 48.0));
+        poll(&mut app, &egui::Context::default());
+        // What Find Place, the search box and Directions send through; the first is given up.
+        drop(fetch(&mut app.ui.geocode.nominatim, &g, &g.url("given up", 1)));
+        let _wanted = fetch(&mut app.ui.geocode.nominatim, &g, &g.url("wanted", 1));
+        assert_eq!(requests(&held), 1, "one at a time");
+        let done = held.0.lock().unwrap().1.remove(0);
+        done(Ok(br#"{"error":"Unable to geocode"}"#.to_vec()));
+        poll(&mut app, &egui::Context::default());
+        assert_eq!(requests(&held), 1, "and a second apart");
+        app.ui.geocode.nominatim.sent = Some(Instant::now() - std::time::Duration::from_secs(2));
+        poll(&mut app, &egui::Context::default());
+        assert_eq!(requests(&held), 2);
+        assert!(held.0.lock().unwrap().0[1].contains("q=wanted"));
     }
 
     /// The actual status bar owns Cancel, even when the original dialog is closed. A late
