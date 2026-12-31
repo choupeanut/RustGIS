@@ -1753,22 +1753,25 @@ fn switched(template: &str) -> Vec<String> {
 }
 
 /// Whether `url` asks what `template` does: its path is the template's with each `{…}` filled in,
-/// and its query has the template's fixed parameters. A renderer asks for a view's picture with a
-/// size, a box, a resolution and a system of its own, so those aren't compared.
+/// and so are its query's parameters, in their order and with no others. A renderer asks for a
+/// view's picture with a size, a box, a resolution and a system of its own, so those aren't
+/// compared, whether the template has them or not.
 fn made_from(template: &str, url: &str) -> bool {
     const RENDERERS: [&str; 11] =
         ["bbox", "width", "height", "size", "dpi", "format_options", "map_resolution", "crs", "srs", "bboxsr", "imagesr"];
+    fn compared(query: &str) -> impl Iterator<Item = (&str, &str)> {
+        query.split('&').filter(|part| !part.is_empty()).map(|part| part.split_once('=').unwrap_or((part, ""))).filter(|(name, _)| {
+            let name = rustgis_data::address::percent_decode(name);
+            !RENDERERS.iter().any(|r| name.eq_ignore_ascii_case(r))
+        })
+    }
     match (template.split_once('?'), url.split_once('?')) {
         (None, None) => filled(template, url),
         (Some((path, fixed)), Some((asked_path, query))) => {
+            let mut asked = compared(query);
             filled(path, asked_path)
-                && fixed.split('&').all(|part| {
-                    let name = part.split_once('=').map_or(part, |(name, _)| name);
-                    part.is_empty()
-                        || part.contains('{')
-                        || RENDERERS.iter().any(|r| name.eq_ignore_ascii_case(r))
-                        || query.split('&').any(|q| q == part)
-                })
+                && compared(fixed).all(|(name, value)| asked.next().is_some_and(|(n, v)| n == name && filled(value, v)))
+                && asked.next().is_none()
         }
         _ => false,
     }
@@ -3376,19 +3379,24 @@ mod auto_refresh_tests {
         let other_layer = "https://m.example/wms?REQUEST=GetMap&LAYERS=base&CRS=EPSG:3857&BBOX=1,2,3,4&WIDTH=256&HEIGHT=256";
         let deeper = "https://s.example/a/b/base/0/0/0.png";
         let trailing = "https://e.example/wms?LAYERS=e&BBOX=1,2,3,4&DPI=192";
-        let all = [single.as_str(), projected, cog, switched, trailing, other_layer, deeper];
+        let radar = "https://q.example/tile?id=radar_3_1_2";
+        let base_id = "https://q.example/tile?id=base_3_1_2";
+        // The same service at a time of its own: another address, which a basemap may read.
+        let historical = format!("{wms}&BBOX=1,2,3,4&WIDTH=256&HEIGHT=256&TIME=2020-01-01");
+        let all = [single.as_str(), projected, cog, switched, trailing, radar, other_layer, deeper, base_id, historical.as_str()];
         for url in all {
             store(url, ready());
         }
         forget_matching(&[
             &format!("{wms}&BBOX={{bbox-epsg-3857}}&WIDTH=256&HEIGHT=256"),
             "https://c.example/a.tif#bands=1",
+            "https://q.example/tile?id=radar_{z}_{x}_{y}",
             // A trailing `&`, which a request leaves out, asks for nothing.
             "https://e.example/wms?LAYERS=e&BBOX={bbox-epsg-3857}&",
             "https://s.example/{switch:a/b,c}/{z}/{x}/{y}.png",
         ]);
         let kept: Vec<&str> = all.into_iter().filter(|u| lock().slots.contains_key(*u)).collect();
-        assert_eq!(kept, [other_layer, deeper]);
+        assert_eq!(kept, [other_layer, deeper, base_id, historical.as_str()]);
         clear();
     }
 }
