@@ -444,23 +444,67 @@ fn sided_rings(ds: &Dataset, rows: impl IntoIterator<Item = usize>, buf: &mut Ve
     }
 }
 
-/// The vertices of a row with their heights and measures, each once and in order. `placed` keeps
-/// where each vertex is: without it, only the values are left, for shapes matched within a
-/// tolerance, whose vertices are not at the same places.
-fn valued_vertices(row: rustgis_data::RowRef<'_>, placed: bool) -> Vec<[Option<i64>; 4]> {
+/// A vertex with its height and measure, as numbers that compare exactly.
+struct Valued {
+    at: Coord,
+    values: [Option<i64>; 2],
+}
+
+/// The vertices of a row, ordered by their values and then north to south.
+fn valued_vertices(row: rustgis_data::RowRef<'_>) -> Vec<Valued> {
     let Some(g) = row.geometry() else { return Vec::new() };
     let zm = row.zm();
     let (z, m) = zm.as_deref().map_or((None, None), |zm| (zm.z(), zm.m()));
     let value = |list: Option<&[f64]>, i: usize| list.and_then(|l| l.get(i)).filter(|v| !v.is_nan()).map(|&v| place(Coord::new(v, 0.0)).0);
     let mut out = Vec::with_capacity(row.coord_count());
-    g.for_each_coord(|c| {
+    g.for_each_coord(|at| {
         let i = out.len();
-        let (x, y) = place(c);
-        out.push([placed.then_some(x), placed.then_some(y), value(z, i), value(m, i)]);
+        out.push(Valued { at, values: [value(z, i), value(m, i)] });
     });
-    out.sort_unstable();
-    out.dedup();
+    out.sort_unstable_by(|a, b| a.values.cmp(&b.values).then(a.at.y.total_cmp(&b.at.y)));
     out
+}
+
+/// Whether the heights or measures of two rows differ: one holds a value the other doesn't, or a
+/// vertex of one has vertices of the other within the tolerance and none of them with its values.
+/// That follows each value with its vertex however the parts and rings are written, and holds
+/// where the shape changed too.
+fn heights_differ(a: rustgis_data::RowRef<'_>, b: rustgis_data::RowRef<'_>, within: &mut Within<'_>) -> Result<bool, String> {
+    if !a.has_zm() && !b.has_zm() {
+        return Ok(false);
+    }
+    let (a, b) = (valued_vertices(a), valued_vertices(b));
+    let held = |list: &[Valued]| {
+        let mut values: Vec<_> = list.iter().map(|v| v.values).collect();
+        values.dedup();
+        values
+    };
+    if held(&a) != held(&b) {
+        return Ok(true);
+    }
+    // No vertex within the tolerance is farther north or south than this, in the vertices' units
+    // (a degree of latitude is more than 110 km).
+    let reach = within.own.unwrap_or(within.metres / 110_000.0);
+    for (from, to) in [(&a, &b), (&b, &a)] {
+        let mut by_place: Vec<&Valued> = to.iter().collect();
+        by_place.sort_unstable_by(|a, b| a.at.y.total_cmp(&b.at.y));
+        'vertex: for v in from {
+            let (south, north) = (v.at.y - reach, v.at.y + reach);
+            let start = to.partition_point(|w| w.values.cmp(&v.values).then(w.at.y.total_cmp(&south)).is_lt());
+            for w in to.iter().skip(start).take_while(|w| w.values == v.values && w.at.y <= north) {
+                if within.near(v.at, w.at)? {
+                    continue 'vertex;
+                }
+            }
+            let start = by_place.partition_point(|w| w.at.y.total_cmp(&south).is_lt());
+            for w in by_place.iter().skip(start).take_while(|w| w.at.y <= north) {
+                if within.near(v.at, w.at)? {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn records(n: usize) -> String {
@@ -527,8 +571,7 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     unpaired.extend(old_rows.iter().map(|(row, key)| (key, *row)));
 
     let sides = [Sides::of(new), Sides::of(old)];
-    let mut within =
-        (metres > 0.0).then(|| Within { own: crate::convert::own_length(metres), metres, pace: Default::default(), sides: &sides });
+    let mut within = Within { own: crate::convert::own_length(metres), metres, pace: Default::default(), sides: &sides };
     let mut out_rows: Vec<Record> = Vec::new();
     out_rows.try_reserve(new_rows.len()).map_err(no_memory)?;
     let (mut added, mut changed, mut unchanged, mut heights) = (0usize, 0usize, 0usize, 0usize);
@@ -547,22 +590,13 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             .filter(|&&(f, o)| !same_value(new.value(*row, f), new.zone_of(f), old.value(before, o), old.zone_of(o)))
             .filter_map(|&(f, _)| new.fields.get(f).map(|f| f.name.as_str()))
             .collect();
-        let (same_shape, same_places) = match (row_new.geometry(), row_old.geometry()) {
-            (None, None) => (true, true),
-            (Some(a), Some(b)) => {
-                let exact = canonical(&a, &sides[0])? == canonical(&b, &sides[1])?;
-                let near = match within.as_mut() {
-                    Some(within) if !exact => within.geometry(&a, &b)?,
-                    _ => false,
-                };
-                (exact || near, exact)
-            }
-            _ => (false, false),
+        let same_shape = match (row_new.geometry(), row_old.geometry()) {
+            (None, None) => true,
+            (Some(a), Some(b)) => canonical(&a, &sides[0])? == canonical(&b, &sides[1])? || (metres > 0.0 && within.geometry(&a, &b)?),
+            _ => false,
         };
         // Only x and y are compared: a pair whose heights or measures differ is counted.
-        if same_shape && (row_new.has_zm() || row_old.has_zm()) {
-            heights += usize::from(valued_vertices(row_new, same_places) != valued_vertices(row_old, same_places));
-        }
+        heights += usize::from(heights_differ(row_new, row_old, &mut within)?);
         if !same_shape {
             differ.push("geometry");
         }

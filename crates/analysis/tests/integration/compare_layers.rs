@@ -370,3 +370,31 @@ fn a_flagged_layer_with_no_rings_needs_no_conversion() {
     let r = run(&Versions { old: points("old"), new: points("new") }, json!({})).unwrap();
     assert_eq!(changes(&r), []);
 }
+
+/// Whether a run against an old line with heights 1 and 5 says heights differ.
+fn heights_lost(xy: &[(f64, f64)], z: [f64; 2], tolerance: i64) -> bool {
+    let line = |name, xy: &[(f64, f64)], z: [f64; 2]| {
+        let mut ds = layer(name, GeometryType::Polyline, vec![]);
+        let shape = Shape::with_zm(Geometry::Line(vec![pts(xy)]), Zm::new(Some(z.to_vec()), None).unwrap()).unwrap();
+        ds.push_next_shape(Some(shape), vec![Value::Int(1), text("x")]);
+        ds
+    };
+    let v = Versions { old: line("old", &[(0.0, 0.0), (1.0, 0.0)], [1.0, 5.0]), new: line("new", xy, z) };
+    run(&v, json!({"tolerance": tolerance})).unwrap().losses.iter().any(|l| l.code == LossCode::DroppedZm)
+}
+
+#[test]
+fn heights_follow_their_vertices_within_a_tolerance() {
+    // About 0.1 m north: within a tolerance of one metre.
+    let near: &[(f64, f64)] = &[(0.0, 0.000_001), (1.0, 0.000_001)];
+    assert!(heights_lost(near, [5.0, 1.0], 1), "heights swapped within the tolerance");
+    assert!(!heights_lost(near, [1.0, 5.0], 1), "the same heights within the tolerance");
+}
+
+#[test]
+fn heights_are_compared_where_the_shape_changed_too() {
+    let moved: &[(f64, f64)] = &[(0.0, 0.0), (2.0, 0.0)];
+    assert!(heights_lost(moved, [1.0, 7.0], 0), "a height changed with the shape");
+    assert!(!heights_lost(moved, [1.0, 5.0], 0), "a vertex moved with its height");
+    assert!(heights_lost(&[(1.0, 0.0), (0.0, 0.0)], [1.0, 5.0], 0), "heights left behind by a reversed line");
+}
