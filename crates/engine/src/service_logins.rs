@@ -277,16 +277,22 @@ pub fn is_service(c: &Connection) -> bool {
     SERVICE_KINDS.contains(&c.kind.as_str())
 }
 
-/// Whether a request to `url` may carry a login of `s`: it is bound to one already, or a saved
-/// connection of its origin logs in.
+/// The origins a saved connection of `s` logs in to.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn may_send_login(s: &Session, url: &str) -> bool {
+pub(crate) fn login_origins(s: &Session) -> Vec<String> {
+    s.connections.connections.iter().filter(|c| is_service(c) && !c.auth.is_empty()).filter_map(login_origin).collect()
+}
+
+/// Whether a request to `url` may carry a login of `s`: it is bound to one already, or a saved
+/// connection of its origin logs in, here or on the session `s` is a copy of (`origins`).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn may_send_login(s: &Session, origins: &[String], url: &str) -> bool {
     let plain = logins::inner(url);
     if plain != url {
         return true;
     }
     let Some(origin) = logins::origin(plain) else { return false };
-    s.connections.connections.iter().any(|c| is_service(c) && !c.auth.is_empty() && login_origin(c).as_deref() == Some(origin.as_str()))
+    origins.contains(&origin) || login_origins(s).contains(&origin)
 }
 
 /// The secret a login of `c` sends, as its method sends it: in a header, or as a query parameter.

@@ -978,12 +978,12 @@ fn a_scripts_stac_search_is_asked_on_its_worker() {
     let search = |api: &str| json!({"script": format!("stac.search {}", json!({"url": api, "collections": "s2"}))});
 
     let api = crate::range_server_fixture::serve_limited(ONE_ITEM, 1);
-    let mut direct = Session::new(Project::default());
+    let mut direct = crate::common::new_session(Project::default());
     let expected = direct.run("script.run", &search(&api)).unwrap();
 
     // A server that answers once: the worker's request is the only one.
     let api = crate::range_server_fixture::serve_limited(ONE_ITEM, 1);
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     let ahead = read_ahead(&mut s, "script.run", &search(&api)).unwrap();
     assert!(ahead.reads(), "the script's search is asked on a thread of its own");
     let done = ahead.run(&Control::stoppable()).unwrap();
@@ -994,7 +994,7 @@ fn a_scripts_stac_search_is_asked_on_its_worker() {
 
     // Cancelled before it asks: the server's one answer is still there to be had.
     let api = crate::range_server_fixture::serve_limited(ONE_ITEM, 1);
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     let control = Control::cancelled_once_started();
     let err = read_ahead(&mut s, "script.run", &search(&api)).unwrap().run(&control).err().expect("cancelled");
     assert!(err.contains("cancelled"), "{err}");
@@ -1009,7 +1009,7 @@ fn a_scripts_stac_search_with_a_saved_login_is_not_asked_on_a_worker() {
     use rustgis_engine::cmd::reads::read_ahead;
 
     let api = "http://127.0.0.1:9/v1";
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     s.connections.connections.push(
         serde_json::from_value(
             json!({"id": "keyed", "name": "Keyed", "kind": "stac", "address": api, "auth": "header", "keyName": "X-Key"}),
@@ -1021,6 +1021,141 @@ fn a_scripts_stac_search_with_a_saved_login_is_not_asked_on_a_worker() {
     // Asked anonymously, it sends none.
     let script = json!({"script": format!("stac.search {}", json!({"url": api, "anonymous": true}))});
     assert!(read_ahead(&mut s, "script.run", &script).unwrap().reads());
+}
+
+/// A later line that would send the saved login stays on the session too: the worker, which doesn't
+/// have the login, doesn't ask for it without one.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_scripts_later_stac_search_with_a_saved_login_is_not_asked_without_it() {
+    use rustgis_engine::analysis::control::Control;
+    use rustgis_engine::cmd::reads::read_ahead;
+
+    let (base, asked) = crate::range_server_fixture::serve_files(vec![("/catalog.json".into(), EMPTY_CATALOG.into())]);
+    let api = format!("{base}/catalog.json");
+    let mut s = crate::common::new_session(Project::default());
+    let script = json!({"script": format!(
+        "stac.search {}\nstac.search {}",
+        json!({"url": api, "anonymous": true}),
+        json!({"url": api, "footprints": false})
+    )});
+    // Without a login, both lines are the worker's.
+    read_ahead(&mut s, "script.run", &script).unwrap().run(&Control::new()).unwrap();
+    assert_eq!(std::mem::take(&mut *asked.lock().unwrap()).len(), 2);
+
+    s.connections.connections.push(
+        serde_json::from_value(
+            json!({"id": "keyed", "name": "Keyed", "kind": "stac", "address": base, "auth": "header", "keyName": "X-Key"}),
+        )
+        .unwrap(),
+    );
+    read_ahead(&mut s, "script.run", &script).unwrap().run(&Control::new()).unwrap();
+    assert_eq!(asked.lock().unwrap().len(), 1, "only the anonymous search is asked by the worker");
+}
+
+/// A static catalog with nothing in it.
+const EMPTY_CATALOG: &str = r#"{"type":"Catalog","id":"c","stac_version":"1.0.0","description":"","links":[]}"#;
+
+/// What the worker's search left out is said, with its code, as the run lands.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_scripts_stac_search_on_its_worker_says_what_it_left_out() {
+    use rustgis_engine::analysis::control::Control;
+    use rustgis_engine::cmd::reads::{read_ahead, read_land};
+    use rustgis_engine::data::loss::LossCode;
+
+    let lossy = EMPTY_CATALOG.replace(r#""links":[]"#, r#""links":[{"rel":"child","href":"ftp://files.example/catalog.json"}]"#);
+    let (base, asked) =
+        crate::range_server_fixture::serve_files(vec![("/lossy.json".into(), lossy.into()), ("/clean.json".into(), EMPTY_CATALOG.into())]);
+    let losses = |s: &Session| s.notices.iter().filter_map(|n| Some((n.loss()?, n.text.clone()))).collect::<Vec<_>>();
+    for (name, lost) in [("lossy", 1), ("clean", 0)] {
+        let script = json!({"script": format!("stac.search {}", json!({"url": format!("{base}/{name}.json")}))});
+        let mut here = crate::common::new_session(Project::default());
+        let expected = here.run("script.run", &script).unwrap();
+        let mut s = crate::common::new_session(Project::default());
+        let done = read_ahead(&mut s, "script.run", &script).unwrap().run(&Control::new()).unwrap();
+        assert!(losses(&s).is_empty(), "nothing is said before the run lands");
+        let before = asked.lock().unwrap().len();
+        assert_eq!(read_land(&mut s, done).unwrap(), expected);
+        assert_eq!(asked.lock().unwrap().len(), before, "{name}: the worker's answer is taken");
+        assert_eq!(losses(&s), losses(&here));
+        assert_eq!(losses(&s).iter().filter(|(code, _)| *code == LossCode::DroppedCatalogLink).count(), lost, "{name}");
+    }
+}
+
+/// Each of a script's searches takes its own answer, one that uses an earlier line's selection
+/// included; from one that is no longer the search the worker made, the run asks again.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_scripts_stac_searches_take_only_the_answers_to_the_same_searches() {
+    use rustgis_engine::analysis::control::Control;
+    use rustgis_engine::cmd::reads::{read_ahead, read_land};
+
+    let (base, asked) = crate::range_server_fixture::serve_files(vec![
+        ("/a.json".into(), EMPTY_CATALOG.into()),
+        ("/b.json".into(), EMPTY_CATALOG.into()),
+        ("/c.json".into(), EMPTY_CATALOG.into()),
+    ]);
+    let session = || {
+        let mut s = crate::common::new_session(Project::default());
+        let mut points = rustgis_data::Dataset::new("pts", rustgis_data::GeometryType::Point, vec![]);
+        points.push(Some(rustgis_data::Geometry::Point(rustgis_data::Coord::new(7.5, 46.5))), vec![]);
+        s.map_mut().add_dataset(points);
+        s
+    };
+    let search = |name: &str, more: Value| {
+        let mut q = json!({"url": format!("{base}/{name}.json")});
+        q.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        format!("stac.search {q}")
+    };
+    let lines = [
+        search("a", json!({})),
+        r#"select.all {"layer": "pts"}"#.to_string(),
+        search("b", json!({"intersects": "selection", "layer": "pts"})),
+        search("c", json!({"bbox": "view"})),
+    ];
+    let script = json!({"script": lines.join("\n")});
+    let taken = || std::mem::take(&mut *asked.lock().unwrap());
+
+    let mut s = session();
+    let done = read_ahead(&mut s, "script.run", &script).unwrap().run(&Control::new()).unwrap();
+    assert_eq!(taken(), ["/a.json", "/b.json", "/c.json"]);
+    let out = read_land(&mut s, done).unwrap();
+    assert!(taken().is_empty(), "each search takes the worker's answer");
+    assert_eq!(out["ran"][2]["result"]["intersects"]["type"], "Point");
+
+    // The map moved while the worker searched its old extent.
+    let mut s = session();
+    let done = read_ahead(&mut s, "script.run", &script).unwrap().run(&Control::new()).unwrap();
+    taken();
+    s.run("map.goToXY", &json!({"lon": 100.0, "lat": 10.0, "scale": 100_000})).unwrap();
+    read_land(&mut s, done).unwrap();
+    assert_eq!(taken(), ["/c.json"], "only the search of the view is asked again");
+}
+
+/// Cancel while the server holds its answer ends the worker's run once the request does, and adds nothing.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_scripts_stac_search_is_cancelled_while_its_server_answers() {
+    use rustgis_engine::analysis::control::Control;
+    use rustgis_engine::cmd::reads::read_ahead;
+
+    let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (base, _) = crate::range_server_fixture::serve_gated(ONE_ITEM.to_vec(), false, Some(gate.clone()));
+    let script = json!({"script": format!("stac.search {}", json!({"url": base}))});
+    let mut s = crate::common::new_session(Project::default());
+    let ahead = read_ahead(&mut s, "script.run", &script).unwrap();
+    let control = Control::stoppable();
+    let stop = control.clone();
+    let (ran, answered) = std::sync::mpsc::channel();
+    let worker = std::thread::Builder::new().spawn(move || ran.send(ahead.run(&control).err()).unwrap()).unwrap();
+    assert!(answered.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "the server holds its answer");
+    stop.cancel();
+    gate.store(true, std::sync::atomic::Ordering::Relaxed);
+    let err = answered.recv().unwrap().expect("cancelled");
+    worker.join().unwrap();
+    assert!(err.contains("cancelled"), "{err}");
+    assert!(s.map().layers.is_empty());
 }
 
 /// Only the user's own run is made ahead: another caller's script asks nothing on a worker.
@@ -1036,7 +1171,7 @@ fn a_scripts_stac_search_of_another_caller_is_not_asked_on_a_worker() {
             true
         }
     }
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     let script = json!({"script": "stac.search {\"url\": \"http://127.0.0.1:9/v1\"}"});
     let reads = s
         .with_scope(Scope::assistant(6442, std::sync::Arc::new(Live)), |s| {

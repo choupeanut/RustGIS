@@ -236,7 +236,7 @@ pub(super) fn collections_json(s: &mut Session, api: &str, bytes: &[u8]) -> CmdR
 
 /// Links a static catalog left out. Keep the counts until the command lands, separate
 /// from the search API's warnings about sorting and pagination.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct CatalogLosses {
     pub refused: usize,
     pub skipped: usize,
@@ -362,7 +362,14 @@ fn search(s: &mut Session, p: &Value) -> CmdResult {
 /// instead of asking again on the window's thread.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) enum Ahead {
-    Recording(Vec<Answered>),
+    Recording {
+        answers: Vec<Answered>,
+        /// The servers the run's session has a saved login for ([`login_origins`]), which the worker's
+        /// copy is given no other word of: a search of one is left to the run.
+        ///
+        /// [`login_origins`]: crate::service_logins::login_origins
+        logins: Vec<String>,
+    },
     Taking(std::collections::VecDeque<Answered>),
 }
 
@@ -398,14 +405,15 @@ fn read_for_line(s: &mut Session, p: &Value) -> Result<SearchRead, String> {
         }
     }
     let read = asked.read();
-    if let Some(Ahead::Recording(answers)) = &mut s.searches_ahead {
+    if let Some(Ahead::Recording { answers, .. }) = &mut s.searches_ahead {
         answers.push((key, read.clone()));
     }
     read
 }
 
 /// Whether a script's `stac.search` line would send a login, or read with credentials kept here.
-/// A script's worker is given neither, so such a line is asked where the script runs.
+/// A script's worker is given neither, so such a line is asked where the script runs, on the window's
+/// thread and without Cancel (#6442).
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn sends_login(s: &Session, p: &Value) -> bool {
     if ps(p, "connection").is_some_and(|c| !c.trim().is_empty()) {
@@ -416,7 +424,14 @@ pub(super) fn sends_login(s: &Session, p: &Value) -> bool {
     if !api.starts_with("http://") && !api.starts_with("https://") {
         return true;
     }
-    !(s.web_logins.is_anonymous() || super::asks_anonymous(p)) && crate::service_logins::may_send_login(s, &api)
+    if s.web_logins.is_anonymous() || super::asks_anonymous(p) {
+        return false;
+    }
+    let left_to_the_run = match &s.searches_ahead {
+        Some(Ahead::Recording { logins, .. }) => logins.as_slice(),
+        _ => &[],
+    };
+    crate::service_logins::may_send_login(s, left_to_the_run, &api)
 }
 
 /// Opens the login a search or a data cube sends, as its request would, before the accounts it is bound to are recorded.

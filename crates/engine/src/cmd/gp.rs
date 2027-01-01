@@ -1476,7 +1476,7 @@ pub(crate) fn ran_ahead(s: &mut Session) -> RanAheads {
         _ => Vec::new(),
     };
     let searches = match s.searches_ahead.take() {
-        Some(super::stac::Ahead::Recording(answers)) => answers,
+        Some(super::stac::Ahead::Recording { answers, .. }) => answers,
         _ => Vec::new(),
     };
     let mut sql_steps = std::collections::VecDeque::new();
