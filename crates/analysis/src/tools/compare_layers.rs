@@ -285,6 +285,54 @@ fn canonical(g: &Geometry, sides: &Sides<'_>) -> Result<Canonical, String> {
     })
 }
 
+/// A vertex as parts are matched by it: where it is, and its height and measure where they are
+/// compared too (none where only x and y are).
+#[derive(Clone, Copy)]
+struct Vertex {
+    at: Coord,
+    values: [Option<i64>; 2],
+}
+
+impl Vertex {
+    fn same(self, other: Vertex) -> bool {
+        place(self.at) == place(other.at) && self.values == other.values
+    }
+}
+
+/// A geometry's parts, their vertices with the values of `zm` in the order the geometry has them.
+enum Parts {
+    Points(Vec<Vertex>),
+    Lines(Vec<Vec<Vertex>>),
+    Polygons(Vec<Vec<Vec<Vertex>>>),
+}
+
+fn parts(g: &Geometry, zm: Option<&rustgis_data::Zm>) -> Parts {
+    let (z, m) = zm.map_or((None, None), |zm| (zm.z(), zm.m()));
+    let value = |list: Option<&[f64]>, i: usize| list.and_then(|l| l.get(i)).filter(|v| !v.is_nan()).map(|&v| place(Coord::new(v, 0.0)).0);
+    let mut i = 0usize;
+    let mut vertex = |&at: &Coord| {
+        let v = Vertex { at, values: [value(z, i), value(m, i)] };
+        i += 1;
+        v
+    };
+    match g {
+        Geometry::Point(c) => Parts::Points(vec![vertex(c)]),
+        Geometry::MultiPoint(points) => Parts::Points(points.iter().map(vertex).collect()),
+        Geometry::Line(lines) => Parts::Lines(lines.iter().map(|l| l.iter().map(&mut vertex).collect()).collect()),
+        Geometry::Polygon(polygons) => {
+            Parts::Polygons(polygons.iter().map(|rings| rings.iter().map(|r| r.iter().map(&mut vertex).collect()).collect()).collect())
+        }
+    }
+}
+
+/// A ring without the closing vertex that repeats its first.
+fn unclosed(ring: &[Vertex]) -> &[Vertex] {
+    match ring.split_last() {
+        Some((last, rest)) if rest.first().is_some_and(|f| f.same(*last)) => rest,
+        _ => ring,
+    }
+}
+
 /// Whether two places are within the tolerance: flat in a projected system's own plane, on the
 /// ellipsoid in longitude/latitude.
 struct Within<'a> {
@@ -295,6 +343,10 @@ struct Within<'a> {
 }
 
 impl Within<'_> {
+    fn matches(&mut self, a: Vertex, b: Vertex) -> Result<bool, String> {
+        Ok(self.near(a.at, b.at)? && a.values == b.values)
+    }
+
     fn near(&mut self, a: Coord, b: Coord) -> Result<bool, String> {
         if self.pace.stop(4096) {
             return Err(crate::control::Cancelled.into());
@@ -307,12 +359,12 @@ impl Within<'_> {
     }
 
     /// Vertex by vertex, in order.
-    fn path(&mut self, a: &[Coord], b: &[Coord]) -> Result<bool, String> {
+    fn path(&mut self, a: &[Vertex], b: &[Vertex]) -> Result<bool, String> {
         if a.len() != b.len() {
             return Ok(false);
         }
         for (&p, &q) in a.iter().zip(b) {
-            if !self.near(p, q)? {
+            if !self.matches(p, q)? {
                 return Ok(false);
             }
         }
@@ -320,25 +372,26 @@ impl Within<'_> {
     }
 
     /// From any starting vertex, either way round.
-    fn ring(&mut self, a: &[Coord], b: &[Coord], hole: bool) -> Result<bool, String> {
+    fn ring(&mut self, a: &[Vertex], b: &[Vertex], hole: bool) -> Result<bool, String> {
         // The sides are read only of rings whose vertices match: reading one walks all of it.
         let [new, old] = self.sides;
-        let same_side = || Ok::<_, String>(new.other_side(a, hole)? == old.other_side(b, hole)?);
-        let (open_a, open_b) = (open(a), open(b));
+        let places = |ring: &[Vertex]| ring.iter().map(|v| v.at).collect::<Vec<_>>();
+        let same_side = || Ok::<_, String>(new.other_side(&places(a), hole)? == old.other_side(&places(b), hole)?);
+        let (open_a, open_b) = (unclosed(a), unclosed(b));
         let n = open_a.len();
         if n != open_b.len() {
             return Ok(false);
         }
         let Some(&first) = open_a.first() else { return Ok(true) };
         for (start, &q) in open_b.iter().enumerate() {
-            if !self.near(first, q)? {
+            if !self.matches(first, q)? {
                 continue;
             }
             'way: for back in [false, true] {
                 for (i, &p) in open_a.iter().enumerate() {
                     let j = if back { (start + n - i) % n } else { (start + i) % n };
                     let Some(&q) = open_b.get(j) else { continue 'way };
-                    if !self.near(p, q)? {
+                    if !self.matches(p, q)? {
                         continue 'way;
                     }
                 }
@@ -348,7 +401,7 @@ impl Within<'_> {
         Ok(false)
     }
 
-    fn polygon(&mut self, a: &[Vec<Coord>], b: &[Vec<Coord>]) -> Result<bool, String> {
+    fn polygon(&mut self, a: &[Vec<Vertex>], b: &[Vec<Vertex>]) -> Result<bool, String> {
         let (Some((outer_a, holes_a)), Some((outer_b, holes_b))) = (a.split_first(), b.split_first()) else {
             return Ok(a.len() == b.len());
         };
@@ -359,26 +412,17 @@ impl Within<'_> {
             })?)
     }
 
-    fn geometry(&mut self, a: &Geometry, b: &Geometry) -> Result<bool, String> {
-        fn points(g: &Geometry) -> Option<&[Coord]> {
-            match g {
-                Geometry::Point(c) => Some(std::slice::from_ref(c)),
-                Geometry::MultiPoint(points) => Some(points),
-                _ => None,
-            }
-        }
-        if let (Some(a), Some(b)) = (points(a), points(b)) {
-            return pair_all(a.len(), b.len(), |i, j| match (a.get(i), b.get(j)) {
-                (Some(&p), Some(&q)) => self.near(p, q),
-                _ => Ok(false),
-            });
-        }
+    fn geometry(&mut self, a: &Parts, b: &Parts) -> Result<bool, String> {
         match (a, b) {
-            (Geometry::Line(a), Geometry::Line(b)) => pair_all(a.len(), b.len(), |i, j| match (a.get(i), b.get(j)) {
+            (Parts::Points(a), Parts::Points(b)) => pair_all(a.len(), b.len(), |i, j| match (a.get(i), b.get(j)) {
+                (Some(&p), Some(&q)) => self.matches(p, q),
+                _ => Ok(false),
+            }),
+            (Parts::Lines(a), Parts::Lines(b)) => pair_all(a.len(), b.len(), |i, j| match (a.get(i), b.get(j)) {
                 (Some(a), Some(b)) => self.path(a, b),
                 _ => Ok(false),
             }),
-            (Geometry::Polygon(a), Geometry::Polygon(b)) => pair_all(a.len(), b.len(), |i, j| match (a.get(i), b.get(j)) {
+            (Parts::Polygons(a), Parts::Polygons(b)) => pair_all(a.len(), b.len(), |i, j| match (a.get(i), b.get(j)) {
                 (Some(a), Some(b)) => self.polygon(a, b),
                 _ => Ok(false),
             }),
@@ -448,37 +492,37 @@ fn side_scan(ds: &Dataset, rows: impl IntoIterator<Item = usize>, buf: &mut Vec<
     }
 }
 
-/// A vertex with its height and measure, as numbers that compare exactly.
-struct Valued {
-    at: Coord,
-    values: [Option<i64>; 2],
-}
-
 /// The vertices of a row, ordered by their values and then north to south.
-fn valued_vertices(row: rustgis_data::RowRef<'_>) -> Vec<Valued> {
+fn valued_vertices(row: rustgis_data::RowRef<'_>) -> Vec<Vertex> {
     let Some(g) = row.geometry() else { return Vec::new() };
-    let zm = row.zm();
-    let (z, m) = zm.as_deref().map_or((None, None), |zm| (zm.z(), zm.m()));
-    let value = |list: Option<&[f64]>, i: usize| list.and_then(|l| l.get(i)).filter(|v| !v.is_nan()).map(|&v| place(Coord::new(v, 0.0)).0);
-    let mut out = Vec::with_capacity(row.coord_count());
-    g.for_each_coord(|at| {
-        let i = out.len();
-        out.push(Valued { at, values: [value(z, i), value(m, i)] });
-    });
+    let mut out = match parts(&g, row.zm().as_deref()) {
+        Parts::Points(points) => points,
+        Parts::Lines(lines) => lines.into_iter().flatten().collect(),
+        Parts::Polygons(polygons) => polygons.into_iter().flatten().flatten().collect(),
+    };
     out.sort_unstable_by(|a, b| a.values.cmp(&b.values).then(a.at.y.total_cmp(&b.at.y)));
     out
 }
 
-/// Whether the heights or measures of two rows differ: one holds a value the other doesn't, or a
-/// vertex of one has vertices of the other within the tolerance and none of them with its values.
-/// That follows each value with its vertex however the parts and rings are written, and holds
-/// where the shape changed too.
-fn heights_differ(a: rustgis_data::RowRef<'_>, b: rustgis_data::RowRef<'_>, within: &mut Within<'_>) -> Result<bool, String> {
+/// Whether the heights or measures of two rows differ. Where the shapes are the same, their parts
+/// have to pair up again with each vertex's values alike. Where the shape changed there is no such
+/// pairing: then one holds a value the other doesn't, or a vertex of one has vertices of the other
+/// within the tolerance and none of them with its values.
+fn heights_differ(
+    a: rustgis_data::RowRef<'_>,
+    b: rustgis_data::RowRef<'_>,
+    same_shape: bool,
+    within: &mut Within<'_>,
+) -> Result<bool, String> {
     if !a.has_zm() && !b.has_zm() {
         return Ok(false);
     }
+    if same_shape && let (Some(g), Some(h)) = (a.geometry(), b.geometry()) {
+        let (new, old) = (parts(&g, a.zm().as_deref()), parts(&h, b.zm().as_deref()));
+        return Ok(!within.geometry(&new, &old)?);
+    }
     let (a, b) = (valued_vertices(a), valued_vertices(b));
-    let held = |list: &[Valued]| {
+    let held = |list: &[Vertex]| {
         let mut values: Vec<_> = list.iter().map(|v| v.values).collect();
         values.dedup();
         values
@@ -490,7 +534,7 @@ fn heights_differ(a: rustgis_data::RowRef<'_>, b: rustgis_data::RowRef<'_>, with
     // (a degree of latitude is more than 110 km).
     let reach = within.own.unwrap_or(within.metres / 110_000.0);
     for (from, to) in [(&a, &b), (&b, &a)] {
-        let mut by_place: Vec<&Valued> = to.iter().collect();
+        let mut by_place: Vec<&Vertex> = to.iter().collect();
         by_place.sort_unstable_by(|a, b| a.at.y.total_cmp(&b.at.y));
         'vertex: for v in from {
             let (south, north) = (v.at.y - reach, v.at.y + reach);
@@ -598,13 +642,16 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             .collect();
         let same_shape = match (row_new.geometry(), row_old.geometry()) {
             (None, None) => true,
-            (Some(a), Some(b)) => canonical(&a, &sides[0])? == canonical(&b, &sides[1])? || (metres > 0.0 && within.geometry(&a, &b)?),
+            (Some(a), Some(b)) => {
+                canonical(&a, &sides[0])? == canonical(&b, &sides[1])?
+                    || (metres > 0.0 && within.geometry(&parts(&a, None), &parts(&b, None))?)
+            }
             _ => false,
         };
         let unreadable = side_scan(new, [*row], &mut ring)?.unchecked > 0 || side_scan(old, [before], &mut ring)?.unchecked > 0;
         unread += usize::from(unreadable);
         // Only x and y are compared: a pair whose heights or measures differ is counted.
-        heights += usize::from(heights_differ(row_new, row_old, &mut within)?);
+        heights += usize::from(heights_differ(row_new, row_old, same_shape, &mut within)?);
         if !same_shape {
             differ.push("geometry");
         }

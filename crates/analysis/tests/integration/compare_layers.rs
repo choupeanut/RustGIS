@@ -416,3 +416,27 @@ fn a_ring_whose_side_of_a_pole_cannot_be_read_is_said() {
     assert!(losses.iter().any(|l| l.code == LossCode::DroppedRingSide && l.text.contains("1 record")), "{losses:?}");
     assert!(said_of(false).is_empty());
 }
+
+#[test]
+fn heights_swapped_between_vertices_closer_than_the_tolerance_are_said() {
+    let shaped = |name, g: Geometry, z: &[f64]| {
+        let mut ds = layer(name, g.kind(), vec![]);
+        let shape = Shape::with_zm(g, Zm::new(Some(z.to_vec()), None).unwrap()).unwrap();
+        ds.push_next_shape(Some(shape), vec![Value::Int(1), text("x")]);
+        ds
+    };
+    let lost = |old: Dataset, new: Dataset| {
+        let r = run(&Versions { old, new }, json!({"tolerance": 1})).unwrap();
+        assert_eq!(changes(&r), []);
+        r.losses.iter().any(|l| l.code == LossCode::DroppedZm)
+    };
+    // Vertices about 0.1 m apart.
+    let line = || Geometry::Line(vec![pts(&[(0.0, 0.0), (0.000_001, 0.0)])]);
+    assert!(lost(shaped("old", line(), &[1.0, 5.0]), shaped("new", line(), &[5.0, 1.0])));
+    // A ring started elsewhere and turned round takes its heights with it.
+    let ring = polygon(&[&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 0.0)]]);
+    let turned = polygon(&[&[(1.0, 1.0), (1.0, 0.0), (0.0, 0.0), (1.0, 1.0)]]);
+    let old = shaped("old", ring.clone(), &[1.0, 2.0, 3.0, 1.0]);
+    assert!(!lost(old.clone(), shaped("new", turned.clone(), &[3.0, 2.0, 1.0, 3.0])));
+    assert!(lost(old, shaped("new", turned, &[3.0, 1.0, 2.0, 3.0])));
+}
