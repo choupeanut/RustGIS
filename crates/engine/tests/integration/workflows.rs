@@ -965,3 +965,83 @@ fn task_and_script_add_sql_run_off_window_in_step_order() {
     assert!(!from_script.visible);
     assert_eq!(from_script.dataset.features, expected.dataset.features);
 }
+
+/// A STAC search's answer with one item, for a server that answers a set number of requests.
+const ONE_ITEM: &[u8] = br#"{"type":"FeatureCollection","features":[{"type":"Feature","stac_version":"1.0.0","id":"a","geometry":{"type":"Point","coordinates":[7.5,46.5]},"bbox":[7.5,46.5,7.5,46.5],"properties":{"datetime":"2024-06-10T00:00:00Z"},"links":[],"assets":{}}],"links":[]}"#;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_scripts_stac_search_is_asked_on_its_worker() {
+    use rustgis_engine::analysis::control::Control;
+    use rustgis_engine::cmd::reads::{read_ahead, read_land};
+
+    let search = |api: &str| json!({"script": format!("stac.search {}", json!({"url": api, "collections": "s2"}))});
+
+    let api = crate::range_server_fixture::serve_limited(ONE_ITEM, 1);
+    let mut direct = Session::new(Project::default());
+    let expected = direct.run("script.run", &search(&api)).unwrap();
+
+    // A server that answers once: the worker's request is the only one.
+    let api = crate::range_server_fixture::serve_limited(ONE_ITEM, 1);
+    let mut s = Session::new(Project::default());
+    let ahead = read_ahead(&mut s, "script.run", &search(&api)).unwrap();
+    assert!(ahead.reads(), "the script's search is asked on a thread of its own");
+    let done = ahead.run(&Control::stoppable()).unwrap();
+    assert!(s.map().layer_by_name("STAC footprints").is_none(), "nothing is added before the run lands");
+    let out = read_land(&mut s, done).unwrap();
+    assert_eq!(out, expected);
+    assert!(s.map().layer_by_name("STAC footprints").is_some());
+
+    // Cancelled before it asks: the server's one answer is still there to be had.
+    let api = crate::range_server_fixture::serve_limited(ONE_ITEM, 1);
+    let mut s = Session::new(Project::default());
+    let control = Control::cancelled_once_started();
+    let err = read_ahead(&mut s, "script.run", &search(&api)).unwrap().run(&control).err().expect("cancelled");
+    assert!(err.contains("cancelled"), "{err}");
+    assert!(s.map().layers.is_empty());
+    s.run("script.run", &search(&api)).unwrap();
+}
+
+/// The worker is given no saved login, so a search that would send one stays on the session.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_scripts_stac_search_with_a_saved_login_is_not_asked_on_a_worker() {
+    use rustgis_engine::cmd::reads::read_ahead;
+
+    let api = "http://127.0.0.1:9/v1";
+    let mut s = Session::new(Project::default());
+    s.connections.connections.push(
+        serde_json::from_value(
+            json!({"id": "keyed", "name": "Keyed", "kind": "stac", "address": api, "auth": "header", "keyName": "X-Key"}),
+        )
+        .unwrap(),
+    );
+    let script = json!({"script": format!("stac.search {}", json!({"url": api}))});
+    assert!(!read_ahead(&mut s, "script.run", &script).is_ok_and(|ahead| ahead.reads()));
+    // Asked anonymously, it sends none.
+    let script = json!({"script": format!("stac.search {}", json!({"url": api, "anonymous": true}))});
+    assert!(read_ahead(&mut s, "script.run", &script).unwrap().reads());
+}
+
+/// Only the user's own run is made ahead: another caller's script asks nothing on a worker.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_scripts_stac_search_of_another_caller_is_not_asked_on_a_worker() {
+    use rustgis_engine::cmd::reads::read_ahead;
+    use rustgis_engine::policy::{Effects, Revocation, Scope};
+
+    struct Live;
+    impl Revocation for Live {
+        fn allows(&self, _: Effects) -> bool {
+            true
+        }
+    }
+    let mut s = Session::new(Project::default());
+    let script = json!({"script": "stac.search {\"url\": \"http://127.0.0.1:9/v1\"}"});
+    let reads = s
+        .with_scope(Scope::assistant(6442, std::sync::Arc::new(Live)), |s| {
+            read_ahead(s, "script.run", &script).is_ok_and(|ahead| ahead.reads())
+        })
+        .unwrap();
+    assert!(!reads);
+}

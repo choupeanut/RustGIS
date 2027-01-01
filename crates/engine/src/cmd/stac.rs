@@ -15,7 +15,9 @@ pub fn commands() -> Vec<C> {
             .params(r#"{"url"?: "a STAC API (default: Earth Search, https://earth-search.aws.element84.com/v1; Planetary Computer: https://planetarycomputer.microsoft.com/api/stac/v1), or a static catalog's catalog.json or collection.json (its child catalogs and collections are listed)", "connection"?: "as service.add: the saved web-service connection whose login the request uses", "anonymous"?: bool (read without any saved login, S3 connection or implicit credentials)}"#),
         C::new("stac.search", "STAC Search", "Home › Add › Web Data › STAC Search", search).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network))
             // Refused when no thread can be had: run here, its requests would hold the window (60 s each).
-            .scoped_read(crate::ScopedRead::SearchArea).read_ahead(SEARCHING, true, search_ahead).opens(open_login).params(
+            .scoped_read(crate::ScopedRead::SearchArea).read_ahead(SEARCHING, true, search_ahead).opens(open_login)
+            // A script's line is asked by the script's worker ([`Ahead`]), unless it would send a login.
+            .on_a_copy(crate::OnACopy::Yes).params(
             r#"{"url"?: "a STAC API (default: Earth Search), or a static catalog's catalog.json or collection.json (walked from there, at most 400 documents)", "collections"?: id | [ids] (APIs), "bbox"?: [west, south, east, north] | "view" (the map's extent), "intersects"?: GeoJSON (a geometry, a feature or a collection of features, as stac.area returns) | "selection" (the selected features of "layer"): the search area, which replaces bbox; only the highest dimension present is kept (polygons, then lines, then points) and what is left out is reported, "layer"?: the layer (name or id) whose selection "selection" uses (default the active layer), "buffer"?: the distance to widen an intersects point or line into a polygon (default 0), "unit"?: "Meters" | "Feet" | "Kilometers" | "Miles" (the buffer's unit, default Meters), "datetime"?: "2024-06-01" | "2024-06-01/2024-06-30", "limit"?: 1–200 (default 10), "maxCloud"?: percent, "sortby"?: "eo:cloud_cover" | "-datetime" (APIs that sort), "phase"?: "pre" | "post" (static catalogs of events), "properties"?: bool (every property of each item, not only its date and cloud cover; default false), "footprints"?: bool (adds the items' footprints as a layer, default true), "connection"?: "as service.add: the saved web-service connection whose login the request uses", "anonymous"?: bool (read without any saved login, S3 connection or implicit credentials)}"#,
         ),
         C::new("stac.addFootprints", "Add STAC Footprints", "Home › Add › Web Data › STAC Search", add_footprints_cmd).roles(&[]).effects(crate::policy::Effects::NONE)
@@ -264,10 +266,71 @@ fn search(s: &mut Session, p: &Value) -> CmdResult {
     {
         let read = match super::reads::take::<Result<SearchRead, String>>(s, SEARCHING) {
             Some(read) => read?,
-            None => SearchAsk::of(s, p)?.read()?,
+            None => read_for_line(s, p)?,
         };
         read.land(s, p)
     }
+}
+
+/// The searches a script's worker made for its lines, in order, for the run that lands to take
+/// instead of asking again on the window's thread.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) enum Ahead {
+    Recording(Vec<Answered>),
+    Taking(std::collections::VecDeque<Answered>),
+}
+
+/// A search as it was asked and what it read.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type Answered = (SearchKey, Result<SearchRead, String>);
+
+/// What makes one search's answer another's: everything read of the session as it is asked.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(PartialEq)]
+pub(crate) struct SearchKey {
+    api: String,
+    search: Search,
+    area: Option<super::stac_area::Asked>,
+    phase: Option<String>,
+    session_anonymous: bool,
+    flags: Flags,
+}
+
+/// The read of a search run as a command: the worker's when it asked this same one, else made here.
+/// From the first that differs, the rest are made here too.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_for_line(s: &mut Session, p: &Value) -> Result<SearchRead, String> {
+    let asked = SearchAsk::of(s, p)?;
+    if s.searches_ahead.is_none() {
+        return asked.read();
+    }
+    let key = asked.key();
+    if let Some(Ahead::Taking(answers)) = &mut s.searches_ahead {
+        match answers.pop_front() {
+            Some((made, read)) if made == key => return read,
+            _ => s.searches_ahead = None,
+        }
+    }
+    let read = asked.read();
+    if let Some(Ahead::Recording(answers)) = &mut s.searches_ahead {
+        answers.push((key, read.clone()));
+    }
+    read
+}
+
+/// Whether a script's `stac.search` line would send a login, or read with credentials kept here.
+/// A script's worker is given neither, so such a line is asked where the script runs.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn sends_login(s: &Session, p: &Value) -> bool {
+    if ps(p, "connection").is_some_and(|c| !c.trim().is_empty()) {
+        return true;
+    }
+    // An address the command refuses asks nothing.
+    let Ok(api) = stac::api(ps(p, "url")) else { return false };
+    if !api.starts_with("http://") && !api.starts_with("https://") {
+        return true;
+    }
+    !(s.web_logins.is_anonymous() || super::asks_anonymous(p)) && crate::service_logins::may_send_login(s, &api)
 }
 
 /// Opens the login a search or a data cube sends, as its request would, before the accounts it is bound to are recorded.
@@ -313,7 +376,7 @@ struct SearchAsk {
 
 /// The true/false values a search reads as it is asked.
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Flags {
     anonymous: bool,
     /// Every property of each item is given.
@@ -329,7 +392,8 @@ impl Flags {
 
 /// A search's answer, to be said and added to the map.
 #[cfg(not(target_arch = "wasm32"))]
-struct SearchRead {
+#[derive(Clone)]
+pub(crate) struct SearchRead {
     search: Search,
     /// The API was asked, not a static catalog walked.
     by_api: bool,
@@ -341,6 +405,7 @@ struct SearchRead {
 
 /// What a search found: its items, the command's answer, and what to warn of.
 #[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
 struct Found {
     items: Vec<Item>,
     out: Value,
@@ -363,6 +428,17 @@ impl SearchAsk {
             session_anonymous,
             flags: Flags::of(p, session_anonymous),
         })
+    }
+
+    fn key(&self) -> SearchKey {
+        SearchKey {
+            api: self.api.clone(),
+            search: self.search.clone(),
+            area: self.area.clone(),
+            phase: self.phase.clone(),
+            session_anonymous: self.session_anonymous,
+            flags: self.flags,
+        }
     }
 
     /// Makes the area and searches with it, waiting for each request; Cancel is looked at between them.

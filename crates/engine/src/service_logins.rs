@@ -277,6 +277,18 @@ pub fn is_service(c: &Connection) -> bool {
     SERVICE_KINDS.contains(&c.kind.as_str())
 }
 
+/// Whether a request to `url` may carry a login of `s`: it is bound to one already, or a saved
+/// connection of its origin logs in.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn may_send_login(s: &Session, url: &str) -> bool {
+    let plain = logins::inner(url);
+    if plain != url {
+        return true;
+    }
+    let Some(origin) = logins::origin(plain) else { return false };
+    s.connections.connections.iter().any(|c| is_service(c) && !c.auth.is_empty() && login_origin(c).as_deref() == Some(origin.as_str()))
+}
+
 /// The secret a login of `c` sends, as its method sends it: in a header, or as a query parameter.
 fn method(c: &Connection, secret: &str) -> Option<(logins::Method, String)> {
     match c.auth.as_str() {
