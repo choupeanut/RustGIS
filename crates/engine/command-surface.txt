@@ -216,14 +216,14 @@ labels.class.clear layer?
 labels.class.move layer? class to
 labels.class.remove layer? class
 labels.class.rename layer? class name
-labels.class.update layer? class? where? visible?
+labels.class.update layer? class? where? visible? slide?
 labels.convert layer? name?
 labels.distanceRange layer? class? closest? farthest? clear?
 labels.enable layer? on?
 labels.field layer? class? field
 labels.fonts search?
 labels.lock on?
-labels.move layer? class? feature? row? to
+labels.move layer? class? feature? row? to? side? along?
 labels.pause on?
 labels.placement layer? class? position? to? side? offset? repeat? lineOffset? overrun? otherPositions? stack? minSize? fit? abbreviations? showAll? weight? priorityField? priorityReversed? obstacleWeight? clearance? removeDuplicates? callout? repel? lineStyle? guide?
 labels.report layer? layout? frame? width? height? limit? placed?
@@ -304,6 +304,7 @@ layer.selectable layer? on?
 layer.shadow layer? dx? dy? blur? color? opacity? off?
 layer.sizeBy layer? field? min? max? minSize? maxSize? scaling?
 layer.strokeLevels layer? on? outlineLevel?
+layer.styleRoads layer? field? palette?
 layer.swipe layer? position? off?
 layer.symbolBy layer? size? fill? stroke? strokeWidth? angle? gradientFrom? gradientTo?
 layer.symbology layer? type field? expression? classes? maxClasses? heading? method? breaks? ramp? min? max? minSize? maxSize?
@@ -344,6 +345,7 @@ map.basemap name keepTiles? color?
 map.bodies
 map.body name? basemap?
 map.camera lon? lat? scale?
+map.checkColors layer? vision? limit?
 map.clipping mode distance?
 map.colorVision mode
 map.convertPosition lon x lat y crs? position? digits?
@@ -352,7 +354,7 @@ map.drawingMode mode
 map.duplicate map? name?
 map.effects sunTime? weather? vignette? edges? stars? tiltShift? grain? brightness? contrast? saturation? sepia? reset?
 map.expandTiles name? index? id? on?
-map.exportBlock path texture?
+map.exportBlock path texture? layers?
 map.exportOrbit path frames? turn? width? height? dpi? speed?
 map.extent
 map.extractTiles index? name? id? bounds minZoom maxZoom path
@@ -387,7 +389,9 @@ map.selectTiles name? index? id?
 map.setBearing bearing by
 map.setPitch pitch by
 map.setScale scale
+map.setScaleRanges ranges
 map.setTiles name? index? id? visible? opacity? blend? resampling? move? to? rename? bands? range? dequantize? scaled? legend? hiddenLayers? layers? styleLayers? singleImage? tileSize? minZoom? maxZoom? mask?
+map.suggestScaleRanges layers? replace?
 map.terrain layer? tiles? encoding? exaggeration? block? water? off?
 map.theme.add name map?
 map.theme.apply name map?
@@ -485,8 +489,10 @@ project.checkpoints
 project.clearLog
 project.connections
 project.coordinateSystem crs? fromFirstLayer?
+project.deleteCheckpoint name
 project.exportLog path format?
 project.fromTemplate path? text? data? name?
+project.importArcgisPro path? text? data? dir?
 project.importGeolibre path? url? text? data? dir?
 project.importQgis path? text? data? dir?
 project.log since? until? command? failed? limit?
@@ -545,7 +551,7 @@ raster.scaled layer? scaled?
 raster.setDefaultStyle fromLayer? layer? ramp? invert? stretch? low? high? n? resampling? reset?
 raster.spectral layer lon? lat? points? zone?
 raster.stretch layer? type low? high? n? min? max? like?
-raster.symbology layer? type band? ramp? invert? classes? method? breaks? azimuth? altitude? zFactor? shadow? sky? texture? fill? ambient? balanced? shadowSoftness? aerial? terrain? flats? generalize? rockHachures? rock? adapt? sunColor? shadowColor? zScaling? zPower? zPixelFactor? tones? grey?
+raster.symbology layer? type band? ramp? invert? stops? stepped? classes? method? breaks? azimuth? altitude? zFactor? shadow? sky? texture? fill? ambient? balanced? shadowSoftness? aerial? terrain? flats? generalize? rockHachures? rock? adapt? sunColor? shadowColor? zScaling? zPower? zPixelFactor? tones? grey?
 raster.zarrInfo path url bbox? variable? anonymous?
 report.activate report
 report.attachments report? field

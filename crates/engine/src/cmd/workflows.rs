@@ -362,7 +362,7 @@ impl Input {
 
     /// Whether [`Input::read`] can re-read a full-resolution raster from a local file on this
     /// computer instead of returning the held raster as-is.
-    fn reads_local_file(&self) -> bool {
+    pub(crate) fn reads_local_file(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.file.is_some()
@@ -3753,7 +3753,7 @@ fn made_hillshade(raster: Raster, defaults: &rustgis_map::RasterDefaults) -> Res
 /// A hillshade made, drawn as one: stretched in grey, as the raster defaults have it.
 fn hillshade_look(mut m: Made, defaults: &rustgis_map::RasterDefaults) -> Made {
     let style = &mut m.layer.style;
-    style.renderer = rustgis_map::RasterRenderer::Stretch { band: 0, ramp: defaults.ramp.clone(), invert: defaults.invert };
+    style.renderer = rustgis_map::RasterRenderer::Stretch { band: 0, ramp: defaults.ramp.clone(), invert: defaults.invert, stops: None };
     style.stretch = defaults.stretch;
     style.resampling = defaults.resampling;
     m

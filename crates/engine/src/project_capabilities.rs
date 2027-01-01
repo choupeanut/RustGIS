@@ -256,6 +256,8 @@ fn style_capabilities(styles: &[super::StyleItem]) -> Vec<&'static str> {
         (labels().any(|c| c.min_size.is_some()), "label-shrink"),
         // And overruns (#4442).
         (labels().any(|c| c.overrun.is_some()), "label-overrun"),
+        // And labels moved along their lines.
+        (labels().any(slides_labels), "label-along-line"),
         // And repel (#4528).
         (labels().any(|c| c.repel.is_some()), "label-repel"),
         // And its `breaks`, whatever it is: a reader with repel alone would save the class without it,
@@ -1008,6 +1010,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-extent-fill", command_fills_extents),
     ("layout-frame-layer-shape", command_shapes_frames_by_layer),
     ("layout-frame-shape-buffer", command_buffers_frame_shapes),
+    ("layout-frame-shape-selected", command_shapes_frames_by_selection),
     ("layout-legend-order", command_uses_legend_order),
     ("layout-legend-column-breaks", command_uses_legend_column_breaks),
     ("layout-legend-one-row", command_uses_legend_one_row),
@@ -1036,6 +1039,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("label-stack", command_stacks_labels),
     ("label-shrink", command_shrinks_labels),
     ("label-overrun", command_overruns_labels),
+    ("label-along-line", command_moves_labels_along),
     ("label-repel", command_repels_labels),
     ("label-repel-breaks", command_repels_labels),
     ("label-priority", command_ranks_labels),
@@ -1084,6 +1088,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("raster-relief-preset", command_uses_relief_preset),
     ("shaded-relief-texture", command_sets_texture),
     ("shaded-relief-rock-hachures", command_sets_rock_hachures),
+    (super::RASTER_COLOR_STOPS, command_sets_color_stops),
     ("layout-publication-crs", command_gives_publication_crs),
     ("layout-element-anchor", command_anchors_element),
     ("raster-classify-manual", command_classes_raster_by_hand),
@@ -1096,7 +1101,18 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     (super::FEATURE_BLEND, command_blends_features),
     (super::BLEND_TONES, command_blends_tones),
     (super::SELECT_TABLE, command_selects_in_a_table),
+    (super::DELETE_TABLE_ROWS, command_deletes_table_rows),
 ];
+
+/// A saved `edit.delete` given a standalone table via `"table"` (#3594): 0.7 to 0.9 ignore its
+/// parameters and delete every layer's selected features instead (#6501).
+fn command_deletes_table_rows(id: &str, params: &Value) -> bool {
+    match id {
+        "edit.delete" => params.get("table").is_some_and(|t| !t.is_null()),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_deletes_table_rows)),
+        _ => false,
+    }
+}
 
 /// A saved `select.byAttributes` given a standalone table via `"table"` (#4254): an older reader
 /// ignores `"table"` and selects in a layer instead (#4602). A `"layer"` that names a table isn't
@@ -1416,6 +1432,23 @@ fn command_sets_texture(id: &str, params: &Value) -> bool {
             crate::cmd::raster::symbology_is_relief(params) && crate::cmd::f(params, "texture").is_some_and(|v| v > 0.0 && v <= 1.0)
         }
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_texture)),
+        _ => false,
+    }
+}
+
+/// A saved `raster.symbology` that colours a raster at fixed values (#4002), or steps such colours:
+/// an older reader runs it without the keys, saying nothing, so the raster would be drawn in a ramp
+/// spread over its stretch. Read with the command's own parser, as a recorded `raster.reliefPreset`
+/// step's settings are; `null` and refused values are the ramp an older reader draws.
+fn command_sets_color_stops(id: &str, params: &Value) -> bool {
+    let sets = |p: &Value| matches!(crate::cmd::raster::color_stops(p, None), Ok(Some(_)));
+    match id {
+        "raster.symbology" => {
+            let takes = crate::cmd::raster::symbology_is_relief(params) || crate::cmd::raster::symbology_kind(params) == "stretch";
+            takes && (sets(params) || (params.get("stops").is_none() && params.get("stepped") == Some(&Value::Bool(true))))
+        }
+        "raster.reliefPreset" => params.get("settings").is_some_and(sets),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_color_stops)),
         _ => false,
     }
 }
@@ -2532,6 +2565,28 @@ fn frame_shape_buffer_features(e: &rustgis_map::layout::Element) -> bool {
 
 fn buffered_shape(shape: &rustgis_map::layout::FrameShape) -> bool {
     matches!(shape, rustgis_map::layout::FrameShape::Layer { buffer, .. } if *buffer != 0.0)
+}
+
+/// A layout command that shapes a map frame by a layer's selected polygons alone (#5083): a reader
+/// that takes the shape but not `selectedOnly` ignores it, in the command and in a frame saved with
+/// it, showing every polygon. Off, or one the command refuses, leaves nothing to ignore. A layout is
+/// read through as [`command_buffers_frame_shapes`] reads one.
+fn command_shapes_frames_by_selection(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addFrame" | "layout.update" => crate::cmd::layout::frame_shape(params).is_ok_and(|shape| selected_shape(&shape)),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"Layer\""], frame_shape_selected_features),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_shapes_frames_by_selection)),
+        _ => false,
+    }
+}
+
+/// Whether a layout element is a map frame shaped by a layer's selected polygons alone.
+fn frame_shape_selected_features(e: &rustgis_map::layout::Element) -> bool {
+    matches!(&e.kind, rustgis_map::layout::ElementKind::MapFrame { shape, .. } if selected_shape(shape))
+}
+
+fn selected_shape(shape: &rustgis_map::layout::FrameShape) -> bool {
+    matches!(shape, rustgis_map::layout::FrameShape::Layer { selected_only: true, .. })
 }
 
 /// A layout command that nests a legend's sizes (#3347): an older reader ignores `sizes`, and a
@@ -4457,6 +4512,12 @@ fn sets_texture(layer: &Layer) -> bool {
     layer.raster.as_ref().is_some_and(|r| matches!(&r.style.renderer, RasterRenderer::ShadedRelief { texture, .. } if *texture != 0.0))
 }
 
+/// Whether a raster layer is coloured at fixed values (#4002): an older reader would draw its ramp
+/// over the stretch instead, and save the values away.
+fn sets_color_stops(layer: &Layer) -> bool {
+    layer.raster.as_ref().is_some_and(|r| r.style.renderer.stops().is_some())
+}
+
 /// Whether a layer gives its Shaded Relief rock hachures (#5195): an older reader would draw it
 /// without and save it away.
 fn sets_rock_hachures(layer: &Layer) -> bool {
@@ -4666,6 +4727,22 @@ fn repels_labels(layer: &Layer) -> bool {
 /// annotations' lines at a dot (#4825): an older reader would draw and save them without.
 fn draws_callouts_anew(class: &rustgis_map::LabelClass) -> bool {
     !class.line_style.is_simple() || class.callout_dot
+}
+
+/// A saved `labels.move` along a line: an older reader needs its `to`, or moves the label onto it.
+/// (Not a `labels.class.update` with `slide`, which moves nothing: see [`slides_labels`].)
+fn command_moves_labels_along(id: &str, params: &Value) -> bool {
+    match id {
+        "labels.move" => ["along", "side"].iter().any(|k| params.get(k).is_some_and(|v| !v.is_null())),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_moves_labels_along)),
+        _ => false,
+    }
+}
+
+/// Whether a label class keeps labels moved along their lines. Its `slide` alone needs nothing: it
+/// says how a drag goes, so an older reader, whose drags don't slide, shows the same map without it.
+fn slides_labels(class: &rustgis_map::LabelClass) -> bool {
+    class.moved.iter().any(|m| m.line.is_some())
 }
 
 /// Whether a label class ranks its own labels (#4826): an older reader would drop the setting, and
@@ -4887,6 +4964,12 @@ fn has_parquet_geometry_column(layer: &Layer) -> bool {
     })
 }
 
+/// Whether a layer lists rows whose GeoPackage holds curves, or parts that weren't loaded. Without the
+/// list, an older reader lets a merge or a cut delete them on the next save.
+fn gpkg_not_whole(layer: &Layer) -> bool {
+    layer.gpkg.as_ref().and_then(|edit| edit.not_whole.as_ref()).is_some_and(|keys| !keys.is_empty())
+}
+
 /// The capabilities a layer needs, in [`map_capabilities`]'s order.
 fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
     [
@@ -4905,6 +4988,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (sets_tones(layer), "shaded-relief-tones"),
         (sets_texture(layer), "shaded-relief-texture"),
         (sets_rock_hachures(layer), "shaded-relief-rock-hachures"),
+        (sets_color_stops(layer), super::RASTER_COLOR_STOPS),
         (layer.size_by.is_some(), super::SIZE_BY_CAPABILITY),
         (sizes_lines(layer), super::LINE_WIDTH_BY_CAPABILITY),
         (heat_map(layer), super::HEAT_MAP),
@@ -4925,6 +5009,9 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (layer.glow.is_some(), "layer-glow"),
         // Joins (#4161): an older reader would drop them and save the project without.
         (!layer.joins.is_empty(), "layer-joins"),
+        // Rows whose GeoPackage holds more than the layer does (#6170): an older reader would merge or
+        // cut their segments and save over the only copy of their curves.
+        (gpkg_not_whole(layer), super::GPKG_NOT_WHOLE),
         // Its own tone (#5200): an older reader would draw it in its own colours and save it so.
         (layer.tone.is_some(), "layer-tone"),
         // Only inside or outside a polygon layer's shapes: an older reader would tone it whole.
@@ -4965,6 +5052,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (stacks_labels(layer), "label-stack"),
         (shrinks_labels(layer), "label-shrink"),
         (overruns_labels(layer), "label-overrun"),
+        (layer.labels.in_order().any(slides_labels), "label-along-line"),
         (repels_labels(layer), "label-repel"),
         (repels_labels(layer), "label-repel-breaks"),
         (callouts_from_fields(layer), "label-callout-from"),
@@ -5026,11 +5114,13 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut centre_outline = false;
     let (mut shadow, mut glow, mut tone, mut tone_mask) = (false, false, false, false);
     let mut joins = false;
+    let mut not_whole = false;
     let (mut offline_area_id, mut paper, mut native, mut guided, mut weighed, mut cleared, mut deduped, mut stacked) =
         (false, false, false, false, false, false, false, false);
     let mut obstructing = false;
     let mut shrunk = false;
     let mut overrunning = false;
+    let mut along = false;
     let mut repelling = false;
     let mut callouts_from = false;
     let mut ranked = false;
@@ -5065,6 +5155,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut displacing = false;
     let mut texture = false;
     let mut hachured = false;
+    let mut color_stops = false;
     let mut raster_class_style = false;
     let mut keyframe_turn = false;
     let mut undef_kept = false;
@@ -5092,6 +5183,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         stacked |= map.layers.iter().any(stacks_labels);
         shrunk |= map.layers.iter().any(shrinks_labels);
         overrunning |= map.layers.iter().any(overruns_labels);
+        along |= map.layers.iter().any(|l| l.labels.in_order().any(slides_labels));
         repelling |= map.layers.iter().any(repels_labels);
         callouts_from |= map.layers.iter().any(callouts_from_fields);
         ranked |= map.layers.iter().any(|l| l.labels.in_order().any(ranks_labels));
@@ -5160,6 +5252,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         tones |= map.layers.iter().any(sets_tones);
         texture |= map.layers.iter().any(sets_texture);
         hachured |= map.layers.iter().any(sets_rock_hachures);
+        color_stops |= map.layers.iter().any(sets_color_stops);
         sized |= map.layers.iter().any(|layer| layer.size_by.is_some());
         widths |= map.layers.iter().any(sizes_lines);
         heat |= map.layers.iter().any(heat_map);
@@ -5180,6 +5273,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         shadow |= map.layers.iter().any(|layer| layer.shadow.is_some());
         glow |= map.layers.iter().any(|layer| layer.glow.is_some());
         joins |= map.layers.iter().any(|layer| !layer.joins.is_empty());
+        not_whole |= map.layers.iter().any(gpkg_not_whole);
         tone |= map.layers.iter().any(|layer| layer.tone.is_some()) || map.tiles.iter().any(|t| t.tone.is_some());
         tone_mask |= map.layers.iter().map(|l| &l.tone).chain(map.tiles.iter().map(|t| &t.tone)).flatten().any(|t| t.mask.is_some());
         credit |= map.layers.iter().any(|layer| layer.credit.is_some());
@@ -5227,6 +5321,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (tones, "shaded-relief-tones"),
         (texture, "shaded-relief-texture"),
         (hachured, "shaded-relief-rock-hachures"),
+        (color_stops, super::RASTER_COLOR_STOPS),
         (legends, "normalized-legend-urls"),
         (sized, super::SIZE_BY_CAPABILITY),
         (widths, super::LINE_WIDTH_BY_CAPABILITY),
@@ -5244,6 +5339,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (shadow, "layer-shadow"),
         (glow, "layer-glow"),
         (joins, "layer-joins"),
+        (not_whole, super::GPKG_NOT_WHOLE),
         (tone, "layer-tone"),
         (tone_mask, "layer-tone-mask"),
         (credit, "layer-credit"),
@@ -5269,6 +5365,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (stacked, "label-stack"),
         (shrunk, "label-shrink"),
         (overrunning, "label-overrun"),
+        (along, "label-along-line"),
         (repelling, "label-repel"),
         (repelling, "label-repel-breaks"),
         (callouts_from, "label-callout-from"),
@@ -5562,6 +5659,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(extent_fill_features), "layout-extent-fill"),
         (elements().any(frame_layer_shape_features), "layout-frame-layer-shape"),
         (elements().any(frame_shape_buffer_features), "layout-frame-shape-buffer"),
+        (elements().any(frame_shape_selected_features), "layout-frame-shape-selected"),
         (elements().any(legend_orders_layers), "layout-legend-order"),
         (elements().any(legend_breaks_columns), "layout-legend-column-breaks"),
         (elements().any(legend_in_one_row), "layout-legend-one-row"),
@@ -6210,6 +6308,9 @@ mod tests {
             "shaded-relief-rock-hachures" if wanted => {
                 Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_rock_hachures.rgis")).unwrap()
             }
+            crate::project::RASTER_COLOR_STOPS if wanted => {
+                Project::from_json(include_str!("../../../schema/fixtures/raster_color_stops.rgis")).unwrap()
+            }
             "shaded-relief-texture" if wanted => {
                 Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_texture.rgis")).unwrap()
             }
@@ -6337,6 +6438,7 @@ mod tests {
             "shaded-relief-generalize",
             "shaded-relief-texture",
             "shaded-relief-rock-hachures",
+            "raster-color-stops",
             "raster-tone-curve",
             "raster-class-style",
             "shaded-relief-adapt",
@@ -7225,6 +7327,32 @@ mod tests {
         assert_eq!(serde_json::to_value(&project).unwrap()["requires"], json!(["select-table"]));
     }
 
+    /// A saved `edit.delete` given a standalone table (#3594) requires `delete-table-rows` wherever
+    /// it is saved (#6501): 0.7 to 0.9 ignore its parameters and delete the selected features.
+    #[test]
+    fn deleting_rows_of_a_standalone_table_is_required_wherever_it_is_saved() {
+        for (params, expected) in [
+            (json!({"table": "stats", "rows": [0]}), Some(json!(["delete-table-rows"]))),
+            (json!({"table": 1, "rows": [[0, 4], 9]}), Some(json!(["delete-table-rows"]))),
+            (json!({"table": null}), None),
+            (json!({}), None),
+        ] {
+            for saved in saved_requires_of_inline("edit.delete", &params) {
+                assert_eq!(saved, expected, "{params}");
+            }
+            let cell = json!({"source": format!("edit.delete {params}")});
+            for saved in saved_requires_of_inline("notebook.addCell", &cell) {
+                assert_eq!(saved, expected, "{cell}");
+            }
+            let script = json!({"script": format!("edit.delete {params}")});
+            assert_eq!(requires("delete-table-rows", "script.run", script), expected.is_some(), "a model's script: {params}");
+        }
+        // The fixture opens and is saved with the same requirement.
+        let project = Project::from_json(include_str!("../../../schema/fixtures/delete_table_rows.rgis")).unwrap();
+        assert_eq!(project.tasks[0].steps[0].command, "edit.delete");
+        assert_eq!(serde_json::to_value(&project).unwrap()["requires"], json!(["delete-table-rows"]));
+    }
+
     /// `command` with `run` as its parameters, saved as [`saved_requires_of_inline_graph`] saves it.
     fn saved_requires_of_inline(command: &str, run: &Value) -> Vec<Option<Value>> {
         let script = format!("# Run\n{command} {run}");
@@ -7484,6 +7612,17 @@ mod tests {
             (&["layout-frame-layer-shape"], "layout.addFrame", json!({"shape": {"layer": "Area", "buffer": 0}})),
             (&["layout-frame-layer-shape"], "layout.update", json!({"element": 1, "shape": {"layer": "Area", "buffer": null}})),
             (&["layout-frame-layer-shape"], "layout.addFrame", json!({"shape": {"layer": "Area", "buffer": "2"}})),
+            (
+                &["layout-frame-layer-shape", "layout-frame-shape-selected"],
+                "layout.addFrame",
+                json!({"shape": {"layer": "Area", "selectedOnly": true}}),
+            ),
+            (
+                &["layout-frame-layer-shape", "layout-frame-shape-selected"],
+                "layout.update",
+                json!({"element": 1, "shape": {"layer": "Area", "selectedOnly": true}}),
+            ),
+            (&["layout-frame-layer-shape"], "layout.addFrame", json!({"shape": {"layer": "Area", "selectedOnly": false}})),
             (&["layout-legend-subtitle"], "layout.update", json!({"element": 1, "subtitle": "a"})),
             (&["layout-legend-patch-size"], "layout.update", json!({"element": 1, "patchWidth": 20})),
             (&["layout-legend-patch-shape"], "layout.update", json!({"element": 1, "patchShape": "rounded"})),
@@ -7558,6 +7697,8 @@ mod tests {
             (&["label-stack"], "labels.placement", json!({"stack": true})),
             (&["label-shrink"], "labels.placement", json!({"minSize": 6})),
             (&["label-overrun"], "labels.placement", json!({"overrun": 0})),
+            (&["label-along-line"], "labels.move", json!({"feature": 1, "along": 0.5})),
+            (&[], "labels.class.update", json!({"slide": true})),
             (&["label-repel", "label-repel-breaks"], "labels.placement", json!({"repel": true})),
             (&["label-repel", "label-repel-breaks"], "labels.placement", json!({"repel": {"direction": "y"}})),
             (&["label-repel", "label-repel-breaks"], "labels.placement", json!({"repel": {"breaks": 2}})),
@@ -7633,6 +7774,18 @@ mod tests {
             (&["shaded-relief-aerial"], "raster.symbology", json!({"type": "shadedRelief", "aerial": "0.5"})),
             // The texture (#3146): null, 0 and a refused value are the none an older reader draws.
             (&["shaded-relief-rock-hachures"], "raster.symbology", json!({"type": "shadedRelief", "rockHachures": {}})),
+            // Colours at fixed values (#4002), read as the command reads them.
+            (&["raster-color-stops"], "raster.symbology", json!({"type": "shadedRelief", "stops": [[0, "#000000"], [9, "#FFFFFF"]]})),
+            (&["raster-color-stops"], "raster.symbology", json!({"stops": [[0, "#000000"], [9, "#FFFFFF"]]})),
+            (&["raster-color-stops"], "raster.symbology", json!({"type": "stretch", "stepped": true})),
+            (&[], "raster.symbology", json!({"type": "stretch", "stops": null})),
+            (&[], "raster.symbology", json!({"type": "stretch", "stops": [[9, "#000000"], [0, "#FFFFFF"]]})),
+            (&[], "raster.symbology", json!({"type": "classify", "stops": [[0, "#000000"], [9, "#FFFFFF"]]})),
+            (
+                &["raster-relief-preset", "raster-color-stops"],
+                "raster.reliefPreset",
+                json!({"preset": "Mine", "settings": {"stops": [[0, "#000000"], [9, "#FFFFFF"]]}}),
+            ),
             (&["shaded-relief-texture"], "raster.symbology", json!({"type": "shadedRelief", "texture": 0.65})),
             (&["shaded-relief-texture"], "raster.symbology", json!({"type": "hillshade", "texture": "1"})),
             (&[], "raster.symbology", json!({"type": "shadedRelief", "texture": null})),
@@ -7872,6 +8025,9 @@ mod tests {
             // A selection in a standalone table (#4602), as a definition query on one.
             (&["select-table"], "select.byAttributes", json!({"table": 1, "where": "v > 5"})),
             (&[], "select.byAttributes", json!({"layer": "Cities", "where": "pop > 1"})),
+            // Rows deleted from a standalone table (#6501); without one, the selected features are.
+            (&["delete-table-rows"], "edit.delete", json!({"table": 1, "rows": [0]})),
+            (&[], "edit.delete", json!({"table": null})),
             // Needs attention exclusions: commands and `"excluded": true` on `attention.features`.
             (
                 &["attention-exclusions"],
@@ -11308,6 +11464,7 @@ mod tests {
             "tones",
             "texture",
             "rock_hachures",
+            "stops",
             "sun_color",
             "shadow_color",
         ] {
@@ -11315,6 +11472,7 @@ mod tests {
             value["raster"]["style"]["renderer"]["ShadedRelief"][field] = match field {
                 "rock" => serde_json::to_value(rustgis_map::raster::Rock::DEFAULT).unwrap(),
                 "rock_hachures" => serde_json::to_value(rustgis_map::raster::RockHachures::DEFAULT).unwrap(),
+                "stops" => json!({"at": [[0.0, [0, 0, 0, 255]], [9.0, [255, 255, 255, 255]]]}),
                 "flats" => json!({"amount": 0.0, "size": 6}),
                 "z_adjust" => json!({"power": 0.664, "factor": 0.024}),
                 "tones" => json!({"flat": [1, 2, 3, 255]}),
@@ -11342,6 +11500,7 @@ mod tests {
                     "tones" => "shaded-relief-tones",
                     "texture" => "shaded-relief-texture",
                     "rock_hachures" => "shaded-relief-rock-hachures",
+                    "stops" => "raster-color-stops",
                     "sun_color" | "shadow_color" => "shaded-relief-light-color",
                     _ => "shaded-relief-effects",
                 };
