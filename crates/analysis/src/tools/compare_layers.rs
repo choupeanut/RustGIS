@@ -432,10 +432,14 @@ fn pair_all(n: usize, m: usize, mut same: impl FnMut(usize, usize) -> Result<boo
 /// one because the layer's source says its polygons lie on the left of their rings (none where it
 /// doesn't), with those that can't be checked.
 fn sided_rings(ds: &Dataset, rows: impl IntoIterator<Item = usize>, buf: &mut Vec<Coord>) -> Result<usize, String> {
+    side_scan(ds, rows, buf).map(|scan| scan.changing + scan.unchecked)
+}
+
+fn side_scan(ds: &Dataset, rows: impl IntoIterator<Item = usize>, buf: &mut Vec<Coord>) -> Result<rustgis_data::RingSideScan, String> {
     let mut pace = crate::control::Pace::default();
     let scan = ds.ring_side_scan(rows, rustgis_data::RingSideRule::PerRing, buf, |work| pace.stop(work));
     match scan.stop {
-        None => Ok(scan.changing + scan.unchecked),
+        None => Ok(scan),
         Some(rustgis_data::RingSideStop::Cancelled) => Err(crate::control::Cancelled.into()),
         Some(rustgis_data::RingSideStop::OutOfMemory(e)) => Err(no_memory(e)),
         Some(rustgis_data::RingSideStop::Unconverted { held, why }) => {
@@ -575,6 +579,8 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     let mut out_rows: Vec<Record> = Vec::new();
     out_rows.try_reserve(new_rows.len()).map_err(no_memory)?;
     let (mut added, mut changed, mut unchanged, mut heights) = (0usize, 0usize, 0usize, 0usize);
+    // Pairs with a ring whose side of a pole can't be read in one version or the other.
+    let (mut unread, mut ring) = (0usize, Vec::new());
     for (row, key) in &new_rows {
         crate::control::check()?;
         crate::control::advance(1);
@@ -595,6 +601,8 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             (Some(a), Some(b)) => canonical(&a, &sides[0])? == canonical(&b, &sides[1])? || (metres > 0.0 && within.geometry(&a, &b)?),
             _ => false,
         };
+        let unreadable = side_scan(new, [*row], &mut ring)?.unchecked > 0 || side_scan(old, [before], &mut ring)?.unchecked > 0;
+        unread += usize::from(unreadable);
         // Only x and y are compared: a pair whose heights or measures differ is counted.
         heights += usize::from(heights_differ(row_new, row_old, &mut within)?);
         if !same_shape {
@@ -704,7 +712,6 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     };
     let mut side_loss = None;
     if !out.polygon_on_left {
-        let mut ring = Vec::new();
         for (removed, ds) in sources {
             let rings = sided_rings(ds, written(removed), &mut ring)?;
             if rings > 0 {
@@ -764,6 +771,15 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             "{TOOL}: '{}' is in another coordinate system and was reprojected; set a tolerance to ignore the rounding",
             old.name
         ));
+    }
+    if unread > 0 {
+        losses.push(rustgis_data::loss::LossMessage {
+            code: rustgis_data::loss::LossCode::DroppedRingSide,
+            text: format!(
+                "{TOOL}: {} with a ring whose side of a pole couldn't be checked, so a change only in which side is inside isn't reported",
+                records(unread)
+            ),
+        });
     }
     if heights > 0 {
         losses.push(rustgis_data::loss::LossMessage {

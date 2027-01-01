@@ -398,3 +398,21 @@ fn heights_are_compared_where_the_shape_changed_too() {
     assert!(!heights_lost(moved, [1.0, 5.0], 0), "a vertex moved with its height");
     assert!(heights_lost(&[(1.0, 0.0), (0.0, 0.0)], [1.0, 5.0], 0), "heights left behind by a reversed line");
 }
+
+#[test]
+fn a_ring_whose_side_of_a_pole_cannot_be_read_is_said() {
+    let cap = [(0.0, 80.0), (f64::NAN, 80.0), (180.0, 80.0), (90.0, 80.0), (0.0, 80.0)];
+    let caps = |name, left: bool| {
+        let mut ds = layer(name, GeometryType::Polygon, vec![(Value::Int(1), "x", Some(polygon(&[&cap])))]);
+        ds.polygon_on_left = left;
+        ds
+    };
+    let said_of = |left| {
+        let r = run(&Versions { old: caps("old", left), new: caps("new", left) }, json!({})).unwrap();
+        assert_eq!(changes(&r), []);
+        r.losses
+    };
+    let losses = said_of(true);
+    assert!(losses.iter().any(|l| l.code == LossCode::DroppedRingSide && l.text.contains("1 record")), "{losses:?}");
+    assert!(said_of(false).is_empty());
+}
