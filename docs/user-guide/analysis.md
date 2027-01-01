@@ -2308,7 +2308,9 @@ Where the two versions' date-time fields are in different time zones, a removed 
 keeps its moment; the run is refused if that moment is past the years a date-time holds.
 
 A key on more than one record of either version is refused. A record with a null in its key is
-counted and left out. Two nulls are equal; a number and the same number stored as text differ. A
+counted and left out. A key that is Long in one version and Text in the other pairs a whole number
+with the same digits (`5` with `"5"`, not with `"05"`), and the run says the type changed. In the
+compared fields, two nulls are equal, and a number and the same number stored as text differ. A
 field in only one version is named and not compared.
 
 Geometry is compared in x and y: heights and measures are not. A ring's starting vertex and
