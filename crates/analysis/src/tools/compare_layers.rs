@@ -131,13 +131,15 @@ fn holds(ty: FieldType, v: ValueRef<'_>) -> bool {
 
 /// A date-time without an offset, read in the zone `from`, as it is written to a field in the zone
 /// `to`: with its offset where the two zones differ, so that it stays the same moment.
-fn in_zone(v: ValueRef<'_>, from: Option<rustgis_data::Zone>, to: Option<rustgis_data::Zone>) -> Option<Value> {
-    let ValueRef::DateTime(t) = v else { return None };
+/// An error where that moment is outside the years a date-time holds.
+fn in_zone(v: ValueRef<'_>, from: Option<rustgis_data::Zone>, to: Option<rustgis_data::Zone>) -> Result<Option<Value>, ()> {
+    let ValueRef::DateTime(t) = v else { return Ok(None) };
     if from == to || t.offset().is_some() {
-        return None;
+        return Ok(None);
     }
     let offset = from.map_or(0, |zone| zone.offset(t.micros()).0 / 60);
-    rustgis_data::DateTime::with_offset(v.moment_key(from)?, i16::try_from(offset).ok()?).map(Value::DateTime)
+    let moved = v.moment_key(from).zip(i16::try_from(offset).ok()).and_then(|(at, offset)| rustgis_data::DateTime::with_offset(at, offset));
+    moved.map(|t| Some(Value::DateTime(t))).ok_or(())
 }
 
 fn written(ty: FieldType, v: ValueRef<'_>) -> Value {
@@ -188,6 +190,43 @@ fn least_rotation(r: &[(i64, i64)]) -> usize {
     i.min(j)
 }
 
+/// A version's reading of its rings that go around a pole: whether the left-hand rule its source
+/// states puts the other side inside than a source that states none.
+struct Sides {
+    stated: bool,
+    to_lonlat: Option<rustgis_data::raster::Transformer>,
+}
+
+impl Sides {
+    fn of(ds: &Dataset) -> Result<Sides, String> {
+        let stated = ds.ring_side_scan_applies();
+        let to_lonlat = match stated {
+            true => ds
+                .ring_side_conversion()
+                .map_err(|(held, why)| format!("{TOOL}: the system of '{}' ({}) can't be converted: {why}", ds.name, held.label()))?,
+            false => None,
+        };
+        Ok(Sides { stated, to_lonlat })
+    }
+
+    /// `None` where a vertex has no longitude/latitude to read the ring in.
+    fn other_side(&self, ring: &[Coord], hole: bool) -> Option<bool> {
+        if !self.stated {
+            return Some(false);
+        }
+        match &self.to_lonlat {
+            None => Some(rustgis_geom::loop_changes_side(ring, hole)),
+            Some(to) => {
+                let ring: Option<Vec<Coord>> = ring.iter().map(|&c| to.to_lonlat_unnoted(c)).collect();
+                ring.map(|ring| rustgis_geom::loop_changes_side(&ring, hole))
+            }
+        }
+    }
+}
+
+/// A ring's vertices at their least rotation, and which side of a pole it has inside.
+type Ring = (Vec<(i64, i64)>, Option<bool>);
+
 fn canonical_ring(ring: &[Coord]) -> Vec<(i64, i64)> {
     let mut a: Vec<(i64, i64)> = open(ring).iter().map(|&c| place(c)).collect();
     let mut b: Vec<(i64, i64)> = a.iter().rev().copied().collect();
@@ -204,10 +243,10 @@ fn canonical_ring(ring: &[Coord]) -> Vec<(i64, i64)> {
 enum Canonical {
     Points(Vec<(i64, i64)>),
     Lines(Vec<Vec<(i64, i64)>>),
-    Polygons(Vec<(Vec<(i64, i64)>, Vec<Vec<(i64, i64)>>)>),
+    Polygons(Vec<(Option<Ring>, Vec<Ring>)>),
 }
 
-fn canonical(g: &Geometry) -> Result<Canonical, crate::control::Cancelled> {
+fn canonical(g: &Geometry, sides: &Sides) -> Result<Canonical, crate::control::Cancelled> {
     Ok(match g {
         Geometry::Point(c) => Canonical::Points(vec![place(*c)]),
         Geometry::MultiPoint(points) => {
@@ -230,13 +269,15 @@ fn canonical(g: &Geometry) -> Result<Canonical, crate::control::Cancelled> {
                 let (mut outer, mut holes) = (None, Vec::new());
                 for ring in rings {
                     crate::control::check()?;
-                    match outer {
-                        None => outer = Some(canonical_ring(ring)),
-                        Some(_) => holes.push(canonical_ring(ring)),
+                    let hole = outer.is_some();
+                    let read = (canonical_ring(ring), sides.other_side(ring, hole));
+                    match hole {
+                        false => outer = Some(read),
+                        true => holes.push(read),
                     }
                 }
                 holes.sort_unstable();
-                out.push((outer.unwrap_or_default(), holes));
+                out.push((outer, holes));
             }
             out.sort_unstable();
             Canonical::Polygons(out)
@@ -246,13 +287,14 @@ fn canonical(g: &Geometry) -> Result<Canonical, crate::control::Cancelled> {
 
 /// Whether two places are within the tolerance: flat in a projected system's own plane, on the
 /// ellipsoid in longitude/latitude.
-struct Within {
+struct Within<'a> {
     own: Option<f64>,
     metres: f64,
     pace: crate::control::Pace,
+    sides: &'a [Sides; 2],
 }
 
-impl Within {
+impl Within<'_> {
     fn near(&mut self, a: Coord, b: Coord) -> Result<bool, String> {
         if self.pace.stop(4096) {
             return Err(crate::control::Cancelled.into());
@@ -278,7 +320,11 @@ impl Within {
     }
 
     /// From any starting vertex, either way round.
-    fn ring(&mut self, a: &[Coord], b: &[Coord]) -> Result<bool, String> {
+    fn ring(&mut self, a: &[Coord], b: &[Coord], hole: bool) -> Result<bool, String> {
+        let [new, old] = self.sides;
+        if new.other_side(a, hole) != old.other_side(b, hole) {
+            return Ok(false);
+        }
         let (a, b) = (open(a), open(b));
         let n = a.len();
         if n != b.len() {
@@ -307,9 +353,9 @@ impl Within {
         let (Some((outer_a, holes_a)), Some((outer_b, holes_b))) = (a.split_first(), b.split_first()) else {
             return Ok(a.len() == b.len());
         };
-        Ok(self.ring(outer_a, outer_b)?
+        Ok(self.ring(outer_a, outer_b, false)?
             && pair_all(holes_a.len(), holes_b.len(), |i, j| match (holes_a.get(i), holes_b.get(j)) {
-                (Some(a), Some(b)) => self.ring(a, b),
+                (Some(a), Some(b)) => self.ring(a, b, true),
                 _ => Ok(false),
             })?)
     }
@@ -462,11 +508,12 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     unpaired.try_reserve(old_rows.len()).map_err(no_memory)?;
     unpaired.extend(old_rows.iter().map(|(row, key)| (key, *row)));
 
-    let mut within = (metres > 0.0).then(|| Within { own: crate::convert::own_length(metres), metres, pace: Default::default() });
+    let sides = [Sides::of(new)?, Sides::of(old)?];
+    let mut within =
+        (metres > 0.0).then(|| Within { own: crate::convert::own_length(metres), metres, pace: Default::default(), sides: &sides });
     let mut out_rows: Vec<Record> = Vec::new();
     out_rows.try_reserve(new_rows.len()).map_err(no_memory)?;
     let (mut added, mut changed, mut unchanged, mut heights) = (0usize, 0usize, 0usize, 0usize);
-    let mut ring = Vec::new();
     for (row, key) in &new_rows {
         crate::control::check()?;
         crate::control::advance(1);
@@ -487,7 +534,7 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         let same_shape = match (row_new.geometry(), row_old.geometry()) {
             (None, None) => true,
             (Some(a), Some(b)) => {
-                canonical(&a)? == canonical(&b)?
+                canonical(&a, &sides[0])? == canonical(&b, &sides[1])?
                     || match within.as_mut() {
                         Some(within) => within.geometry(&a, &b)?,
                         None => false,
@@ -495,8 +542,6 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             }
             _ => false,
         };
-        // The same vertices can bound the other side of a pole.
-        let same_shape = same_shape && (sided_rings(new, [*row], &mut ring)? > 0) == (sided_rings(old, [before], &mut ring)? > 0);
         if !same_shape {
             differ.push("geometry");
         }
@@ -564,14 +609,21 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         attrs.try_reserve_exact(out.fields.len()).map_err(no_memory)?;
         for (f, column) in columns.iter().enumerate() {
             let from = if record.old { column.old } else { Some(f) };
-            attrs.push(from.map_or(Value::Null, |from| {
-                let v = source.value(record.row, from);
-                let moved = match (record.old, out.fields.get(f)) {
-                    (true, Some(field)) => in_zone(v, source.zone_of(from), field.zone),
-                    _ => None,
-                };
-                written(column.ty, moved.as_ref().map_or(v, Value::view))
-            }));
+            let Some(from) = from else {
+                attrs.push(Value::Null);
+                continue;
+            };
+            let v = source.value(record.row, from);
+            let moved = match (record.old, out.fields.get(f)) {
+                (true, Some(field)) => in_zone(v, source.zone_of(from), field.zone).map_err(|()| {
+                    format!(
+                        "{TOOL}: {v} in '{}' of '{}' can't be kept as the same moment in the new version's time zone; give the two fields the same time zone",
+                        field.name, source.name
+                    )
+                })?,
+                _ => None,
+            };
+            attrs.push(written(column.ty, moved.as_ref().map_or(v, Value::view)));
         }
         attrs.push(Value::Text(record.change.to_string()));
         attrs.push(Value::Text(record.fields.clone()));
@@ -592,6 +644,7 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     };
     let mut side_loss = None;
     if !out.polygon_on_left {
+        let mut ring = Vec::new();
         for (removed, ds) in sources {
             let rings = sided_rings(ds, written(removed), &mut ring)?;
             if rings > 0 {

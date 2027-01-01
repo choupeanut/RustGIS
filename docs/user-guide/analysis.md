@@ -2304,6 +2304,9 @@ the fields that identify a record. The output has the new version's fields, with
 - for a removed record, the old version's values and geometry. A field is made Double or Text when
   that is needed to hold them, and the run says so.
 
+Where the two versions' date-time fields are in different time zones, a removed record's time
+keeps its moment; the run is refused if that moment is past the years a date-time holds.
+
 A key on more than one record of either version is refused. A record with a null in its key is
 counted and left out. Two nulls are equal; a number and the same number stored as text differ. A
 field in only one version is named and not compared.

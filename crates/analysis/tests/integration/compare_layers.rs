@@ -281,3 +281,38 @@ fn an_old_version_in_another_system_is_said_to_be_reprojected() {
         assert_eq!(said(&r).contains("was reprojected; set a tolerance"), reprojected, "{}", said(&r));
     }
 }
+
+#[test]
+fn one_reversed_ring_of_two_round_the_poles_is_a_change() {
+    let north: &[(f64, f64)] = &[(0.0, 80.0), (-90.0, 80.0), (180.0, 80.0), (90.0, 80.0), (0.0, 80.0)];
+    let south: &[(f64, f64)] = &[(0.0, -80.0), (-90.0, -80.0), (180.0, -80.0), (90.0, -80.0), (0.0, -80.0)];
+    let turned: Vec<(f64, f64)> = south.iter().rev().copied().collect();
+    let caps = |name, second: &[(f64, f64)]| {
+        let mut ds = layer(name, GeometryType::Polygon, vec![(Value::Int(1), "x", Some(polygon(&[north, second])))]);
+        ds.polygon_on_left = true;
+        ds
+    };
+    let v = Versions { old: caps("old", south), new: caps("new", &turned) };
+    for tolerance in [0, 1] {
+        assert_eq!(changes(&run(&v, json!({"tolerance": tolerance})).unwrap()), [row("1", "changed", "geometry")], "{tolerance}");
+    }
+    let same = Versions { old: caps("old", south), new: caps("new", south) };
+    assert_eq!(changes(&run(&same, json!({})).unwrap()), []);
+}
+
+#[test]
+fn a_removed_date_time_with_no_moment_in_range_is_refused() {
+    let seen = |name, zone: &str, rows: usize| {
+        let field = Field { zone: rustgis_data::Zone::find(zone), ..Field::new("seen", FieldType::DateTime) };
+        let mut ds = Dataset::new(name, GeometryType::None, vec![Field::new("id", FieldType::Integer), field]);
+        for _ in 0..rows {
+            let last = rustgis_data::DateTime::parse("9999-12-31T23:59:59").unwrap();
+            ds.push_next(None, vec![Value::Int(1), Value::DateTime(last)]);
+        }
+        ds
+    };
+    // Midnight at the end of 9999 in Chicago is in year 10000 in UTC, which no date-time holds.
+    let v = Versions { old: seen("old", "America/Chicago", 1), new: seen("new", "UTC", 0) };
+    let err = run(&v, json!({})).unwrap_err();
+    assert!(err.contains("9999-12-31T23:59:59") && err.contains("'seen'") && err.contains("time zone"), "{err}");
+}
