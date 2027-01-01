@@ -283,16 +283,10 @@ pub(crate) fn login_origins(s: &Session) -> Vec<String> {
     s.connections.connections.iter().filter(|c| is_service(c) && !c.auth.is_empty()).filter_map(login_origin).collect()
 }
 
-/// Whether a request to `url` may carry a login of `s`: it is bound to one already, or a saved
-/// connection of its origin logs in, here or on the session `s` is a copy of (`origins`).
+/// The origin of a request to `url`, as [`login_origins`] gives them.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn may_send_login(s: &Session, origins: &[String], url: &str) -> bool {
-    let plain = logins::inner(url);
-    if plain != url {
-        return true;
-    }
-    let Some(origin) = logins::origin(plain) else { return false };
-    origins.contains(&origin) || login_origins(s).contains(&origin)
+pub(crate) fn address_origin(url: &str) -> Option<String> {
+    logins::origin(logins::inner(url))
 }
 
 /// The secret a login of `c` sends, as its method sends it: in a header, or as a query parameter.

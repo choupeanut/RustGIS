@@ -1051,6 +1051,16 @@ fn a_scripts_later_stac_search_with_a_saved_login_is_not_asked_without_it() {
     );
     read_ahead(&mut s, "script.run", &script).unwrap().run(&Control::new()).unwrap();
     assert_eq!(asked.lock().unwrap().len(), 1, "only the anonymous search is asked by the worker");
+
+    // A login saved while the worker searched without one: its answer isn't the run's.
+    let keyed = std::mem::take(&mut s.connections.connections);
+    let script = json!({"script": format!("stac.search {}", json!({"url": api}))});
+    let done = read_ahead(&mut s, "script.run", &script).unwrap().run(&Control::new()).unwrap();
+    s.connections.connections = keyed;
+    asked.lock().unwrap().clear();
+    let err = rustgis_engine::cmd::reads::read_land(&mut s, done).unwrap_err();
+    assert!(err.contains("account changed"), "{err}");
+    assert!(asked.lock().unwrap().is_empty(), "nothing is asked without the login");
 }
 
 /// A static catalog with nothing in it.

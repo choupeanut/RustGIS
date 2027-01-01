@@ -90,11 +90,6 @@ pub fn view(s: &Session) -> Result<[f64; 4], String> {
     Ok([e.min_x.max(-180.0), e.min_y.max(-90.0), e.max_x.min(180.0), e.max_y.min(90.0)])
 }
 
-/// Adds items' footprints as a polygon layer; its id.
-pub fn add_footprints(s: &mut Session, items: &[Item], name: &str) -> Result<Option<u32>, String> {
-    add_collection(s, &stac::footprints_geojson(items), name)
-}
-
 /// `stac.addFootprints`: the footprints the app found (a GeoJSON FeatureCollection) as a layer,
 /// through the command so the change is undoable like any other.
 fn add_footprints_cmd(s: &mut Session, p: &Value) -> CmdResult {
@@ -107,6 +102,11 @@ fn add_footprints_cmd(s: &mut Session, p: &Value) -> CmdResult {
 }
 
 pub(crate) fn add_collection(s: &mut Session, fc: &Value, name: &str) -> Result<Option<u32>, String> {
+    Ok(collection_dataset(fc, name)?.map(|ds| add_outlines(s, ds)))
+}
+
+/// A GeoJSON FeatureCollection's rows, for a layer called `name`; `None` when it has no features.
+fn collection_dataset(fc: &Value, name: &str) -> Result<Option<rustgis_data::Dataset>, String> {
     if fc["features"].as_array().is_none_or(Vec::is_empty) {
         return Ok(None);
     }
@@ -114,7 +114,10 @@ pub(crate) fn add_collection(s: &mut Session, fc: &Value, name: &str) -> Result<
     if text.len() > 64 << 20 {
         return Err("the footprints are too large".into());
     }
-    let (ds, _) = rustgis_data::io::read_geojson(&text, name).map_err(|e| e.to_string())?;
+    rustgis_data::io::read_geojson(&text, name).map(|(ds, _)| Some(ds)).map_err(|e| e.to_string())
+}
+
+fn add_outlines(s: &mut Session, ds: rustgis_data::Dataset) -> u32 {
     let id = super::layer::add_dataset(s, ds);
     // Outlines over a faint fill, so the map (and the scenes added later) show through.
     if let Some(l) = s.map_mut().layer_mut(id)
@@ -125,7 +128,7 @@ pub(crate) fn add_collection(s: &mut Session, fc: &Value, name: &str) -> Result<
         sym.stroke = rustgis_map::Rgba::new(r, g, b, 255);
         sym.stroke_width = 1.5;
     }
-    Ok(Some(id))
+    id
 }
 
 pub(super) fn collections(s: &mut Session, p: &Value) -> CmdResult {
@@ -428,10 +431,10 @@ pub(super) fn sends_login(s: &Session, p: &Value) -> bool {
         return false;
     }
     let left_to_the_run = match &s.searches_ahead {
-        Some(Ahead::Recording { logins, .. }) => logins.as_slice(),
-        _ => &[],
+        Some(Ahead::Recording { logins, .. }) => crate::service_logins::address_origin(&api).is_some_and(|o| logins.contains(&o)),
+        _ => false,
     };
-    crate::service_logins::may_send_login(s, left_to_the_run, &api)
+    left_to_the_run || crate::service_logins::may_carry_login(s, &api)
 }
 
 /// Opens the login a search or a data cube sends, as its request would, before the accounts it is bound to are recorded.
@@ -508,7 +511,9 @@ pub(crate) struct SearchRead {
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 struct Found {
-    items: Vec<Item>,
+    /// The items' footprints, made once: a script's worker and the run that lands add the same rows,
+    /// so the tools the worker ran after the search are taken too.
+    footprints: Result<Option<rustgis_data::Dataset>, String>,
     out: Value,
     said: Vec<String>,
     links: CatalogLosses,
@@ -584,7 +589,7 @@ impl SearchRead {
         if by_api {
             say_cuts(s, p, &search);
         }
-        let Found { items, mut out, said, links } = found.ok_or("the search area could not be made")??;
+        let Found { footprints, mut out, said, links } = found.ok_or("the search area could not be made")??;
         for note in said {
             s.warn(note);
         }
@@ -593,8 +598,9 @@ impl SearchRead {
             out["intersects"] = area::to_geojson(&a.geometry);
         }
         if b(p, "footprints").unwrap_or(true)
-            && let Some(id) = add_footprints(s, &items, "STAC footprints")?
+            && let Some(rows) = footprints?
         {
+            let id = add_outlines(s, rows);
             out["layer"] = json!(id);
             if let Some(e) = s.map().layer(id).map(|l| l.extent()) {
                 s.zoom_to(&e);
@@ -656,7 +662,12 @@ fn ask_api(api: &str, search: &Search, anonymous: bool, properties: bool) -> Res
     // An API without the sort extension may ignore a sort instead of refusing it.
     said.extend(sort_ignored(&items, search.sortby.as_deref()).or_else(|| sort_unchecked(&items, search.sortby.as_deref())));
     let out = json!({"count": items.len(), "items": items_json(&items, properties), "next": next});
-    Ok(Found { items, out, said, links: CatalogLosses::default() })
+    Ok(Found { footprints: footprints_of(&items), out, said, links: CatalogLosses::default() })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn footprints_of(items: &[Item]) -> Result<Option<rustgis_data::Dataset>, String> {
+    collection_dataset(&stac::footprints_geojson(items), "STAC footprints")
 }
 
 /// The items as the command answers them, with every property when `all`.
@@ -720,7 +731,7 @@ fn walk_catalog(root: &str, search: &Search, phase: Option<&str>, anonymous: boo
             ignored.join(" and ")
         ));
     }
-    Ok(Found { items, out, said: Vec::new(), links: CatalogLosses { refused, skipped, ..Default::default() } })
+    Ok(Found { footprints: footprints_of(&items), out, said: Vec::new(), links: CatalogLosses { refused, skipped, ..Default::default() } })
 }
 
 /// The item a command names: given whole, or by its address.
@@ -4569,7 +4580,7 @@ mod deferred_asset_tests {
         for (refused, skipped) in [(0, 0), (2, 3)] {
             let mut session = Session::new(crate::Project::default());
             let found = Found {
-                items: Vec::new(),
+                footprints: Ok(None),
                 out: json!({"count": 0, "items": []}),
                 said: Vec::new(),
                 links: CatalogLosses { refused, skipped, ..Default::default() },
