@@ -321,29 +321,28 @@ impl Within<'_> {
 
     /// From any starting vertex, either way round.
     fn ring(&mut self, a: &[Coord], b: &[Coord], hole: bool) -> Result<bool, String> {
+        // The sides are read only of rings whose vertices match: reading one walks all of it.
         let [new, old] = self.sides;
-        if new.other_side(a, hole) != old.other_side(b, hole) {
+        let same_side = || new.other_side(a, hole) == old.other_side(b, hole);
+        let (open_a, open_b) = (open(a), open(b));
+        let n = open_a.len();
+        if n != open_b.len() {
             return Ok(false);
         }
-        let (a, b) = (open(a), open(b));
-        let n = a.len();
-        if n != b.len() {
-            return Ok(false);
-        }
-        let Some(&first) = a.first() else { return Ok(true) };
-        for (start, &q) in b.iter().enumerate() {
+        let Some(&first) = open_a.first() else { return Ok(true) };
+        for (start, &q) in open_b.iter().enumerate() {
             if !self.near(first, q)? {
                 continue;
             }
             'way: for back in [false, true] {
-                for (i, &p) in a.iter().enumerate() {
+                for (i, &p) in open_a.iter().enumerate() {
                     let j = if back { (start + n - i) % n } else { (start + i) % n };
-                    let Some(&q) = b.get(j) else { continue 'way };
+                    let Some(&q) = open_b.get(j) else { continue 'way };
                     if !self.near(p, q)? {
                         continue 'way;
                     }
                 }
-                return Ok(true);
+                return Ok(same_side());
             }
         }
         Ok(false)
