@@ -1,0 +1,591 @@
+//! Compare Layers (#6395): what was added, removed or changed between two versions of a layer or
+//! table, their records paired by key. Neither input is changed.
+//!
+//! Geometry is compared in x and y without regard to a ring's starting vertex or direction or to
+//! the order of parts. With no tolerance both geometries are put in one canonical form (each ring
+//! at its least rotation, found by the two-candidate method of Shiloach, "Fast canonization of
+//! circular strings", 1981) and compared; with one, parts are paired by augmenting paths.
+use super::*;
+use crate::attribute_join::{JoinKey, KeyComparison, key_comparison};
+use std::collections::{HashMap, VecDeque};
+
+const TOOL: &str = "Compare Layers";
+/// The key values a refusal names.
+const NAMED_KEYS: usize = 3;
+/// The largest whole number a Double holds exactly.
+const EXACT: u64 = 1 << 53;
+
+type Keys = Vec<JoinKey>;
+
+/// A record of the output: its row in the new or the old version, and what became of it.
+struct Record {
+    old: bool,
+    row: usize,
+    change: &'static str,
+    fields: String,
+}
+
+/// A field of the output and where the old version holds it.
+struct Column {
+    old: Option<usize>,
+    ty: FieldType,
+}
+
+fn no_memory<E: std::fmt::Display>(e: E) -> String {
+    format!("{TOOL}: not enough memory for the comparison: {e}")
+}
+
+fn tolerance(p: &Json) -> Result<f64, String> {
+    let given = match p.get("tolerance") {
+        None | Some(Json::Null) => Some(0.0),
+        Some(Json::Number(n)) => n.as_f64(),
+        Some(Json::String(t)) if t.trim().is_empty() => Some(0.0),
+        Some(Json::String(t)) => t.trim().parse().ok(),
+        Some(_) => None,
+    };
+    given.filter(|t| t.is_finite() && *t >= 0.0).ok_or_else(|| format!("{TOOL}: Tolerance must be a number of metres, 0 or more"))
+}
+
+/// The rows of the input `k` names, each once.
+fn compared_rows(inp: &dyn Inputs, p: &Json, k: &str, ds: &Dataset) -> Vec<usize> {
+    if inp.is_empty_selection(s(p, k)) {
+        return Vec::new();
+    }
+    each_once(rows(inp, p, k, ds))
+}
+
+fn key_of(ds: &Dataset, row: usize, keys: &[(usize, KeyComparison)]) -> Option<Keys> {
+    keys.iter().map(|&(f, how)| JoinKey::from_value_compared(ds.value(row, f), how, ds.zone_of(f))).collect()
+}
+
+/// Each row with its key, and how many rows had a null in theirs. A repeated key refuses the run.
+fn keyed(ds: &Dataset, rows: &[usize], keys: &[(usize, KeyComparison)]) -> Result<(Vec<(usize, Keys)>, usize), String> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(rows.len()).map_err(no_memory)?;
+    let mut nulls = 0usize;
+    let mut seen: HashMap<Keys, bool> = HashMap::new();
+    seen.try_reserve(rows.len()).map_err(no_memory)?;
+    let (mut repeats, mut first) = (0usize, Vec::new());
+    for &row in rows {
+        crate::control::check()?;
+        crate::control::advance(1);
+        let Some(key) = key_of(ds, row, keys) else {
+            nulls += 1;
+            continue;
+        };
+        match seen.get_mut(&key) {
+            Some(repeated) => {
+                if !std::mem::replace(repeated, true) {
+                    repeats += 1;
+                    if first.len() < NAMED_KEYS {
+                        first.push(key.iter().map(JoinKey::display).collect::<Vec<_>>().join(" + "));
+                    }
+                }
+            }
+            None => {
+                seen.insert(key.clone(), false);
+                out.push((row, key));
+            }
+        }
+    }
+    if repeats > 0 {
+        return Err(format!(
+            "{TOOL}: 'key' repeats in '{}': {repeats} {} on more than one record (first: {})",
+            ds.name,
+            if repeats == 1 { "key" } else { "keys" },
+            first.join(", ")
+        ));
+    }
+    Ok((out, nulls))
+}
+
+/// Whether two values of a field are the same: two nulls are, and so are the same whole number held
+/// as Long and as Double. A number and the same number as text are not.
+fn same_value(a: ValueRef<'_>, a_zone: Option<rustgis_data::Zone>, b: ValueRef<'_>, b_zone: Option<rustgis_data::Zone>) -> bool {
+    match (a, b) {
+        (ValueRef::Int(i), ValueRef::Float(f)) | (ValueRef::Float(f), ValueRef::Int(i)) => i.unsigned_abs() <= EXACT && f == i as f64,
+        (ValueRef::Float(x), ValueRef::Float(y)) => x == y || (x.is_nan() && y.is_nan()),
+        (ValueRef::DateTime(_), ValueRef::DateTime(_)) => {
+            JoinKey::from_value_compared(a, KeyComparison::Instant, a_zone)
+                == JoinKey::from_value_compared(b, KeyComparison::Instant, b_zone)
+        }
+        _ => a == b,
+    }
+}
+
+/// Whether a column of type `ty` holds `v` as it is.
+fn holds(ty: FieldType, v: ValueRef<'_>) -> bool {
+    match v {
+        ValueRef::Null => true,
+        ValueRef::Int(i) => ty == FieldType::Integer || (ty == FieldType::Double && i.unsigned_abs() <= EXACT),
+        ValueRef::Float(_) => ty == FieldType::Double,
+        ValueRef::Text(_) => ty == FieldType::Text,
+        ValueRef::Bool(_) => ty == FieldType::Boolean,
+        ValueRef::Date(_) => ty == FieldType::Date,
+        ValueRef::DateTime(_) => ty == FieldType::DateTime,
+    }
+}
+
+fn written(ty: FieldType, v: ValueRef<'_>) -> Value {
+    match (ty, v) {
+        (_, ValueRef::Null) => Value::Null,
+        (FieldType::Text, v) => Value::Text(v.to_string()),
+        (FieldType::Double, ValueRef::Int(i)) => Value::Float(i as f64),
+        (_, v) => v.to_value(),
+    }
+}
+
+/// A place as numbers that sort as the coordinates do, with -0 as 0.
+fn place(c: Coord) -> (i64, i64) {
+    let key = |v: f64| {
+        let bits = (v + 0.0).to_bits() as i64;
+        bits ^ (((bits >> 63) as u64) >> 1) as i64
+    };
+    (key(c.x), key(c.y))
+}
+
+/// A ring without its closing vertex.
+fn open(ring: &[Coord]) -> &[Coord] {
+    match ring.split_last() {
+        Some((last, rest)) if !rest.is_empty() && rest.first().is_some_and(|f| place(*f) == place(*last)) => rest,
+        _ => ring,
+    }
+}
+
+/// Where the least rotation of `r` starts.
+fn least_rotation(r: &[(i64, i64)]) -> usize {
+    let n = r.len();
+    let (mut i, mut j, mut k) = (0, 1, 0);
+    while i < n && j < n && k < n {
+        let (a, b) = (r.get((i + k) % n), r.get((j + k) % n));
+        match a.cmp(&b) {
+            std::cmp::Ordering::Equal => {
+                k += 1;
+                continue;
+            }
+            std::cmp::Ordering::Greater => i += k + 1,
+            std::cmp::Ordering::Less => j += k + 1,
+        }
+        if i == j {
+            j += 1;
+        }
+        k = 0;
+    }
+    i.min(j)
+}
+
+fn canonical_ring(ring: &[Coord]) -> Vec<(i64, i64)> {
+    let mut a: Vec<(i64, i64)> = open(ring).iter().map(|&c| place(c)).collect();
+    let mut b: Vec<(i64, i64)> = a.iter().rev().copied().collect();
+    for r in [&mut a, &mut b] {
+        let start = least_rotation(r);
+        r.rotate_left(start);
+    }
+    a.min(b)
+}
+
+/// A geometry in the one form its other writings share: parts sorted, rings at their least
+/// rotation. A multipoint of one point is that point.
+#[derive(PartialEq)]
+enum Canonical {
+    Points(Vec<(i64, i64)>),
+    Lines(Vec<Vec<(i64, i64)>>),
+    Polygons(Vec<(Vec<(i64, i64)>, Vec<Vec<(i64, i64)>>)>),
+}
+
+fn canonical(g: &Geometry) -> Canonical {
+    match g {
+        Geometry::Point(c) => Canonical::Points(vec![place(*c)]),
+        Geometry::MultiPoint(points) => {
+            let mut out: Vec<_> = points.iter().map(|&c| place(c)).collect();
+            out.sort_unstable();
+            Canonical::Points(out)
+        }
+        Geometry::Line(parts) => {
+            let mut out: Vec<Vec<_>> = parts.iter().map(|part| part.iter().map(|&c| place(c)).collect()).collect();
+            out.sort_unstable();
+            Canonical::Lines(out)
+        }
+        Geometry::Polygon(polygons) => {
+            let mut out: Vec<_> = polygons
+                .iter()
+                .map(|rings| {
+                    let mut rings = rings.iter();
+                    let outer = rings.next().map(|r| canonical_ring(r)).unwrap_or_default();
+                    let mut holes: Vec<_> = rings.map(|r| canonical_ring(r)).collect();
+                    holes.sort_unstable();
+                    (outer, holes)
+                })
+                .collect();
+            out.sort_unstable();
+            Canonical::Polygons(out)
+        }
+    }
+}
+
+/// Whether two places are within the tolerance: flat in a projected system's own plane, on the
+/// ellipsoid in longitude/latitude.
+struct Within {
+    own: Option<f64>,
+    metres: f64,
+    pace: crate::control::Pace,
+}
+
+impl Within {
+    fn near(&mut self, a: Coord, b: Coord) -> Result<bool, String> {
+        if self.pace.stop(4096) {
+            return Err(crate::control::Cancelled.into());
+        }
+        Ok(place(a) == place(b)
+            || match self.own {
+                Some(units) => (a.x - b.x).hypot(a.y - b.y) <= units,
+                None => rustgis_geom::wgs84_distance_m(a, b) <= self.metres,
+            })
+    }
+
+    /// Vertex by vertex, in order.
+    fn path(&mut self, a: &[Coord], b: &[Coord]) -> Result<bool, String> {
+        if a.len() != b.len() {
+            return Ok(false);
+        }
+        for (&p, &q) in a.iter().zip(b) {
+            if !self.near(p, q)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// From any starting vertex, either way round.
+    fn ring(&mut self, a: &[Coord], b: &[Coord]) -> Result<bool, String> {
+        let (a, b) = (open(a), open(b));
+        let n = a.len();
+        if n != b.len() {
+            return Ok(false);
+        }
+        let Some(&first) = a.first() else { return Ok(true) };
+        for (start, &q) in b.iter().enumerate() {
+            if !self.near(first, q)? {
+                continue;
+            }
+            'way: for back in [false, true] {
+                for (i, &p) in a.iter().enumerate() {
+                    let j = if back { (start + n - i) % n } else { (start + i) % n };
+                    let Some(&q) = b.get(j) else { continue 'way };
+                    if !self.near(p, q)? {
+                        continue 'way;
+                    }
+                }
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn polygon(&mut self, a: &[Vec<Coord>], b: &[Vec<Coord>]) -> Result<bool, String> {
+        let (Some((outer_a, holes_a)), Some((outer_b, holes_b))) = (a.split_first(), b.split_first()) else {
+            return Ok(a.len() == b.len());
+        };
+        Ok(self.ring(outer_a, outer_b)?
+            && pair_all(holes_a.len(), holes_b.len(), |i, j| match (holes_a.get(i), holes_b.get(j)) {
+                (Some(a), Some(b)) => self.ring(a, b),
+                _ => Ok(false),
+            })?)
+    }
+
+    fn geometry(&mut self, a: &Geometry, b: &Geometry) -> Result<bool, String> {
+        fn points(g: &Geometry) -> Option<&[Coord]> {
+            match g {
+                Geometry::Point(c) => Some(std::slice::from_ref(c)),
+                Geometry::MultiPoint(points) => Some(points),
+                _ => None,
+            }
+        }
+        if let (Some(a), Some(b)) = (points(a), points(b)) {
+            return pair_all(a.len(), b.len(), |i, j| match (a.get(i), b.get(j)) {
+                (Some(&p), Some(&q)) => self.near(p, q),
+                _ => Ok(false),
+            });
+        }
+        match (a, b) {
+            (Geometry::Line(a), Geometry::Line(b)) => pair_all(a.len(), b.len(), |i, j| match (a.get(i), b.get(j)) {
+                (Some(a), Some(b)) => self.path(a, b),
+                _ => Ok(false),
+            }),
+            (Geometry::Polygon(a), Geometry::Polygon(b)) => pair_all(a.len(), b.len(), |i, j| match (a.get(i), b.get(j)) {
+                (Some(a), Some(b)) => self.polygon(a, b),
+                _ => Ok(false),
+            }),
+            _ => Ok(false),
+        }
+    }
+}
+
+/// Whether each of `n` parts can be paired with its own one of `m` that `same` accepts, found by
+/// augmenting paths. The part at the same position is tried first.
+fn pair_all(n: usize, m: usize, mut same: impl FnMut(usize, usize) -> Result<bool, String>) -> Result<bool, String> {
+    if n != m {
+        return Ok(false);
+    }
+    let mut owner: Vec<Option<usize>> = vec![None; n];
+    let mut paired: Vec<Option<usize>> = vec![None; n];
+    for start in 0..n {
+        let mut from: HashMap<usize, usize> = HashMap::new();
+        let mut queue = VecDeque::from([start]);
+        let mut free = None;
+        'search: while let Some(left) = queue.pop_front() {
+            for right in (left..n).chain(0..left) {
+                if from.contains_key(&right) || !same(left, right)? {
+                    continue;
+                }
+                from.insert(right, left);
+                match owner.get(right).copied().flatten() {
+                    Some(next) => queue.push_back(next),
+                    None => {
+                        free = Some(right);
+                        break 'search;
+                    }
+                }
+            }
+        }
+        if free.is_none() {
+            return Ok(false);
+        }
+        while let Some(right) = free {
+            let Some(&left) = from.get(&right) else { break };
+            if let Some(slot) = owner.get_mut(right) {
+                *slot = Some(left);
+            }
+            free = paired.get_mut(left).and_then(|slot| slot.replace(right));
+        }
+    }
+    Ok(true)
+}
+
+fn records(n: usize) -> String {
+    if n == 1 { "1 record".into() } else { format!("{n} records") }
+}
+
+pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
+    let new = input(inp, p, "input")?;
+    let old = input(inp, p, "base")?;
+    if new.windowed || old.windowed {
+        return Err(format!("{TOOL}: a streamed layer can't be compared; load all its features first"));
+    }
+    let table = new.geometry_type == GeometryType::None;
+    if table != (old.geometry_type == GeometryType::None) {
+        return Err(format!("{TOOL} needs two layers or two tables"));
+    }
+    if new.geometry_type != old.geometry_type {
+        return Err(format!("{TOOL}: '{}' and '{}' have different geometry types", new.name, old.name));
+    }
+    let metres = tolerance(p)?;
+    let keep_unchanged = s(p, "keepUnchanged") == "Yes";
+
+    let key_new = key_fields(new, p.get("key"), "Key Field")?;
+    if key_new.is_empty() {
+        return Err(format!("{TOOL}: name at least one Key Field"));
+    }
+    let (mut new_keys, mut old_keys) = (Vec::new(), Vec::new());
+    for &f in &key_new {
+        let Some(field) = new.fields.get(f) else { continue };
+        let o = find_field_case_insensitive(old, &field.name)?;
+        let Some(other) = old.fields.get(o) else { continue };
+        let how = key_comparison(field, other)?;
+        new_keys.push((f, how));
+        old_keys.push((o, how));
+    }
+
+    let mut columns = Vec::with_capacity(new.fields.len());
+    for field in &new.fields {
+        columns.push(Column { old: old.find_field(&field.name)?, ty: field.ty });
+    }
+    let mut only_old = Vec::new();
+    for (o, field) in old.fields.iter().enumerate() {
+        if !columns.iter().any(|c| c.old == Some(o)) {
+            only_old.push(field.name.as_str());
+        }
+    }
+    let only_new: Vec<&str> = new.fields.iter().zip(&columns).filter(|(_, c)| c.old.is_none()).map(|(f, _)| f.name.as_str()).collect();
+    let listed = key_fields(new, p.get("fields"), "Field")?;
+    let compared: Vec<(usize, usize)> = columns
+        .iter()
+        .enumerate()
+        .filter(|(f, _)| !key_new.contains(f) && (listed.is_empty() || listed.contains(f)))
+        .filter_map(|(f, c)| c.old.map(|o| (f, o)))
+        .collect();
+
+    let rows_new = compared_rows(inp, p, "input", new);
+    let rows_old = compared_rows(inp, p, "base", old);
+    crate::control::begin(rows_new.len().saturating_add(rows_old.len()).saturating_add(rows_new.len()));
+    let (new_rows, new_nulls) = keyed(new, &rows_new, &new_keys)?;
+    let (old_rows, old_nulls) = keyed(old, &rows_old, &old_keys)?;
+
+    let mut unpaired: HashMap<&Keys, usize> = HashMap::new();
+    unpaired.try_reserve(old_rows.len()).map_err(no_memory)?;
+    unpaired.extend(old_rows.iter().map(|(row, key)| (key, *row)));
+
+    let mut within = (metres > 0.0).then(|| Within { own: crate::convert::own_length(metres), metres, pace: Default::default() });
+    let mut out_rows: Vec<Record> = Vec::new();
+    out_rows.try_reserve(new_rows.len()).map_err(no_memory)?;
+    let (mut added, mut changed, mut unchanged, mut heights) = (0usize, 0usize, 0usize, 0usize);
+    for (row, key) in &new_rows {
+        crate::control::check()?;
+        crate::control::advance(1);
+        let Some(row_new) = new.features.row(*row) else { continue };
+        heights += usize::from(row_new.has_zm());
+        let Some(before) = unpaired.remove(key) else {
+            added += 1;
+            out_rows.push(Record { old: false, row: *row, change: "added", fields: String::new() });
+            continue;
+        };
+        let Some(row_old) = old.features.row(before) else { continue };
+        heights += usize::from(row_old.has_zm());
+        let mut differ: Vec<&str> = compared
+            .iter()
+            .filter(|&&(f, o)| !same_value(new.value(*row, f), new.zone_of(f), old.value(before, o), old.zone_of(o)))
+            .filter_map(|&(f, _)| new.fields.get(f).map(|f| f.name.as_str()))
+            .collect();
+        let same_shape = match (row_new.geometry(), row_old.geometry()) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                canonical(&a) == canonical(&b)
+                    || match within.as_mut() {
+                        Some(within) => within.geometry(&a, &b)?,
+                        None => false,
+                    }
+            }
+            _ => false,
+        };
+        if !same_shape {
+            differ.push("geometry");
+        }
+        let change = if differ.is_empty() {
+            unchanged += 1;
+            "unchanged"
+        } else {
+            changed += 1;
+            "changed"
+        };
+        if !differ.is_empty() || keep_unchanged {
+            out_rows.push(Record { old: false, row: *row, change, fields: differ.join(",") });
+        }
+    }
+    let mut removed = 0usize;
+    for (row, key) in &old_rows {
+        if unpaired.contains_key(key) {
+            removed += 1;
+            heights += usize::from(old.features.row(*row).is_some_and(|r| r.has_zm()));
+            out_rows.try_reserve(1).map_err(no_memory)?;
+            out_rows.push(Record { old: true, row: *row, change: "removed", fields: String::new() });
+        }
+    }
+
+    // A removed record's old value can be of another type than the new version's field.
+    let mut widened = Vec::new();
+    for (f, column) in columns.iter_mut().enumerate() {
+        let Some(o) = column.old else { continue };
+        let removed_rows = || out_rows.iter().filter(|r| r.old).map(|r| old.value(r.row, o));
+        if removed_rows().all(|v| holds(column.ty, v)) {
+            continue;
+        }
+        let numbers = matches!(column.ty, FieldType::Integer | FieldType::Double)
+            && removed_rows().all(|v| holds(FieldType::Double, v))
+            && out_rows.iter().filter(|r| !r.old).all(|r| holds(FieldType::Double, new.value(r.row, f)));
+        let ty = if numbers { FieldType::Double } else { FieldType::Text };
+        if ty != column.ty {
+            column.ty = ty;
+            widened.push((f, ty));
+        }
+    }
+
+    let mut fields: Vec<Field> = new
+        .fields
+        .iter()
+        .zip(&columns)
+        .map(|(field, c)| if field.ty == c.ty { field.clone() } else { Field::new(field.name.clone(), c.ty) })
+        .collect();
+    for base in ["change", "changed_fields"] {
+        let mut name = base.to_string();
+        let mut n = 0usize;
+        while fields.iter().any(|f| f.name.eq_ignore_ascii_case(&name)) {
+            n += 1;
+            name = format!("{base}_{n}");
+        }
+        fields.push(Field::new(name, FieldType::Text));
+    }
+    let mut out = Dataset::new(out_name(p, format!("{}_changes", new.name)), new.geometry_type, Vec::new());
+    out.fields = fields;
+    let mut list = rustgis_data::Features::default();
+    for (id, record) in out_rows.iter().enumerate() {
+        crate::control::check()?;
+        let source = if record.old { old } else { new };
+        let mut attrs = Vec::new();
+        attrs.try_reserve_exact(out.fields.len()).map_err(no_memory)?;
+        for (f, column) in columns.iter().enumerate() {
+            let from = if record.old { column.old } else { Some(f) };
+            attrs.push(from.map_or(Value::Null, |from| written(column.ty, source.value(record.row, from))));
+        }
+        attrs.push(Value::Text(record.change.to_string()));
+        attrs.push(Value::Text(record.fields.clone()));
+        let shape = source.features.row(record.row).and_then(|r| r.shape());
+        if let Err(e) = list.try_push_shape(id as u64 + 1, shape, attrs) {
+            drop(list);
+            return Err(no_memory(e));
+        }
+    }
+    out.features = list;
+
+    let mut messages = vec![format!("{TOOL}: {added} added, {removed} removed, {changed} changed, {unchanged} unchanged")];
+    let mut losses = Vec::new();
+    for (ds, n) in [(new, new_nulls), (old, old_nulls)] {
+        if n > 0 {
+            let (have, were) = if n == 1 { ("has", "wasn't") } else { ("have", "weren't") };
+            messages.push(format!("{TOOL}: {} of '{}' {have} a null key and {were} compared", records(n), ds.name));
+        }
+    }
+    for &(f, o) in &compared {
+        if let (Some(a), Some(b)) = (old.fields.get(o), new.fields.get(f))
+            && a.ty != b.ty
+        {
+            messages.push(format!("{TOOL}: Field '{}' changed type from {} to {}", b.name, a.ty.label(), b.ty.label()));
+        }
+    }
+    for (f, ty) in widened {
+        if let Some(field) = new.fields.get(f) {
+            messages.push(format!("{TOOL}: '{}' was made {} to hold the removed records' values", field.name, ty.label()));
+        }
+    }
+    let quoted = |names: &[&str]| names.iter().map(|n| format!("'{n}'")).collect::<Vec<_>>().join(", ");
+    if !only_new.is_empty() {
+        messages.push(format!("{TOOL}: only in '{}' and not compared: {}", new.name, quoted(&only_new)));
+    }
+    if !only_old.is_empty() {
+        let text = format!("{TOOL}: only in '{}' and not compared: {}", old.name, quoted(&only_old));
+        if removed > 0 {
+            losses.push(rustgis_data::loss::LossMessage {
+                code: rustgis_data::loss::LossCode::DroppedColumn,
+                text: format!("{text}, so the removed records don't keep their values"),
+            });
+        } else {
+            messages.push(text);
+        }
+    }
+    let system = |k: &str| inp.own_dataset(s(p, k)).and_then(Result::ok).map(Dataset::coord_crs);
+    if !table && system("input") != system("base") {
+        messages.push(format!(
+            "{TOOL}: '{}' is in another coordinate system and was reprojected; set a tolerance to ignore the rounding",
+            old.name
+        ));
+    }
+    if heights > 0 {
+        messages.push(format!("{TOOL}: heights and measures weren't compared"));
+    }
+    if inp.selection(s(p, "input")).is_empty() != inp.selection(s(p, "base")).is_empty() {
+        messages.push(format!(
+            "{TOOL}: only one version has a selection or a definition query, so records left out of it read as added or removed"
+        ));
+    }
+    let output = if table { Output::Table(out) } else { Output::Layer(out) };
+    Ok(ToolResult { findings: None, output, messages, losses })
+}

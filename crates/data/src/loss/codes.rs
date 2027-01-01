@@ -49,9 +49,9 @@ loss_codes! {
     DroppedColumn => (
         "dropped.column",
         Dropped,
-        "A column was left out because its type cannot be held, its name repeats an earlier column's, or only one geometry column is read.",
+        "A column was left out because its type cannot be held, its name repeats an earlier column's, or only one geometry column is read, or a compared layer's removed records had a field the new version lacks.",
         "Keep the source file. Convert unsupported columns to supported types or use a reader that supports them. Give repeated columns distinct names. Export additional geometry columns as separate layers before importing them.",
-        "reading FileGDB, GeoPackage, FlatGeobuf, GeoParquet or feature-service PBF data, or a SQL Server geodatabase table.",
+        "reading FileGDB, GeoPackage, FlatGeobuf, GeoParquet or feature-service PBF data, or a SQL Server geodatabase table; Compare Layers (`compareLayers`) with removed records.",
     ),
     DroppedShapeMeasure => (
         "dropped.shape-measure",

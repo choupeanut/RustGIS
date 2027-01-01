@@ -68,9 +68,9 @@ An exported frame shows only the middle of the map view, because fitting the who
 
 ### `dropped.column` { #dropped.column }
 
-A column was left out because its type cannot be held, its name repeats an earlier column's, or only one geometry column is read.
+A column was left out because its type cannot be held, its name repeats an earlier column's, or only one geometry column is read, or a compared layer's removed records had a field the new version lacks.
 
-**Where you see it:** reading FileGDB, GeoPackage, FlatGeobuf, GeoParquet or feature-service PBF data, or a SQL Server geodatabase table.
+**Where you see it:** reading FileGDB, GeoPackage, FlatGeobuf, GeoParquet or feature-service PBF data, or a SQL Server geodatabase table; Compare Layers (`compareLayers`) with removed records.
 
 **What to do:** Keep the source file. Convert unsupported columns to supported types or use a reader that supports them. Give repeated columns distinct names. Export additional geometry columns as separate layers before importing them.
 
