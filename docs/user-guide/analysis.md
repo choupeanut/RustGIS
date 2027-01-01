@@ -2309,7 +2309,8 @@ counted and left out. Two nulls are equal; a number and the same number stored a
 field in only one version is named and not compared.
 
 Geometry is compared in x and y: heights and measures are not. A ring's starting vertex and
-direction and the order of parts don't matter; a line's direction does. **Tolerance** is how far
+direction and the order of parts don't matter; a line's direction does. A ring that goes around a
+pole is changed when the two versions put another side of it inside. **Tolerance** is how far
 apart, in metres, vertices may be and still count as equal: on the ground, or flat for a layer in a
 projected system. An old version in another coordinate system is reprojected into the new one's, so
 give a tolerance then.

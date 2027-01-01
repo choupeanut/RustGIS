@@ -2,6 +2,7 @@
 //! between two versions of a layer or table, paired by key.
 use rustgis_analysis::{Inputs, Output, ToolResult};
 use rustgis_data::loss::LossCode;
+use rustgis_data::raster::Crs;
 use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value};
 use serde_json::{Value as Json, json};
 
@@ -177,4 +178,106 @@ fn a_changed_type_and_a_field_of_one_version_only_are_said() {
     assert!(said.contains("Field 'code' changed type from Text to Long"), "{said}");
     assert!(said.contains("'code' was made Text"), "{said}");
     assert!(r.losses.iter().any(|l| l.code == LossCode::DroppedColumn && l.text.contains("'note'")), "{:?}", r.losses);
+}
+
+#[test]
+fn a_key_that_changed_type_is_said() {
+    let table = |name, ty, id: Value| {
+        let mut ds = Dataset::new(name, GeometryType::None, vec![Field::new("id", ty)]);
+        ds.push_next(None, vec![id]);
+        ds
+    };
+    let v = Versions { old: table("old", FieldType::Text, text("5")), new: table("new", FieldType::Integer, Value::Int(5)) };
+    let said = said(&run(&v, json!({})).unwrap());
+    assert!(said.contains("Field 'id' changed type from Text to Long"), "{said}");
+}
+
+#[test]
+fn a_whole_number_past_2_to_the_53_equals_the_same_double() {
+    let table = |name, ty, v: Value| {
+        let mut ds = Dataset::new(name, GeometryType::None, vec![Field::new("id", FieldType::Integer), Field::new("n", ty)]);
+        ds.push_next(None, vec![Value::Int(1), v]);
+        ds
+    };
+    let v = Versions {
+        old: table("old", FieldType::Double, Value::Float(18_014_398_509_481_984.0)),
+        new: table("new", FieldType::Integer, Value::Int(1 << 54)),
+    };
+    assert_eq!(changes(&run(&v, json!({})).unwrap()), []);
+}
+
+/// A ring around the north pole, westward: under the left-hand rule its interior is the larger side.
+fn polar() -> Geometry {
+    polygon(&[&[(0.0, 80.0), (-90.0, 80.0), (180.0, 80.0), (90.0, 80.0), (0.0, 80.0)]])
+}
+
+#[test]
+fn which_side_of_a_ring_round_a_pole_is_inside_is_compared_and_kept() {
+    let caps = |name, left: bool| {
+        let mut ds = layer(name, GeometryType::Polygon, vec![(Value::Int(1), "x", Some(polar()))]);
+        ds.polygon_on_left = left;
+        ds
+    };
+    let r = run(&Versions { old: caps("old", true), new: caps("new", false) }, json!({})).unwrap();
+    assert_eq!(changes(&r), [row("1", "changed", "geometry")]);
+    assert!(r.losses.is_empty(), "only new records are written: {:?}", r.losses);
+
+    let same = run(&Versions { old: caps("old", true), new: caps("new", true) }, json!({"keepUnchanged": "Yes"})).unwrap();
+    assert_eq!(changes(&same), [row("1", "unchanged", "")]);
+    assert!(output(&same).polygon_on_left, "the sources' rule is kept");
+
+    // A removed record from a flagged source beside records from an unflagged one.
+    let mut new = caps("new", false);
+    new.features = Default::default();
+    new.push_next(Some(polar()), vec![Value::Int(2), text("y")]);
+    let mixed = run(&Versions { old: caps("old", true), new }, json!({})).unwrap();
+    assert!(!output(&mixed).polygon_on_left);
+    assert!(mixed.losses.iter().any(|l| l.code == LossCode::DroppedRingSide && l.text.contains("1 ring")), "{:?}", mixed.losses);
+}
+
+#[test]
+fn a_removed_date_time_keeps_its_moment_in_the_new_fields_zone() {
+    let seen = |name, zone: &str, rows: &[i64]| {
+        let field = Field { zone: rustgis_data::Zone::find(zone), ..Field::new("seen", FieldType::DateTime) };
+        let mut ds = Dataset::new(name, GeometryType::None, vec![Field::new("id", FieldType::Integer), field]);
+        for &id in rows {
+            let noon = rustgis_data::DateTime::parse("2026-01-01T12:00:00").unwrap();
+            ds.push_next(None, vec![Value::Int(id), Value::DateTime(noon)]);
+        }
+        ds
+    };
+    let v = Versions { old: seen("old", "America/New_York", &[1]), new: seen("new", "UTC", &[]) };
+    let r = run(&v, json!({})).unwrap();
+    let ds = output(&r);
+    let moment = ds.value(0, 1).moment_key(ds.zone_of(1));
+    assert_eq!(moment, v.old.value(0, 1).moment_key(v.old.zone_of(1)), "17:00 UTC, not {}", ds.value(0, 1));
+}
+
+/// The old version as the run gives it (converted) and as it is held (`held`).
+struct Held {
+    versions: Versions,
+    held: Dataset,
+}
+impl Inputs for Held {
+    fn dataset(&self, name: &str) -> Option<&Dataset> {
+        self.versions.dataset(name)
+    }
+    fn own_dataset(&self, name: &str) -> Option<Result<&Dataset, String>> {
+        if name == "old" { Some(Ok(&self.held)) } else { self.dataset(name).map(Ok) }
+    }
+    fn selection(&self, _: &str) -> &[usize] {
+        &[]
+    }
+}
+
+#[test]
+fn an_old_version_in_another_system_is_said_to_be_reprojected() {
+    let points = |name| layer(name, GeometryType::Point, vec![(Value::Int(1), "x", Some(point(1.0, 2.0)))]);
+    for (crs, reprojected) in [(Crs::WebMercator, true), (Crs::LonLat, false)] {
+        let mut held = points("old");
+        held.held_in = crs;
+        let inputs = Held { versions: Versions { old: points("old"), new: points("new") }, held };
+        let r = rustgis_analysis::run("compareLayers", &inputs, &json!({"input": "new", "base": "old", "key": "id"})).unwrap();
+        assert_eq!(said(&r).contains("was reprojected; set a tolerance"), reprojected, "{}", said(&r));
+    }
 }

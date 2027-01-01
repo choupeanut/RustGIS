@@ -12,8 +12,6 @@ use std::collections::{HashMap, VecDeque};
 const TOOL: &str = "Compare Layers";
 /// The key values a refusal names.
 const NAMED_KEYS: usize = 3;
-/// The largest whole number a Double holds exactly.
-const EXACT: u64 = 1 << 53;
 
 type Keys = Vec<JoinKey>;
 
@@ -33,6 +31,11 @@ struct Column {
 
 fn no_memory<E: std::fmt::Display>(e: E) -> String {
     format!("{TOOL}: not enough memory for the comparison: {e}")
+}
+
+/// Whether `f` is the whole number `i` exactly, and a Double holds `i` as it is.
+fn exact(i: i64, f: f64) -> bool {
+    f as i128 == i128::from(i) && i as f64 == f
 }
 
 fn tolerance(p: &Json) -> Result<f64, String> {
@@ -103,7 +106,7 @@ fn keyed(ds: &Dataset, rows: &[usize], keys: &[(usize, KeyComparison)]) -> Resul
 /// as Long and as Double. A number and the same number as text are not.
 fn same_value(a: ValueRef<'_>, a_zone: Option<rustgis_data::Zone>, b: ValueRef<'_>, b_zone: Option<rustgis_data::Zone>) -> bool {
     match (a, b) {
-        (ValueRef::Int(i), ValueRef::Float(f)) | (ValueRef::Float(f), ValueRef::Int(i)) => i.unsigned_abs() <= EXACT && f == i as f64,
+        (ValueRef::Int(i), ValueRef::Float(f)) | (ValueRef::Float(f), ValueRef::Int(i)) => exact(i, f),
         (ValueRef::Float(x), ValueRef::Float(y)) => x == y || (x.is_nan() && y.is_nan()),
         (ValueRef::DateTime(_), ValueRef::DateTime(_)) => {
             JoinKey::from_value_compared(a, KeyComparison::Instant, a_zone)
@@ -117,13 +120,24 @@ fn same_value(a: ValueRef<'_>, a_zone: Option<rustgis_data::Zone>, b: ValueRef<'
 fn holds(ty: FieldType, v: ValueRef<'_>) -> bool {
     match v {
         ValueRef::Null => true,
-        ValueRef::Int(i) => ty == FieldType::Integer || (ty == FieldType::Double && i.unsigned_abs() <= EXACT),
+        ValueRef::Int(i) => ty == FieldType::Integer || (ty == FieldType::Double && exact(i, i as f64)),
         ValueRef::Float(_) => ty == FieldType::Double,
         ValueRef::Text(_) => ty == FieldType::Text,
         ValueRef::Bool(_) => ty == FieldType::Boolean,
         ValueRef::Date(_) => ty == FieldType::Date,
         ValueRef::DateTime(_) => ty == FieldType::DateTime,
     }
+}
+
+/// A date-time without an offset, read in the zone `from`, as it is written to a field in the zone
+/// `to`: with its offset where the two zones differ, so that it stays the same moment.
+fn in_zone(v: ValueRef<'_>, from: Option<rustgis_data::Zone>, to: Option<rustgis_data::Zone>) -> Option<Value> {
+    let ValueRef::DateTime(t) = v else { return None };
+    if from == to || t.offset().is_some() {
+        return None;
+    }
+    let offset = from.map_or(0, |zone| zone.offset(t.micros()).0 / 60);
+    rustgis_data::DateTime::with_offset(v.moment_key(from)?, i16::try_from(offset).ok()?).map(Value::DateTime)
 }
 
 fn written(ty: FieldType, v: ValueRef<'_>) -> Value {
@@ -193,8 +207,8 @@ enum Canonical {
     Polygons(Vec<(Vec<(i64, i64)>, Vec<Vec<(i64, i64)>>)>),
 }
 
-fn canonical(g: &Geometry) -> Canonical {
-    match g {
+fn canonical(g: &Geometry) -> Result<Canonical, crate::control::Cancelled> {
+    Ok(match g {
         Geometry::Point(c) => Canonical::Points(vec![place(*c)]),
         Geometry::MultiPoint(points) => {
             let mut out: Vec<_> = points.iter().map(|&c| place(c)).collect();
@@ -202,25 +216,32 @@ fn canonical(g: &Geometry) -> Canonical {
             Canonical::Points(out)
         }
         Geometry::Line(parts) => {
-            let mut out: Vec<Vec<_>> = parts.iter().map(|part| part.iter().map(|&c| place(c)).collect()).collect();
+            let mut out = Vec::with_capacity(parts.len());
+            for part in parts {
+                crate::control::check()?;
+                out.push(part.iter().map(|&c| place(c)).collect::<Vec<_>>());
+            }
             out.sort_unstable();
             Canonical::Lines(out)
         }
         Geometry::Polygon(polygons) => {
-            let mut out: Vec<_> = polygons
-                .iter()
-                .map(|rings| {
-                    let mut rings = rings.iter();
-                    let outer = rings.next().map(|r| canonical_ring(r)).unwrap_or_default();
-                    let mut holes: Vec<_> = rings.map(|r| canonical_ring(r)).collect();
-                    holes.sort_unstable();
-                    (outer, holes)
-                })
-                .collect();
+            let mut out = Vec::with_capacity(polygons.len());
+            for rings in polygons {
+                let (mut outer, mut holes) = (None, Vec::new());
+                for ring in rings {
+                    crate::control::check()?;
+                    match outer {
+                        None => outer = Some(canonical_ring(ring)),
+                        Some(_) => holes.push(canonical_ring(ring)),
+                    }
+                }
+                holes.sort_unstable();
+                out.push((outer.unwrap_or_default(), holes));
+            }
             out.sort_unstable();
             Canonical::Polygons(out)
         }
-    }
+    })
 }
 
 /// Whether two places are within the tolerance: flat in a projected system's own plane, on the
@@ -362,6 +383,22 @@ fn pair_all(n: usize, m: usize, mut same: impl FnMut(usize, usize) -> Result<boo
     Ok(true)
 }
 
+/// How many of the rings of `rows` go around a pole and are read as another side than the smaller
+/// one because the layer's source says its polygons lie on the left of their rings (none where it
+/// doesn't), with those that can't be checked.
+fn sided_rings(ds: &Dataset, rows: impl IntoIterator<Item = usize>, buf: &mut Vec<Coord>) -> Result<usize, String> {
+    let mut pace = crate::control::Pace::default();
+    let scan = ds.ring_side_scan(rows, rustgis_data::RingSideRule::PerRing, buf, |work| pace.stop(work));
+    match scan.stop {
+        None => Ok(scan.changing + scan.unchecked),
+        Some(rustgis_data::RingSideStop::Cancelled) => Err(crate::control::Cancelled.into()),
+        Some(rustgis_data::RingSideStop::OutOfMemory(e)) => Err(no_memory(e)),
+        Some(rustgis_data::RingSideStop::Unconverted { held, why }) => {
+            Err(format!("{TOOL}: the system of '{}' ({}) can't be converted: {why}", ds.name, held.label()))
+        }
+    }
+}
+
 fn records(n: usize) -> String {
     if n == 1 { "1 record".into() } else { format!("{n} records") }
 }
@@ -429,6 +466,7 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     let mut out_rows: Vec<Record> = Vec::new();
     out_rows.try_reserve(new_rows.len()).map_err(no_memory)?;
     let (mut added, mut changed, mut unchanged, mut heights) = (0usize, 0usize, 0usize, 0usize);
+    let mut ring = Vec::new();
     for (row, key) in &new_rows {
         crate::control::check()?;
         crate::control::advance(1);
@@ -449,7 +487,7 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         let same_shape = match (row_new.geometry(), row_old.geometry()) {
             (None, None) => true,
             (Some(a), Some(b)) => {
-                canonical(&a) == canonical(&b)
+                canonical(&a)? == canonical(&b)?
                     || match within.as_mut() {
                         Some(within) => within.geometry(&a, &b)?,
                         None => false,
@@ -457,6 +495,8 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             }
             _ => false,
         };
+        // The same vertices can bound the other side of a pole.
+        let same_shape = same_shape && (sided_rings(new, [*row], &mut ring)? > 0) == (sided_rings(old, [before], &mut ring)? > 0);
         if !same_shape {
             differ.push("geometry");
         }
@@ -524,7 +564,14 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         attrs.try_reserve_exact(out.fields.len()).map_err(no_memory)?;
         for (f, column) in columns.iter().enumerate() {
             let from = if record.old { column.old } else { Some(f) };
-            attrs.push(from.map_or(Value::Null, |from| written(column.ty, source.value(record.row, from))));
+            attrs.push(from.map_or(Value::Null, |from| {
+                let v = source.value(record.row, from);
+                let moved = match (record.old, out.fields.get(f)) {
+                    (true, Some(field)) => in_zone(v, source.zone_of(from), field.zone),
+                    _ => None,
+                };
+                written(column.ty, moved.as_ref().map_or(v, Value::view))
+            }));
         }
         attrs.push(Value::Text(record.change.to_string()));
         attrs.push(Value::Text(record.fields.clone()));
@@ -535,16 +582,40 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         }
     }
     out.features = list;
+    // The sources' rule for rings round a pole holds for the output only when every source of a
+    // written record states it.
+    let sources = [(false, new), (true, old)];
+    let written = |removed: bool| out_rows.iter().filter(move |r| r.old == removed).map(|r| r.row);
+    out.polygon_on_left = match out_rows.is_empty() {
+        true => new.polygon_on_left,
+        false => sources.iter().all(|&(removed, ds)| ds.polygon_on_left || written(removed).next().is_none()),
+    };
+    let mut side_loss = None;
+    if !out.polygon_on_left {
+        for (removed, ds) in sources {
+            let rings = sided_rings(ds, written(removed), &mut ring)?;
+            if rings > 0 {
+                side_loss = Some(rustgis_data::loss::LossMessage {
+                    code: rustgis_data::loss::LossCode::DroppedRingSide,
+                    text: format!(
+                        "{TOOL}: the source of '{}' says its polygons lie on the left of their rings and the other version's doesn't, so the output reads {rings} ring(s) going around a pole as their smaller side",
+                        ds.name
+                    ),
+                });
+            }
+        }
+    }
 
     let mut messages = vec![format!("{TOOL}: {added} added, {removed} removed, {changed} changed, {unchanged} unchanged")];
-    let mut losses = Vec::new();
+    let mut losses: Vec<_> = side_loss.into_iter().collect();
     for (ds, n) in [(new, new_nulls), (old, old_nulls)] {
         if n > 0 {
             let (have, were) = if n == 1 { ("has", "wasn't") } else { ("have", "weren't") };
             messages.push(format!("{TOOL}: {} of '{}' {have} a null key and {were} compared", records(n), ds.name));
         }
     }
-    for &(f, o) in &compared {
+    let keys = new_keys.iter().zip(&old_keys).map(|(&(f, _), &(o, _))| (f, o));
+    for (f, o) in keys.chain(compared.iter().copied()) {
         if let (Some(a), Some(b)) = (old.fields.get(o), new.fields.get(f))
             && a.ty != b.ty
         {
