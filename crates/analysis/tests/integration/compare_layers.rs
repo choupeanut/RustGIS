@@ -3,7 +3,7 @@
 use rustgis_analysis::{Inputs, Output, ToolResult};
 use rustgis_data::loss::LossCode;
 use rustgis_data::raster::Crs;
-use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value};
+use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Shape, Value, Zm};
 use serde_json::{Value as Json, json};
 
 struct Versions {
@@ -152,6 +152,8 @@ fn repeated_keys_are_refused_and_null_keys_counted() {
     let text = said(&r);
     assert!(text.contains("2 records of 'new' have a null key"), "{text}");
     assert!(text.contains("1 record of 'old' has a null key"), "{text}");
+    let left_out = r.losses.iter().filter(|l| l.code == LossCode::DroppedFeature).count();
+    assert_eq!(left_out, 2, "{:?}", r.losses);
 }
 
 #[test]
@@ -315,4 +317,56 @@ fn a_removed_date_time_with_no_moment_in_range_is_refused() {
     let v = Versions { old: seen("old", "America/Chicago", 1), new: seen("new", "UTC", 0) };
     let err = run(&v, json!({})).unwrap_err();
     assert!(err.contains("9999-12-31T23:59:59") && err.contains("'seen'") && err.contains("time zone"), "{err}");
+}
+
+#[test]
+fn a_change_of_heights_or_measures_only_is_a_loss_with_its_count() {
+    let lines = |name, heights: [f64; 2]| {
+        let mut ds = layer(name, GeometryType::Polyline, vec![]);
+        for (id, z) in [(1, heights[0]), (2, heights[1])] {
+            let line = Geometry::Line(vec![pts(&[(0.0, 0.0), (1.0, 0.0)])]);
+            let zm = Zm::new(Some(vec![z, 5.0]), None).unwrap();
+            ds.push_next_shape(Some(Shape::with_zm(line, zm).unwrap()), vec![Value::Int(id), text("x")]);
+        }
+        ds
+    };
+    let r = run(&Versions { old: lines("old", [1.0, 2.0]), new: lines("new", [1.0, 3.0]) }, json!({})).unwrap();
+    assert_eq!(changes(&r), [], "heights and measures aren't compared");
+    assert!(r.losses.iter().any(|l| l.code == LossCode::DroppedZm && l.text.contains("1 record")), "{:?}", r.losses);
+    let same = run(&Versions { old: lines("old", [1.0, 2.0]), new: lines("new", [1.0, 2.0]) }, json!({})).unwrap();
+    assert!(same.losses.is_empty(), "{:?}", same.losses);
+    assert_eq!(same.messages.len(), 1, "{:?}", same.messages);
+}
+
+#[test]
+fn a_date_time_in_a_text_column_is_written_as_it_reads() {
+    let table = |name, field: Field, rows: Vec<(i64, Value)>| {
+        let mut ds = Dataset::new(name, GeometryType::None, vec![Field::new("id", FieldType::Integer), field]);
+        for (id, v) in rows {
+            ds.push_next(None, vec![Value::Int(id), v]);
+        }
+        ds
+    };
+    let chicago = Field { zone: rustgis_data::Zone::find("America/Chicago"), ..Field::new("seen", FieldType::DateTime) };
+    for written in ["2026-01-01T12:00:00", "9999-12-31T23:59:59"] {
+        let moment = Value::DateTime(rustgis_data::DateTime::parse(written).unwrap());
+        let v = Versions {
+            old: table("old", chicago.clone(), vec![(1, moment.clone())]),
+            new: table("new", Field::new("seen", FieldType::Text), vec![]),
+        };
+        let r = run(&v, json!({})).unwrap();
+        assert_eq!(output(&r).value(0, 1).to_string(), moment.view().to_string());
+    }
+}
+
+#[test]
+fn a_flagged_layer_with_no_rings_needs_no_conversion() {
+    let points = |name| {
+        let mut ds = layer(name, GeometryType::Point, vec![(Value::Int(1), "x", Some(point(1.0, 2.0)))]);
+        ds.polygon_on_left = true;
+        ds.held_in = Crs::Epsg(65535);
+        ds
+    };
+    let r = run(&Versions { old: points("old"), new: points("new") }, json!({})).unwrap();
+    assert_eq!(changes(&r), []);
 }

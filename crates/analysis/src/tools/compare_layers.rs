@@ -192,35 +192,35 @@ fn least_rotation(r: &[(i64, i64)]) -> usize {
 
 /// A version's reading of its rings that go around a pole: whether the left-hand rule its source
 /// states puts the other side inside than a source that states none.
-struct Sides {
-    stated: bool,
-    to_lonlat: Option<rustgis_data::raster::Transformer>,
+struct Sides<'a> {
+    ds: &'a Dataset,
+    /// The conversion to longitude/latitude, asked of the system at the first ring that needs it:
+    /// a layer with no rings never fails on a system that can't be converted.
+    to_lonlat: std::cell::OnceCell<Result<Option<rustgis_data::raster::Transformer>, String>>,
 }
 
-impl Sides {
-    fn of(ds: &Dataset) -> Result<Sides, String> {
-        let stated = ds.ring_side_scan_applies();
-        let to_lonlat = match stated {
-            true => ds
-                .ring_side_conversion()
-                .map_err(|(held, why)| format!("{TOOL}: the system of '{}' ({}) can't be converted: {why}", ds.name, held.label()))?,
-            false => None,
-        };
-        Ok(Sides { stated, to_lonlat })
+impl<'a> Sides<'a> {
+    fn of(ds: &'a Dataset) -> Sides<'a> {
+        Sides { ds, to_lonlat: Default::default() }
     }
 
     /// `None` where a vertex has no longitude/latitude to read the ring in.
-    fn other_side(&self, ring: &[Coord], hole: bool) -> Option<bool> {
-        if !self.stated {
-            return Some(false);
+    fn other_side(&self, ring: &[Coord], hole: bool) -> Result<Option<bool>, String> {
+        if !self.ds.ring_side_scan_applies() {
+            return Ok(Some(false));
         }
-        match &self.to_lonlat {
+        let to = self.to_lonlat.get_or_init(|| {
+            self.ds
+                .ring_side_conversion()
+                .map_err(|(held, why)| format!("{TOOL}: the system of '{}' ({}) can't be converted: {why}", self.ds.name, held.label()))
+        });
+        Ok(match to.as_ref().map_err(Clone::clone)? {
             None => Some(rustgis_geom::loop_changes_side(ring, hole)),
             Some(to) => {
                 let ring: Option<Vec<Coord>> = ring.iter().map(|&c| to.to_lonlat_unnoted(c)).collect();
                 ring.map(|ring| rustgis_geom::loop_changes_side(&ring, hole))
             }
-        }
+        })
     }
 }
 
@@ -246,7 +246,7 @@ enum Canonical {
     Polygons(Vec<(Option<Ring>, Vec<Ring>)>),
 }
 
-fn canonical(g: &Geometry, sides: &Sides) -> Result<Canonical, crate::control::Cancelled> {
+fn canonical(g: &Geometry, sides: &Sides<'_>) -> Result<Canonical, String> {
     Ok(match g {
         Geometry::Point(c) => Canonical::Points(vec![place(*c)]),
         Geometry::MultiPoint(points) => {
@@ -270,7 +270,7 @@ fn canonical(g: &Geometry, sides: &Sides) -> Result<Canonical, crate::control::C
                 for ring in rings {
                     crate::control::check()?;
                     let hole = outer.is_some();
-                    let read = (canonical_ring(ring), sides.other_side(ring, hole));
+                    let read = (canonical_ring(ring), sides.other_side(ring, hole)?);
                     match hole {
                         false => outer = Some(read),
                         true => holes.push(read),
@@ -291,7 +291,7 @@ struct Within<'a> {
     own: Option<f64>,
     metres: f64,
     pace: crate::control::Pace,
-    sides: &'a [Sides; 2],
+    sides: &'a [Sides<'a>; 2],
 }
 
 impl Within<'_> {
@@ -323,7 +323,7 @@ impl Within<'_> {
     fn ring(&mut self, a: &[Coord], b: &[Coord], hole: bool) -> Result<bool, String> {
         // The sides are read only of rings whose vertices match: reading one walks all of it.
         let [new, old] = self.sides;
-        let same_side = || new.other_side(a, hole) == old.other_side(b, hole);
+        let same_side = || Ok::<_, String>(new.other_side(a, hole)? == old.other_side(b, hole)?);
         let (open_a, open_b) = (open(a), open(b));
         let n = open_a.len();
         if n != open_b.len() {
@@ -342,7 +342,7 @@ impl Within<'_> {
                         continue 'way;
                     }
                 }
-                return Ok(same_side());
+                return same_side();
             }
         }
         Ok(false)
@@ -444,6 +444,25 @@ fn sided_rings(ds: &Dataset, rows: impl IntoIterator<Item = usize>, buf: &mut Ve
     }
 }
 
+/// The vertices of a row with their heights and measures, each once and in order. `placed` keeps
+/// where each vertex is: without it, only the values are left, for shapes matched within a
+/// tolerance, whose vertices are not at the same places.
+fn valued_vertices(row: rustgis_data::RowRef<'_>, placed: bool) -> Vec<[Option<i64>; 4]> {
+    let Some(g) = row.geometry() else { return Vec::new() };
+    let zm = row.zm();
+    let (z, m) = zm.as_deref().map_or((None, None), |zm| (zm.z(), zm.m()));
+    let value = |list: Option<&[f64]>, i: usize| list.and_then(|l| l.get(i)).filter(|v| !v.is_nan()).map(|&v| place(Coord::new(v, 0.0)).0);
+    let mut out = Vec::with_capacity(row.coord_count());
+    g.for_each_coord(|c| {
+        let i = out.len();
+        let (x, y) = place(c);
+        out.push([placed.then_some(x), placed.then_some(y), value(z, i), value(m, i)]);
+    });
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 fn records(n: usize) -> String {
     if n == 1 { "1 record".into() } else { format!("{n} records") }
 }
@@ -507,7 +526,7 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     unpaired.try_reserve(old_rows.len()).map_err(no_memory)?;
     unpaired.extend(old_rows.iter().map(|(row, key)| (key, *row)));
 
-    let sides = [Sides::of(new)?, Sides::of(old)?];
+    let sides = [Sides::of(new), Sides::of(old)];
     let mut within =
         (metres > 0.0).then(|| Within { own: crate::convert::own_length(metres), metres, pace: Default::default(), sides: &sides });
     let mut out_rows: Vec<Record> = Vec::new();
@@ -517,30 +536,33 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         crate::control::check()?;
         crate::control::advance(1);
         let Some(row_new) = new.features.row(*row) else { continue };
-        heights += usize::from(row_new.has_zm());
         let Some(before) = unpaired.remove(key) else {
             added += 1;
             out_rows.push(Record { old: false, row: *row, change: "added", fields: String::new() });
             continue;
         };
         let Some(row_old) = old.features.row(before) else { continue };
-        heights += usize::from(row_old.has_zm());
         let mut differ: Vec<&str> = compared
             .iter()
             .filter(|&&(f, o)| !same_value(new.value(*row, f), new.zone_of(f), old.value(before, o), old.zone_of(o)))
             .filter_map(|&(f, _)| new.fields.get(f).map(|f| f.name.as_str()))
             .collect();
-        let same_shape = match (row_new.geometry(), row_old.geometry()) {
-            (None, None) => true,
+        let (same_shape, same_places) = match (row_new.geometry(), row_old.geometry()) {
+            (None, None) => (true, true),
             (Some(a), Some(b)) => {
-                canonical(&a, &sides[0])? == canonical(&b, &sides[1])?
-                    || match within.as_mut() {
-                        Some(within) => within.geometry(&a, &b)?,
-                        None => false,
-                    }
+                let exact = canonical(&a, &sides[0])? == canonical(&b, &sides[1])?;
+                let near = match within.as_mut() {
+                    Some(within) if !exact => within.geometry(&a, &b)?,
+                    _ => false,
+                };
+                (exact || near, exact)
             }
-            _ => false,
+            _ => (false, false),
         };
+        // Only x and y are compared: a pair whose heights or measures differ is counted.
+        if same_shape && (row_new.has_zm() || row_old.has_zm()) {
+            heights += usize::from(valued_vertices(row_new, same_places) != valued_vertices(row_old, same_places));
+        }
         if !same_shape {
             differ.push("geometry");
         }
@@ -557,9 +579,9 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     }
     let mut removed = 0usize;
     for (row, key) in &old_rows {
+        crate::control::check()?;
         if unpaired.contains_key(key) {
             removed += 1;
-            heights += usize::from(old.features.row(*row).is_some_and(|r| r.has_zm()));
             out_rows.try_reserve(1).map_err(no_memory)?;
             out_rows.push(Record { old: true, row: *row, change: "removed", fields: String::new() });
         }
@@ -570,7 +592,12 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     for (f, column) in columns.iter_mut().enumerate() {
         let Some(o) = column.old else { continue };
         let removed_rows = || out_rows.iter().filter(|r| r.old).map(|r| old.value(r.row, o));
-        if removed_rows().all(|v| holds(column.ty, v)) {
+        let mut held = true;
+        for v in removed_rows() {
+            crate::control::check()?;
+            held &= holds(column.ty, v);
+        }
+        if held {
             continue;
         }
         let numbers = matches!(column.ty, FieldType::Integer | FieldType::Double)
@@ -614,7 +641,7 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             };
             let v = source.value(record.row, from);
             let moved = match (record.old, out.fields.get(f)) {
-                (true, Some(field)) => in_zone(v, source.zone_of(from), field.zone).map_err(|()| {
+                (true, Some(field)) if column.ty == FieldType::DateTime => in_zone(v, source.zone_of(from), field.zone).map_err(|()| {
                     format!(
                         "{TOOL}: {v} in '{}' of '{}' can't be kept as the same moment in the new version's time zone; give the two fields the same time zone",
                         field.name, source.name
@@ -663,7 +690,10 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     for (ds, n) in [(new, new_nulls), (old, old_nulls)] {
         if n > 0 {
             let (have, were) = if n == 1 { ("has", "wasn't") } else { ("have", "weren't") };
-            messages.push(format!("{TOOL}: {} of '{}' {have} a null key and {were} compared", records(n), ds.name));
+            losses.push(rustgis_data::loss::LossMessage {
+                code: rustgis_data::loss::LossCode::DroppedFeature,
+                text: format!("{TOOL}: {} of '{}' {have} a null key and {were} compared or written", records(n), ds.name),
+            });
         }
     }
     let keys = new_keys.iter().zip(&old_keys).map(|(&(f, _), &(o, _))| (f, o));
@@ -702,7 +732,10 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         ));
     }
     if heights > 0 {
-        messages.push(format!("{TOOL}: heights and measures weren't compared"));
+        losses.push(rustgis_data::loss::LossMessage {
+            code: rustgis_data::loss::LossCode::DroppedZm,
+            text: format!("{TOOL}: {} with different heights or measures, which aren't compared", records(heights)),
+        });
     }
     if inp.selection(s(p, "input")).is_empty() != inp.selection(s(p, "base")).is_empty() {
         messages.push(format!(
@@ -711,4 +744,38 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     }
     let output = if table { Output::Table(out) } else { Output::Layer(out) };
     Ok(ToolResult { findings: None, output, messages, losses })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Versions([Dataset; 2]);
+    impl Inputs for Versions {
+        fn dataset(&self, name: &str) -> Option<&Dataset> {
+            let [new, old] = &self.0;
+            [new, old].into_iter().find(|ds| ds.name == name)
+        }
+        fn selection(&self, _: &str) -> &[usize] {
+            &[]
+        }
+    }
+
+    #[test]
+    fn finding_removed_records_looks_at_cancel() {
+        const N: usize = 500;
+        let table = |name: &str, n: usize| {
+            let mut ds = Dataset::new(name, GeometryType::None, vec![Field::new("id", FieldType::Integer)]);
+            for i in 0..n {
+                ds.push_next(None, vec![Value::Int(i as i64)]);
+            }
+            ds
+        };
+        let inputs = Versions([table("new", 0), table("old", N)]);
+        let control = crate::control::Control::cancelled_at_look(u64::MAX);
+        let p = serde_json::json!({"input": "new", "base": "old", "key": "id"});
+        assert!(crate::run_with("compareLayers", &inputs, &p, &control).is_ok());
+        // Once for each record as it is keyed, found removed, widened for its field and written.
+        assert!(control.looked() >= 4 * N as u64, "{} looks", control.looked());
+    }
 }

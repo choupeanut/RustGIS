@@ -2313,9 +2313,11 @@ with the same digits (`5` with `"5"`, not with `"05"`), and the run says the typ
 compared fields, two nulls are equal, and a number and the same number stored as text differ. A
 field in only one version is named and not compared.
 
-Geometry is compared in x and y: heights and measures are not. A ring's starting vertex and
-direction and the order of parts don't matter; a line's direction does. A ring that goes around a
-pole is changed when the two versions put another side of it inside. **Tolerance** is how far
+Geometry is compared in x and y: heights and measures are not, and the run counts the records
+whose heights or measures differ. A ring's starting vertex and the order of parts don't matter; a
+line's direction does. A ring's direction doesn't matter either, except for a ring around a pole
+in a layer whose source says polygons lie on the left of their rings: there it decides which side
+is inside, and the record is changed when the two versions put another side inside. **Tolerance** is how far
 apart, in metres, vertices may be and still count as equal: on the ground, or flat for a layer in a
 projected system. An old version in another coordinate system is reprojected into the new one's, so
 give a tolerance then.
