@@ -217,7 +217,7 @@ pub static TOOLS: &[ToolSpec] = &[
         id: "compareLayers",
         name: "Compare Layers",
         toolbox: "Data Management › Features",
-        summary: "Compares two versions of a layer or table, pairing records by key, changing neither. The output has the new version's fields plus change (added, removed, changed or unchanged) and changed_fields (the fields that differ, and geometry), with the old values and geometry of removed records. Geometry is compared in x and y without regard to a ring's starting vertex or the order of parts, or to its direction, except where that decides which side of a pole is inside.",
+        summary: "Compares two versions of a layer or table, pairing records by key, changing neither. The output has the new version's fields plus change (added, removed, changed or unchanged) and changed_fields (the fields that differ, and geometry), with the old values and geometry of removed records. Geometry is compared in x and y without regard to a ring's starting vertex or the order of parts, or to its direction, except where that decides which side of a pole is inside. Heights and measures aren't compared: the records whose heights or measures differ are counted.",
         params: &[
             P { name: "input", label: "New Version", kind: K::Layer, required: true, default: "", help: "" },
             P { name: "base", label: "Old Version", kind: K::Layer, required: true, default: "", help: "" },

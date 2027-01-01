@@ -440,3 +440,61 @@ fn heights_swapped_between_vertices_closer_than_the_tolerance_are_said() {
     assert!(!lost(old.clone(), shaped("new", turned.clone(), &[3.0, 2.0, 1.0, 3.0])));
     assert!(lost(old, shaped("new", turned, &[3.0, 1.0, 2.0, 3.0])));
 }
+
+/// Two standalone tables given by their ids, 1 the new version and 2 the old, with a selection in the new one.
+struct ById {
+    tables: [Dataset; 2],
+    selected: Vec<usize>,
+}
+impl Inputs for ById {
+    fn dataset(&self, _: &str) -> Option<&Dataset> {
+        None
+    }
+    fn table(&self, id: u32) -> Option<&Dataset> {
+        self.tables.get(usize::try_from(id).ok()?.checked_sub(1)?)
+    }
+    fn table_selection(&self, id: u32) -> &[usize] {
+        if id == 1 { &self.selected } else { &[] }
+    }
+    fn selection(&self, _: &str) -> &[usize] {
+        &[]
+    }
+}
+
+#[test]
+fn a_selection_in_one_version_only_is_said_of_tables_given_by_id_too() {
+    let table = |name| layer(name, GeometryType::None, (1..=3).map(|id| (Value::Int(id), "x", None)).collect());
+    for (selected, left_out) in [(vec![0], true), (vec![], false), (vec![0, 1, 2], false)] {
+        let inputs = ById { tables: [table("new"), table("old")], selected };
+        let r = rustgis_analysis::run("compareLayers", &inputs, &json!({"input": 1, "base": 2, "key": "id"})).unwrap();
+        assert_eq!(changes(&r).len(), if left_out { 2 } else { 0 });
+        assert_eq!(said(&r).contains("which leaves out 2 records; a record left out reads as removed"), left_out, "{}", said(&r));
+    }
+}
+
+#[test]
+fn a_field_already_called_change_is_compared_and_kept() {
+    let table = |name, change: &str| {
+        let fields = vec![Field::new("id", FieldType::Integer), Field::new("Change", FieldType::Text)];
+        let mut ds = Dataset::new(name, GeometryType::None, fields);
+        ds.push_next(None, vec![Value::Int(1), text(change)]);
+        ds
+    };
+    let r = run(&Versions { old: table("old", "added"), new: table("new", "removed") }, json!({})).unwrap();
+    let ds = output(&r);
+    assert_eq!(ds.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["id", "Change", "change_2", "changed_fields"]);
+    let row: Vec<_> = (1..4).map(|f| ds.value(0, f).to_string()).collect();
+    assert_eq!(row, ["removed", "changed", "Change"]);
+}
+
+#[test]
+fn an_empty_geometry_equals_none() {
+    let of = |name, geometry| layer(name, GeometryType::Polygon, vec![(Value::Int(1), "x", geometry)]);
+    let square = || Some(polygon(&[&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 0.0)]]));
+    for empty in [Geometry::Polygon(vec![]), Geometry::Polygon(vec![vec![]])] {
+        let run = |new, old| changes(&run(&Versions { old: of("old", old), new: of("new", new) }, json!({})).unwrap());
+        assert_eq!(run(Some(empty.clone()), None), []);
+        assert_eq!(run(None, Some(empty.clone())), []);
+        assert_eq!(run(square(), Some(empty)), [row("1", "changed", "geometry")]);
+    }
+}

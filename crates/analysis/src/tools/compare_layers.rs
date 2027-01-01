@@ -215,7 +215,7 @@ impl<'a> Sides<'a> {
                 .map_err(|(held, why)| format!("{TOOL}: the system of '{}' ({}) can't be converted: {why}", self.ds.name, held.label()))
         });
         Ok(match to.as_ref().map_err(Clone::clone)? {
-            None => Some(rustgis_geom::loop_changes_side(ring, hole)),
+            None => ring.iter().all(|c| c.is_finite()).then(|| rustgis_geom::loop_changes_side(ring, hole)),
             Some(to) => {
                 let ring: Option<Vec<Coord>> = ring.iter().map(|&c| to.to_lonlat_unnoted(c)).collect();
                 ring.map(|ring| rustgis_geom::loop_changes_side(&ring, hole))
@@ -244,6 +244,14 @@ enum Canonical {
     Points(Vec<(i64, i64)>),
     Lines(Vec<Vec<(i64, i64)>>),
     Polygons(Vec<(Option<Ring>, Vec<Ring>)>),
+}
+
+impl Canonical {
+    /// Whether the side of a pole some ring has inside couldn't be read.
+    fn unread(&self) -> bool {
+        let Canonical::Polygons(polygons) = self else { return false };
+        polygons.iter().any(|(outer, holes)| outer.iter().chain(holes).any(|(_, side)| side.is_none()))
+    }
 }
 
 fn canonical(g: &Geometry, sides: &Sides<'_>) -> Result<Canonical, String> {
@@ -476,14 +484,10 @@ fn pair_all(n: usize, m: usize, mut same: impl FnMut(usize, usize) -> Result<boo
 /// one because the layer's source says its polygons lie on the left of their rings (none where it
 /// doesn't), with those that can't be checked.
 fn sided_rings(ds: &Dataset, rows: impl IntoIterator<Item = usize>, buf: &mut Vec<Coord>) -> Result<usize, String> {
-    side_scan(ds, rows, buf).map(|scan| scan.changing + scan.unchecked)
-}
-
-fn side_scan(ds: &Dataset, rows: impl IntoIterator<Item = usize>, buf: &mut Vec<Coord>) -> Result<rustgis_data::RingSideScan, String> {
     let mut pace = crate::control::Pace::default();
     let scan = ds.ring_side_scan(rows, rustgis_data::RingSideRule::PerRing, buf, |work| pace.stop(work));
     match scan.stop {
-        None => Ok(scan),
+        None => Ok(scan.changing + scan.unchecked),
         Some(rustgis_data::RingSideStop::Cancelled) => Err(crate::control::Cancelled.into()),
         Some(rustgis_data::RingSideStop::OutOfMemory(e)) => Err(no_memory(e)),
         Some(rustgis_data::RingSideStop::Unconverted { held, why }) => {
@@ -624,7 +628,7 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     out_rows.try_reserve(new_rows.len()).map_err(no_memory)?;
     let (mut added, mut changed, mut unchanged, mut heights) = (0usize, 0usize, 0usize, 0usize);
     // Pairs with a ring whose side of a pole can't be read in one version or the other.
-    let (mut unread, mut ring) = (0usize, Vec::new());
+    let mut unread = 0usize;
     for (row, key) in &new_rows {
         crate::control::check()?;
         crate::control::advance(1);
@@ -640,16 +644,17 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             .filter(|&&(f, o)| !same_value(new.value(*row, f), new.zone_of(f), old.value(before, o), old.zone_of(o)))
             .filter_map(|&(f, _)| new.fields.get(f).map(|f| f.name.as_str()))
             .collect();
-        let same_shape = match (row_new.geometry(), row_old.geometry()) {
+        // A geometry with no vertex is no shape, as a null one is: formats differ in which they write.
+        let [form, before_form] = [row_new, row_old].map(|row| row.geometry().filter(|g| g.coord_count() > 0));
+        let same_shape = match (form, before_form) {
             (None, None) => true,
             (Some(a), Some(b)) => {
-                canonical(&a, &sides[0])? == canonical(&b, &sides[1])?
-                    || (metres > 0.0 && within.geometry(&parts(&a, None), &parts(&b, None))?)
+                let (form, before) = (canonical(&a, &sides[0])?, canonical(&b, &sides[1])?);
+                unread += usize::from(form.unread() || before.unread());
+                form == before || (metres > 0.0 && within.geometry(&parts(&a, None), &parts(&b, None))?)
             }
             _ => false,
         };
-        let unreadable = side_scan(new, [*row], &mut ring)?.unchecked > 0 || side_scan(old, [before], &mut ring)?.unchecked > 0;
-        unread += usize::from(unreadable);
         // Only x and y are compared: a pair whose heights or measures differ is counted.
         heights += usize::from(heights_differ(row_new, row_old, same_shape, &mut within)?);
         if !same_shape {
@@ -689,9 +694,16 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         if held {
             continue;
         }
-        let numbers = matches!(column.ty, FieldType::Integer | FieldType::Double)
-            && removed_rows().all(|v| holds(FieldType::Double, v))
-            && out_rows.iter().filter(|r| !r.old).all(|r| holds(FieldType::Double, new.value(r.row, f)));
+        let mut numbers = matches!(column.ty, FieldType::Integer | FieldType::Double);
+        if numbers {
+            for v in removed_rows().chain(out_rows.iter().filter(|r| !r.old).map(|r| new.value(r.row, f))) {
+                crate::control::check()?;
+                numbers = holds(FieldType::Double, v);
+                if !numbers {
+                    break;
+                }
+            }
+        }
         let ty = if numbers { FieldType::Double } else { FieldType::Text };
         if ty != column.ty {
             column.ty = ty;
@@ -699,23 +711,17 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         }
     }
 
-    let mut fields: Vec<Field> = new
+    let fields: Vec<Field> = new
         .fields
         .iter()
         .zip(&columns)
         .map(|(field, c)| if field.ty == c.ty { field.clone() } else { Field::new(field.name.clone(), c.ty) })
         .collect();
+    let mut out = Dataset::new(out_name(p, format!("{}_changes", new.name)), new.geometry_type, fields);
     for base in ["change", "changed_fields"] {
-        let mut name = base.to_string();
-        let mut n = 0usize;
-        while fields.iter().any(|f| f.name.eq_ignore_ascii_case(&name)) {
-            n += 1;
-            name = format!("{base}_{n}");
-        }
-        fields.push(Field::new(name, FieldType::Text));
+        let name = unique_field(&out, base);
+        out.fields.push(Field::new(name, FieldType::Text));
     }
-    let mut out = Dataset::new(out_name(p, format!("{}_changes", new.name)), new.geometry_type, Vec::new());
-    out.fields = fields;
     let mut list = rustgis_data::Features::default();
     for (id, record) in out_rows.iter().enumerate() {
         crate::control::check()?;
@@ -757,7 +763,7 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         true => new.polygon_on_left,
         false => sources.iter().all(|&(removed, ds)| ds.polygon_on_left || written(removed).next().is_none()),
     };
-    let mut side_loss = None;
+    let (mut side_loss, mut ring) = (None, Vec::new());
     if !out.polygon_on_left {
         for (removed, ds) in sources {
             let rings = sided_rings(ds, written(removed), &mut ring)?;
@@ -834,9 +840,17 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             text: format!("{TOOL}: {} with different heights or measures, which aren't compared", records(heights)),
         });
     }
-    if inp.selection(s(p, "input")).is_empty() != inp.selection(s(p, "base")).is_empty() {
+    let left_out = |ds: &Dataset, read: &[usize]| ds.features.len().saturating_sub(read.len());
+    let narrowed = match (left_out(new, &rows_new), left_out(old, &rows_old)) {
+        (n, 0) if n > 0 => Some((new, n, "removed")),
+        (0, n) if n > 0 => Some((old, n, "added")),
+        _ => None,
+    };
+    if let Some((ds, n, reads)) = narrowed {
         messages.push(format!(
-            "{TOOL}: only one version has a selection or a definition query, so records left out of it read as added or removed"
+            "{TOOL}: only '{}' has a selection or a definition query, which leaves out {}; a record left out reads as {reads} where the other version has it",
+            ds.name,
+            records(n)
         ));
     }
     let output = if table { Output::Table(out) } else { Output::Layer(out) };
@@ -874,5 +888,25 @@ mod tests {
         assert!(crate::run_with("compareLayers", &inputs, &p, &control).is_ok());
         // Once for each record as it is keyed, found removed, widened for its field and written.
         assert!(control.looked() >= 4 * N as u64, "{} looks", control.looked());
+    }
+
+    /// Seeing whether a column can be Double reads the removed and the written new records again.
+    #[test]
+    fn widening_a_column_to_double_looks_at_cancel() {
+        const N: usize = 500;
+        let table = |name: &str, ty, ids: std::ops::Range<usize>| {
+            let fields = vec![Field::new("id", FieldType::Integer), Field::new("v", ty)];
+            let mut ds = Dataset::new(name, GeometryType::None, fields);
+            for i in ids {
+                ds.push_next(None, vec![Value::Int(i as i64), if ty == FieldType::Double { Value::Float(0.5) } else { Value::Int(1) }]);
+            }
+            ds
+        };
+        let inputs = Versions([table("new", FieldType::Integer, 0..N), table("old", FieldType::Double, N..2 * N)]);
+        let control = crate::control::Control::cancelled_at_look(u64::MAX);
+        let p = serde_json::json!({"input": "new", "base": "old", "key": "id"});
+        assert!(crate::run_with("compareLayers", &inputs, &p, &control).is_ok());
+        // Keyed 2N, paired N, found removed N, each of two fields N, as Double 2N, written 2N.
+        assert!(control.looked() >= 10 * N as u64, "{} looks", control.looked());
     }
 }

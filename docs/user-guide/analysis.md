@@ -2301,6 +2301,7 @@ the fields that identify a record. The output has the new version's fields, with
 
 - `change`: `added`, `removed`, `changed` or `unchanged` (the last only with **Keep Unchanged**);
 - `changed_fields`: the fields that differ, separated by commas, with `geometry` for the shape;
+  both names take a number (`change_2`) where the new version has a field called that;
 - for a removed record, the old version's values and geometry. A field is made Double or Text when
   that is needed to hold them, and the run says so.
 
@@ -2315,7 +2316,7 @@ field in only one version is named and not compared.
 
 Geometry is compared in x and y: heights and measures are not, and the run counts the records
 whose heights or measures differ. A ring's starting vertex and the order of parts don't matter; a
-line's direction does. A ring's direction doesn't matter either, except for a ring around a pole
+line's direction does. An empty geometry and no geometry are the same. A ring's direction doesn't matter either, except for a ring around a pole
 in a layer whose source says polygons lie on the left of their rings: there it decides which side
 is inside, and the record is changed when the two versions put another side inside. **Tolerance** is how far
 apart, in metres, vertices may be and still count as equal: on the ground, or flat for a layer in a
