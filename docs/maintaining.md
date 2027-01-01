@@ -158,6 +158,9 @@ classes as they are, where an older reader ignores it and makes them anew),
 `shaded-relief-rock-hachures` (a Shaded Relief's rock hachures, stored as `rock_hachures`, left out
 when none, or set by a saved step's `"rockHachures"` object on a Shaded Relief or in a recorded
 relief preset's settings, where `false` and `null` are none),
+`raster-color-stops` (a Stretch's or a Shaded Relief's colours at fixed values, stored as `stops`,
+left out when none, or set by a saved step's `"stops"` or `"stepped": true`, or in a recorded relief
+preset's settings),
 `shaded-relief-light` (a Shaded Relief's ambient or balanced light),
 `shaded-relief-shadow-softness` (a softness stored for a Shaded Relief's cast shadows, or set by a saved step;
 `raster.symbology` stores the default as none),
@@ -360,6 +363,14 @@ that don't fit at their size and save the layer again without the setting, or ru
 A label class with an overrun (`labels.placement` with an `overrun`) requires `label-overrun`, in a
 layer, a saved style or a saved `labels.placement` step: an older reader would place the labels with
 the usual overrun and save the layer again without the setting, or run the step without it.
+
+A label moved along its line (`labels.move` with `along` or `side`) requires `label-along-line`, in
+a layer, a saved style or a saved `labels.move` step: an older reader would draw it straight across
+the line, and save it so. The label class's `slide` alone (`labels.class.update` with `"slide": true`)
+requires nothing: it only says how a drag goes, so an older reader, whose drags don't slide, shows
+every label where it is, and would save the layer again without it. It isn't a setting of
+`labels.placement`, which an older reader refuses with none of the settings it knows, stopping a task at
+that step; `labels.class.update` it runs, says that it leaves `slide` out, and goes on.
 
 A label class that repels its crowded labels (`labels.placement` with `repel` on) requires
 `label-repel`, in a layer, a saved style or a saved `labels.placement` step: an older reader would
@@ -582,6 +593,11 @@ nothing for it.
 A saved `select.byAttributes` with a non-null `"table"` (#4254, #4602) requires `select-table`, so
 an older reader refuses the project instead of ignoring `"table"` and selecting in a layer. A
 `"layer"` that names a standalone table requires nothing: the saved command doesn't say which it is.
+
+A saved `edit.delete` with a non-null `"table"` (#3594, #6501) requires `delete-table-rows`. RustGIS
+0.7 to 0.9 ignore the command's parameters and would delete the features selected in the layers, so
+they refuse the project instead. 0.10 to 0.14 delete the rows, but don't know the name, so they
+refuse it too. Without `"table"` the command requires nothing.
 
 The cell that a saved `notebook.addCell` or `notebook.editCell` writes requires what its command
 lines would where they are saved themselves (#4602). A cell added as text requires nothing. A cell
@@ -984,6 +1000,12 @@ buffer refuses them instead of drawing the polygons' own outline and saving the 
 (#3457). A saved `layout.addFrame` or `layout.update` requires it when its `shape` gives a `buffer`
 other than 0, and a saved `layout.import` or `report.existingTemplate` when the layout text it
 carries inline holds such a frame; a layout file (`.rgislayout`) with one lists it in its header.
+
+Projects with a map frame shaped by a layer's selected features alone (`selected_only` beside the
+shape's `layer`) also require `layout-frame-shape-selected`, so a reader that knows the shape but not
+this refuses them instead of showing every polygon and saving the frame without it (#5083). A saved
+`layout.addFrame` or `layout.update` requires it when its `shape` gives `"selectedOnly": true`, and a
+saved `layout.import` or `report.existingTemplate` when the layout text it carries has such a frame.
 
 Projects with a legend that shows feature counts (`show_counts` on a legend element) require
 `layout-legend-counts`, so an older reader refuses them instead of drawing no numbers and saving
